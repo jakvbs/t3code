@@ -117,8 +117,8 @@ function readSpendPercent(rateLimits: NonNullable<SDKControlGetUsageResponse["ra
 }
 
 /**
- * `model_scoped` shipped in the CLI after the SDK typings we pin, so it is
- * read structurally until the `.d.ts` catches up.
+ * `model_scoped` shipped in the CLI after the SDK typings we pin, and the direct
+ * `/api/oauth/usage` endpoint also reports scoped weekly windows inside `limits[]`.
  */
 interface ModelScopedWindow {
   readonly display_name: string;
@@ -126,15 +126,57 @@ interface ModelScopedWindow {
   readonly resets_at: string | null;
 }
 
+const ScopedLimitLabel = Schema.Struct({
+  id: Schema.optional(Schema.NullOr(Schema.String)),
+  display_name: Schema.optional(Schema.NullOr(Schema.String)),
+});
+
+const ScopedLimitEntry = Schema.Struct({
+  kind: Schema.String,
+  percent: Schema.optional(Schema.NullOr(Schema.Number)),
+  resets_at: Schema.optional(Schema.NullOr(Schema.String)),
+  scope: Schema.optional(
+    Schema.NullOr(
+      Schema.Struct({
+        model: Schema.optional(Schema.NullOr(ScopedLimitLabel)),
+        surface: Schema.optional(Schema.NullOr(ScopedLimitLabel)),
+      }),
+    ),
+  ),
+});
+const decodeScopedLimitEntry = Schema.decodeUnknownOption(ScopedLimitEntry);
+
 function readModelScoped(rateLimits: object): ReadonlyArray<ModelScopedWindow> {
-  const raw = (rateLimits as { readonly model_scoped?: unknown }).model_scoped;
-  if (!Array.isArray(raw)) return [];
-  return raw.filter(
-    (entry): entry is ModelScopedWindow =>
-      typeof entry === "object" &&
-      entry !== null &&
-      typeof (entry as ModelScopedWindow).display_name === "string",
-  );
+  const rawModelScoped = (rateLimits as { readonly model_scoped?: unknown }).model_scoped;
+  if (Array.isArray(rawModelScoped)) {
+    return rawModelScoped.filter(
+      (entry): entry is ModelScopedWindow =>
+        typeof entry === "object" &&
+        entry !== null &&
+        typeof (entry as ModelScopedWindow).display_name === "string",
+    );
+  }
+  const rawLimits = (rateLimits as { readonly limits?: unknown }).limits;
+  if (!Array.isArray(rawLimits)) return [];
+  const entries: Array<ModelScopedWindow> = [];
+  for (const raw of rawLimits) {
+    const parsed = decodeScopedLimitEntry(raw);
+    if (Option.isNone(parsed)) continue;
+    const entry = parsed.value;
+    if (entry.kind !== "weekly_scoped") continue;
+    const displayName =
+      entry.scope?.model?.display_name?.trim() ||
+      entry.scope?.model?.id?.trim() ||
+      entry.scope?.surface?.display_name?.trim() ||
+      entry.scope?.surface?.id?.trim();
+    if (!displayName) continue;
+    entries.push({
+      display_name: displayName,
+      utilization: typeof entry.percent === "number" ? entry.percent : null,
+      resets_at: entry.resets_at ?? null,
+    });
+  }
+  return entries;
 }
 
 function isoFromEpochSeconds(value: number | undefined): string | undefined {
