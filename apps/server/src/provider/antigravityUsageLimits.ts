@@ -43,11 +43,13 @@ const FAILED_MESSAGE = "Could not read Antigravity limits. Refresh provider stat
 
 const UsageBucket = Schema.Struct({
   id: Schema.String,
-  name: Schema.optional(Schema.String),
-  window: Schema.optional(Schema.String),
-  remaining_fraction: Schema.optional(Schema.Number),
-  reset_time: Schema.optional(Schema.String),
+  name: Schema.optional(Schema.NullOr(Schema.String)),
+  window: Schema.optional(Schema.NullOr(Schema.String)),
+  remaining_fraction: Schema.optional(Schema.NullOr(Schema.Number)),
+  reset_time: Schema.optional(Schema.NullOr(Schema.String)),
+  disabled: Schema.optional(Schema.NullOr(Schema.Boolean)),
 });
+const decodeUsageBucket = Schema.decodeUnknownOption(UsageBucket);
 
 const UsageOutput = Schema.Struct({
   status: Schema.String,
@@ -56,8 +58,8 @@ const UsageOutput = Schema.Struct({
     data: Schema.Struct({
       groups: Schema.Array(
         Schema.Struct({
-          name: Schema.optional(Schema.String),
-          buckets: Schema.optional(Schema.Array(UsageBucket)),
+          name: Schema.optional(Schema.NullOr(Schema.String)),
+          buckets: Schema.optional(Schema.NullOr(Schema.Array(Schema.Unknown))),
         }),
       ),
     }),
@@ -92,9 +94,13 @@ function antigravityUsageOutputToLimits(
   const windows: ServerProviderUsageWindow[] = [];
   for (const group of decoded.value.command.data.groups) {
     const name = group.name?.trim().replace(/^(gemini|claude and gpt)\s+models$/i, "$1");
-    for (const bucket of group.buckets ?? []) {
+    for (const rawBucket of group.buckets ?? []) {
+      const parsedBucket = decodeUsageBucket(rawBucket);
+      if (Option.isNone(parsedBucket)) continue;
+      const bucket = parsedBucket.value;
+      if (bucket.disabled === true) continue;
       const fraction = bucket.remaining_fraction;
-      if (fraction === undefined || !Number.isFinite(fraction)) continue;
+      if (fraction == null || !Number.isFinite(fraction)) continue;
       const window = WINDOWS[bucket.window ?? ""];
       const family =
         name ||
