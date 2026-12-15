@@ -123,6 +123,50 @@ describe("claudeUsageResponseToLimits", () => {
       monthlyWindow,
     ]);
   });
+
+  it("decodes OAuth limits[] weekly_scoped entries per item without failing on malformed siblings", () => {
+    const result = claudeUsageResponseToLimits({
+      checkedAt,
+      response: {
+        rate_limits_available: true,
+        rate_limits: {
+          five_hour: { utilization: 20, resets_at: "2026-07-18T14:39:00Z" },
+          seven_day: null,
+          ...({
+            limits: [
+              {
+                kind: "weekly_scoped",
+                percent: 42,
+                resets_at: "2026-07-24T08:59:00Z",
+                scope: { model: { id: "fable", display_name: "Fable" }, surface: null },
+              },
+              { kind: "unknown_kind", percent: 99 },
+              { broken: true },
+            ],
+          } as object),
+        },
+      },
+    });
+    expect(result.names).toEqual({ overageIncluded: "Fable" });
+    expect(result.limits.windows).toEqual([
+      {
+        id: "five_hour",
+        kind: "session",
+        label: "Session",
+        usedPercent: 20,
+        windowDurationMins: 300,
+        resetsAt: "2026-07-18T14:39:00.000Z",
+      },
+      {
+        id: "seven_day_fable",
+        kind: "weekly",
+        label: "Fable",
+        usedPercent: 42,
+        windowDurationMins: 10080,
+        resetsAt: "2026-07-24T08:59:00.000Z",
+      },
+    ]);
+  });
 });
 
 describe("claudeRateLimitEventToUpdate", () => {
