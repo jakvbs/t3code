@@ -333,5 +333,68 @@ describe("Antigravity usage limits", () => {
         expect(yield* usage.accountEmail).toBe(expected);
       }).pipe(Effect.scoped),
     );
+
+    it.effect("skips null, disabled, and malformed buckets without dropping valid windows", () =>
+      Effect.gen(function* () {
+        if (yield* HostProcess.isWindows) return;
+        const partialOutput = {
+          status: "SUCCESS",
+          command: {
+            name: "usage",
+            data: {
+              groups: [
+                {
+                  name: "Gemini Models",
+                  buckets: [
+                    {
+                      id: "gemini-5h",
+                      name: "Five Hour Limit Remaining",
+                      window: "5h",
+                      remaining_fraction: 0.75,
+                      reset_time: null,
+                      disabled: false,
+                    },
+                    {
+                      id: "gemini-disabled",
+                      name: "Disabled bucket",
+                      window: "weekly",
+                      remaining_fraction: 0.2,
+                      reset_time: "2026-12-08T06:54:52Z",
+                      disabled: true,
+                    },
+                    {
+                      id: "gemini-null-fraction",
+                      name: null,
+                      window: "weekly",
+                      remaining_fraction: null,
+                      reset_time: null,
+                    },
+                    { bogus: 123 },
+                  ],
+                },
+                {
+                  name: null,
+                  buckets: null,
+                },
+              ],
+            },
+          },
+        };
+        const usage = yield* probeWith({
+          script: `printf '%s' ${shellQuote(JSON.stringify(partialOutput))}`,
+        });
+        const limits = yield* usage.probe;
+        expect(limits.unavailable).toBeUndefined();
+        expect(limits.windows).toEqual([
+          {
+            id: "gemini-5h",
+            kind: "session",
+            label: "Session",
+            usedPercent: 25,
+            windowDurationMins: 300,
+          },
+        ]);
+      }).pipe(Effect.scoped),
+    );
   });
 });
