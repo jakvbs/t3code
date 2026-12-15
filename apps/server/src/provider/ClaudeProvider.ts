@@ -1,6 +1,5 @@
 import { resolveProviderProbeTimeoutMs } from "@t3tools/provider-core/server/snapshotProbe";
 import type { ModelCapabilities } from "@t3tools/contracts/model";
-import type { ServerProviderResetCredits } from "@t3tools/contracts/providerUsageLimits";
 import type {
   ServerProvider,
   ServerProviderModel,
@@ -63,6 +62,7 @@ import {
 } from "./Drivers/ClaudeSkills.ts";
 import type { ProviderWorkspaceSnapshot } from "@t3tools/provider-core/server/driver";
 import { makeUnavailableUsageLimits } from "@t3tools/provider-core/server/usageLimits";
+import type { ClaudeOauthUsageResult } from "./claudeResetCredits.ts";
 import {
   type ClaudeScopedLimitNames,
   claudeUsageResponseToLimits,
@@ -821,7 +821,7 @@ export const checkClaudeProviderStatus = Effect.fn("checkClaudeProviderStatus")(
   modelCatalog: ClaudeModelCatalog = BUNDLED_CLAUDE_MODEL_CATALOG,
   /** Shared with the adapter so turn events reuse the scoped-bucket names this probe saw. */
   scopedLimitNames?: Ref.Ref<ClaudeScopedLimitNames>,
-  resolveResetCredits?: (version: string) => Effect.Effect<ServerProviderResetCredits | undefined>,
+  resolveOauthUsage?: (version: string) => Effect.Effect<ClaudeOauthUsageResult>,
 ): Effect.fn.Return<
   ServerProviderDraft,
   never,
@@ -1022,7 +1022,7 @@ export const checkClaudeProviderStatus = Effect.fn("checkClaudeProviderStatus")(
       apiKeySource: capabilities.apiKeySource,
     });
   const usageCheckedAt = capabilities.usageCheckedAt ?? checkedAt;
-  const usageLimits = !capabilities.usage
+  const sdkUsageLimits = !capabilities.usage
     ? makeUnavailableUsageLimits({ checkedAt, reason: "probeFailed" })
     : scopedLimitNames
       ? yield* recordClaudeUsageResponse(scopedLimitNames, {
@@ -1033,13 +1033,38 @@ export const checkClaudeProviderStatus = Effect.fn("checkClaudeProviderStatus")(
           response: capabilities.usage,
           checkedAt: usageCheckedAt,
         }).limits;
-  const resetCredits =
-    resolveResetCredits &&
-    capabilities.subscriptionType &&
-    !usageLimits.unavailable &&
-    parsedVersion
-      ? yield* resolveResetCredits(parsedVersion)
+  const usesSavedOAuth =
+    !customApiEndpoint &&
+    Boolean(capabilities.subscriptionType) &&
+    !capabilities.apiKeySource &&
+    !resolvedEnvironment.CLAUDE_CODE_OAUTH_TOKEN?.trim();
+  const oauthUsage =
+    resolveOauthUsage && usesSavedOAuth && parsedVersion
+      ? yield* resolveOauthUsage(parsedVersion)
       : undefined;
+  let usageLimits = sdkUsageLimits;
+  if (usageLimits.unavailable && oauthUsage?._tag === "ok") {
+    const fallbackLimits = scopedLimitNames
+      ? yield* recordClaudeUsageResponse(scopedLimitNames, {
+          response: oauthUsage.usage,
+          checkedAt: oauthUsage.checkedAt,
+        })
+      : claudeUsageResponseToLimits({
+          response: oauthUsage.usage,
+          checkedAt: oauthUsage.checkedAt,
+        }).limits;
+    if (!fallbackLimits.unavailable) {
+      usageLimits = fallbackLimits;
+    }
+  } else if (usageLimits.unavailable && oauthUsage?._tag === "rateLimited") {
+    usageLimits = makeUnavailableUsageLimits({
+      checkedAt,
+      reason: "probeFailed",
+      message: "Claude is rate limiting usage checks. Try again later.",
+    });
+  }
+  const resetCredits =
+    !usageLimits.unavailable && oauthUsage?._tag === "ok" ? oauthUsage.resetCredits : undefined;
   const provider = buildServerProvider({
     presentation: CLAUDE_PRESENTATION,
     enabled: claudeSettings.enabled,
