@@ -1,26 +1,45 @@
+import type { SDKControlGetUsageResponse } from "@anthropic-ai/claude-agent-sdk";
 import type {
   ProviderConsumeResetCreditOutcome,
   ServerProviderResetCreditOption,
   ServerProviderResetCredits,
 } from "@t3tools/contracts";
+import { collectUint8StreamText } from "@t3tools/provider-core/server/collectStreamText";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import { HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http";
+import * as ChildProcess from "effect/process/ChildProcess";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- Keychain service names hash CLAUDE_CONFIG_DIR with SHA-256.
+import * as NodeCrypto from "node:crypto";
 
 const API_BASE = "https://api.anthropic.com";
 const PROGRAM = "cedar_ember";
 const GRANT_ID = /^[a-z0-9_-]{1,40}$/;
 const REQUEST_ID = /^[A-Za-z0-9_-]{1,64}$/;
 const COMPLETE_TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
+const CLAUDE_KEYCHAIN_SERVICE = "Claude Code-credentials";
+const CLAUDE_KEYCHAIN_ACCOUNT_PATTERN = /^[a-zA-Z0-9._-]+$/;
+const CLAUDE_KEYCHAIN_FALLBACK_ACCOUNT = "claude-code-user";
+const CLAUDE_KEYCHAIN_TIMEOUT = "2 seconds";
+const RATE_LIMIT_WAIT_FLOOR_MS = [5, 15, 30, 60].map((minutes) => minutes * 60_000);
+const RATE_LIMIT_MAX_WAIT_MS = 60 * 60_000;
 
 const Credentials = Schema.Struct({
-  claudeAiOauth: Schema.optional(Schema.Struct({ accessToken: Schema.optional(Schema.String) })),
+  claudeAiOauth: Schema.optional(
+    Schema.Struct({
+      accessToken: Schema.optional(Schema.String),
+      expiresAt: Schema.optional(Schema.Number),
+    }),
+  ),
 });
+const decodeCredentials = Schema.decodeUnknownOption(Schema.fromJsonString(Credentials));
 const Config = Schema.Struct({
   oauthAccount: Schema.optional(
     Schema.Struct({
@@ -45,9 +64,7 @@ const CedarEmber = Schema.Struct({
   grants: Schema.optional(Schema.Array(Schema.Unknown)),
   next_grant_id: Schema.optional(Schema.NullOr(Schema.String)),
 });
-const UsageResponse = Schema.Struct({
-  cedar_ember: Schema.optional(Schema.NullOr(Schema.Unknown)),
-});
+const RawOauthUsageBody = Schema.Record(Schema.String, Schema.Unknown);
 const decodeCedarEmber = Schema.decodeUnknownOption(CedarEmber);
 const ClaimResponse = Schema.Struct({
   result: Schema.Literals([
@@ -191,13 +208,137 @@ const readJson = Effect.fn("claudeResetCredits.readJson")(function* <S extends S
   );
 });
 
+export interface ClaudeOauthKeychainOptions {
+  readonly customConfigDir?: string | undefined;
+  readonly secureStorageConfigDir?: string | undefined;
+  readonly user?: string | undefined;
+}
+
+export interface ClaudeOauthRateLimitState {
+  readonly untilMs: number;
+  readonly strikes: number;
+}
+
+export const makeClaudeOauthRateLimitState = Ref.make<ClaudeOauthRateLimitState | undefined>(
+  undefined,
+);
+
+export type ClaudeOauthUsageResult =
+  | {
+      readonly _tag: "ok";
+      readonly checkedAt: string;
+      readonly usage: Pick<SDKControlGetUsageResponse, "rate_limits_available" | "rate_limits">;
+      readonly resetCredits: ServerProviderResetCredits | undefined;
+    }
+  | { readonly _tag: "rateLimited"; readonly untilMs: number }
+  | { readonly _tag: "unavailable" };
+
+/** Matches Claude Code's macOS Keychain naming: non-empty config dirs append 8 hex chars of NFC SHA-256. */
+export function claudeKeychainService(options?: ClaudeOauthKeychainOptions): string {
+  const dir =
+    options?.secureStorageConfigDir !== undefined
+      ? options.secureStorageConfigDir
+      : options?.customConfigDir;
+  const trimmed = dir?.trim();
+  if (!trimmed) return CLAUDE_KEYCHAIN_SERVICE;
+  const suffix = NodeCrypto.createHash("sha256")
+    .update(trimmed.normalize("NFC"))
+    .digest("hex")
+    .slice(0, 8);
+  return `${CLAUDE_KEYCHAIN_SERVICE}-${suffix}`;
+}
+
+export function claudeKeychainAccount(user?: string): string {
+  const trimmed = user?.trim();
+  return trimmed && CLAUDE_KEYCHAIN_ACCOUNT_PATTERN.test(trimmed)
+    ? trimmed
+    : CLAUDE_KEYCHAIN_FALLBACK_ACCOUNT;
+}
+
+function retryAfterMs(header: string | undefined, nowMs: number): number {
+  if (!header) return 0;
+  const seconds = Number(header);
+  if (Number.isFinite(seconds)) return Math.max(0, seconds * 1000);
+  const dateMs = Date.parse(header);
+  return Number.isFinite(dateMs) ? Math.max(0, dateMs - nowMs) : 0;
+}
+
+const runSecurityLookup = Effect.fn("claudeResetCredits.runSecurityLookup")(function* (
+  args: ReadonlyArray<string>,
+) {
+  const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+  const child = yield* spawner.spawn(
+    ChildProcess.make("security", args, {
+      stdin: "ignore",
+      shell: false,
+    }),
+  );
+  const [stdout, exitCode] = yield* Effect.all(
+    [collectUint8StreamText({ stream: child.stdout, maxBytes: 64 * 1024 }), child.exitCode],
+    { concurrency: "unbounded" },
+  );
+  if (Number(exitCode) !== 0) return undefined;
+  return stdout.text.trim() || undefined;
+});
+
+const extractUsableToken = (
+  credentials: typeof Credentials.Type,
+  nowMs: number,
+): string | undefined => {
+  const oauth = credentials.claudeAiOauth;
+  const token = oauth?.accessToken?.trim();
+  if (!token) return undefined;
+  if (
+    typeof oauth?.expiresAt === "number" &&
+    Number.isFinite(oauth.expiresAt) &&
+    oauth.expiresAt <= nowMs
+  ) {
+    return undefined;
+  }
+  return token;
+};
+
+const readKeychainAccessToken = Effect.fn("claudeResetCredits.readKeychainAccessToken")(function* (
+  options: ClaudeOauthKeychainOptions | undefined,
+  nowMs: number,
+) {
+  const env = yield* HostProcess.Environment;
+  const service = claudeKeychainService({
+    customConfigDir: options?.customConfigDir,
+    secureStorageConfigDir: options?.secureStorageConfigDir ?? env.CLAUDE_SECURESTORAGE_CONFIG_DIR,
+  });
+  const account = claudeKeychainAccount(options?.user ?? env.USER);
+  const lookups: ReadonlyArray<ReadonlyArray<string>> = [
+    ["find-generic-password", "-a", account, "-w", "-s", service],
+    ["find-generic-password", "-w", "-s", service],
+  ];
+  for (const args of lookups) {
+    const raw = yield* runSecurityLookup(args).pipe(
+      Effect.scoped,
+      Effect.timeout(CLAUDE_KEYCHAIN_TIMEOUT),
+      Effect.orElseSucceed(() => undefined),
+    );
+    if (!raw) continue;
+    const parsed = decodeCredentials(raw);
+    if (Option.isNone(parsed)) continue;
+    const token = extractUsableToken(parsed.value, nowMs);
+    if (token) return token;
+  }
+  return undefined;
+});
+
 const readAccessToken = Effect.fn("claudeResetCredits.readAccessToken")(function* (
   configDir: string,
+  options?: ClaudeOauthKeychainOptions,
 ) {
-  if ((yield* HostProcess.Platform) === "darwin") return undefined;
+  const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+  if ((yield* HostProcess.Platform) === "darwin") {
+    const keychainToken = yield* readKeychainAccessToken(options, nowMs);
+    if (keychainToken) return keychainToken;
+  }
   const path = yield* Path.Path;
   const credentials = yield* readJson(Credentials, path.join(configDir, ".credentials.json"));
-  return credentials.claudeAiOauth?.accessToken?.trim() || undefined;
+  return extractUsableToken(credentials, nowMs);
 });
 
 const withClaudeHeaders = (token: string, version: string) =>
@@ -207,27 +348,91 @@ const withClaudeHeaders = (token: string, version: string) =>
     "user-agent": `claude-cli/${version} (external, cli)`,
   });
 
-export const readClaudeResetCredits = Effect.fn("readClaudeResetCredits")(
-  function* (configDir: string, version: string) {
-    const token = yield* readAccessToken(configDir);
-    if (!token) return undefined;
-    const client = yield* HttpClient.HttpClient;
-    const response = yield* client.execute(
+const recordRateLimit = Effect.fn("claudeResetCredits.recordRateLimit")(function* (
+  rateLimitState: Ref.Ref<ClaudeOauthRateLimitState | undefined> | undefined,
+  retryAfterHeader: string | undefined,
+  nowMs: number,
+) {
+  const previous = rateLimitState ? yield* Ref.get(rateLimitState) : undefined;
+  const strikes = (previous?.strikes ?? 0) + 1;
+  const floor = RATE_LIMIT_WAIT_FLOOR_MS[Math.min(strikes, RATE_LIMIT_WAIT_FLOOR_MS.length) - 1]!;
+  const waitMs = Math.min(
+    RATE_LIMIT_MAX_WAIT_MS,
+    Math.max(floor, retryAfterMs(retryAfterHeader, nowMs)),
+  );
+  const untilMs = nowMs + waitMs;
+  if (rateLimitState) {
+    yield* Ref.set(rateLimitState, { untilMs, strikes });
+  }
+  return untilMs;
+});
+
+/** Single OAuth usage request returning both rate-limit windows and cedar_ember reset credits. */
+export const readClaudeOauthUsage = Effect.fn("readClaudeOauthUsage")(function* (input: {
+  readonly configDir: string;
+  readonly version: string;
+  readonly keychain?: ClaudeOauthKeychainOptions | undefined;
+  readonly rateLimitState?: Ref.Ref<ClaudeOauthRateLimitState | undefined> | undefined;
+}): Effect.fn.Return<
+  ClaudeOauthUsageResult,
+  never,
+  | HttpClient.HttpClient
+  | FileSystem.FileSystem
+  | Path.Path
+  | ChildProcessSpawner.ChildProcessSpawner
+> {
+  const now = yield* DateTime.now;
+  const nowMs = DateTime.toEpochMillis(now);
+  const checkedAt = DateTime.formatIso(now);
+  if (input.rateLimitState) {
+    const wait = yield* Ref.get(input.rateLimitState);
+    if (wait && wait.untilMs > nowMs) {
+      return { _tag: "rateLimited", untilMs: wait.untilMs };
+    }
+  }
+  const token = yield* readAccessToken(input.configDir, input.keychain).pipe(
+    Effect.orElseSucceed(() => undefined),
+  );
+  if (!token) return { _tag: "unavailable" };
+  const client = yield* HttpClient.HttpClient;
+  const response = yield* client
+    .execute(
       HttpClientRequest.get(`${API_BASE}/api/oauth/usage`, {
-        urlParams: { cedar_ember: "1", skip_spend: "1" },
-      }).pipe(withClaudeHeaders(token, version)),
+        urlParams: { cedar_ember: "1" },
+      }).pipe(withClaudeHeaders(token, input.version)),
+    )
+    .pipe(
+      Effect.timeout("10 seconds"),
+      Effect.orElseSucceed(() => undefined),
     );
-    const body = yield* HttpClientResponse.schemaBodyJson(UsageResponse)(
-      yield* HttpClientResponse.filterStatusOk(response),
+  if (!response) return { _tag: "unavailable" };
+  if (response.status === 429) {
+    const untilMs = yield* recordRateLimit(
+      input.rateLimitState,
+      response.headers["retry-after"],
+      nowMs,
     );
-    return claudeResetCreditsToContract(
-      body.cedar_ember,
-      DateTime.toEpochMillis(yield* DateTime.now),
-    );
-  },
-  Effect.timeout("10 seconds"),
-  Effect.orElseSucceed(() => undefined),
-);
+    return { _tag: "rateLimited", untilMs };
+  }
+  const body = yield* HttpClientResponse.filterStatusOk(response).pipe(
+    Effect.flatMap(HttpClientResponse.schemaBodyJson(RawOauthUsageBody)),
+    Effect.timeout("10 seconds"),
+    Effect.orElseSucceed(() => undefined),
+  );
+  if (!body) return { _tag: "unavailable" };
+  if (input.rateLimitState) {
+    yield* Ref.set(input.rateLimitState, undefined);
+  }
+  return {
+    _tag: "ok",
+    checkedAt,
+    usage: {
+      rate_limits_available: true,
+      rate_limits: body as NonNullable<SDKControlGetUsageResponse["rate_limits"]>,
+    },
+    resetCredits: claudeResetCreditsToContract(body.cedar_ember, nowMs),
+  };
+});
 
 export const readClaudeOauthAccount = (accountConfigPath: string) =>
   readJson(Config, accountConfigPath).pipe(
@@ -263,11 +468,12 @@ export const consumeClaudeResetCredit = Effect.fn("consumeClaudeResetCredit")(fu
   readonly version: string;
   readonly grantId: string;
   readonly requestId: string;
+  readonly keychain?: ClaudeOauthKeychainOptions | undefined;
 }) {
   if (!GRANT_ID.test(input.grantId) || !REQUEST_ID.test(input.requestId)) {
     return yield* new ClaudeResetCreditError({ reason: "malformedCredit" });
   }
-  const token = yield* readAccessToken(input.configDir).pipe(
+  const token = yield* readAccessToken(input.configDir, input.keychain).pipe(
     Effect.mapError((cause) => new ClaudeResetCreditError({ reason: "loginUnreadable", cause })),
   );
   const config = yield* readJson(Config, input.accountConfigPath).pipe(

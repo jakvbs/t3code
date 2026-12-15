@@ -72,14 +72,31 @@ describe("claudeResetCreditsToContract", () => {
   });
 });
 
-effectIt.layer(NodeServices.layer)("readClaudeResetCredits", (it) => {
-  it.effect("reads the grants with the CLI's request", () =>
+describe("claudeKeychainService", () => {
+  it("uses the plain service for default config and appends an NFC SHA-256 suffix for custom dirs", () => {
+    expect(ClaudeResetCredits.claudeKeychainService()).toBe("Claude Code-credentials");
+    expect(
+      ClaudeResetCredits.claudeKeychainService({
+        customConfigDir: "/tmp/custom",
+        secureStorageConfigDir: "",
+      }),
+    ).toBe("Claude Code-credentials");
+    expect(ClaudeResetCredits.claudeKeychainService({ customConfigDir: "/tmp/custom" })).toMatch(
+      /^Claude Code-credentials-[a-f0-9]{8}$/,
+    );
+    expect(ClaudeResetCredits.claudeKeychainAccount("jakub")).toBe("jakub");
+    expect(ClaudeResetCredits.claudeKeychainAccount("bad user!")).toBe("claude-code-user");
+  });
+});
+
+effectIt.layer(NodeServices.layer)("readClaudeOauthUsage", (it) => {
+  it.effect("reads both usage windows and reset credits in one OAuth request", () =>
     Effect.gen(function* () {
       const { configDir } = yield* writeLogin;
       const client = HttpClient.make((request) => {
         expect(request.method).toBe("GET");
         expect(request.url).toBe("https://api.anthropic.com/api/oauth/usage");
-        expect(UrlParams.toString(request.urlParams)).toBe("cedar_ember=1&skip_spend=1");
+        expect(UrlParams.toString(request.urlParams)).toBe("cedar_ember=1");
         expect(request.headers.authorization).toBe("Bearer oauth-token");
         expect(request.headers["anthropic-beta"]).toBe("oauth-2025-04-20");
         expect(request.headers["user-agent"]).toBe("claude-cli/2.1.0 (external, cli)");
@@ -87,16 +104,90 @@ effectIt.layer(NodeServices.layer)("readClaudeResetCredits", (it) => {
           HttpClientResponse.fromWeb(
             request,
             Response.json({
+              five_hour: { utilization: 15, resets_at: "2026-09-22T17:00:00Z" },
               cedar_ember: { eligible: true, next_grant_id: "grant_a", grants: [grant({})] },
             }),
           ),
         );
       });
-      const credits = yield* ClaudeResetCredits.readClaudeResetCredits(configDir, "2.1.0").pipe(
+      const result = yield* ClaudeResetCredits.readClaudeOauthUsage({
+        configDir,
+        version: "2.1.0",
+      }).pipe(
         Effect.provideService(HostProcess.Platform, "linux"),
         Effect.provideService(HttpClient.HttpClient, client),
       );
-      expect(credits).toMatchObject({ availableCount: 1, nextCreditId: "grant_a" });
+      expect(result._tag).toBe("ok");
+      if (result._tag === "ok") {
+        expect(result.resetCredits).toMatchObject({ availableCount: 1, nextCreditId: "grant_a" });
+        expect(result.usage.rate_limits_available).toBe(true);
+        expect(result.usage.rate_limits?.five_hour).toEqual({
+          utilization: 15,
+          resets_at: "2026-09-22T17:00:00Z",
+        });
+      }
+    }),
+  );
+
+  it.effect("backs off after 429 without issuing duplicate requests during the wait window", () =>
+    Effect.gen(function* () {
+      const { configDir } = yield* writeLogin;
+      const rateLimitState = yield* ClaudeResetCredits.makeClaudeOauthRateLimitState;
+      let calls = 0;
+      const client = HttpClient.make((request) => {
+        calls += 1;
+        return Effect.succeed(
+          HttpClientResponse.fromWeb(
+            request,
+            new Response(null, { status: 429, headers: { "retry-after": "0" } }),
+          ),
+        );
+      });
+      const first = yield* ClaudeResetCredits.readClaudeOauthUsage({
+        configDir,
+        version: "2.1.0",
+        rateLimitState,
+      }).pipe(
+        Effect.provideService(HostProcess.Platform, "linux"),
+        Effect.provideService(HttpClient.HttpClient, client),
+      );
+      const second = yield* ClaudeResetCredits.readClaudeOauthUsage({
+        configDir,
+        version: "2.1.0",
+        rateLimitState,
+      }).pipe(
+        Effect.provideService(HostProcess.Platform, "linux"),
+        Effect.provideService(HttpClient.HttpClient, client),
+      );
+      expect(first._tag).toBe("rateLimited");
+      expect(second._tag).toBe("rateLimited");
+      expect(calls).toBe(1);
+    }),
+  );
+
+  it.effect("skips expired stored OAuth tokens without calling the API", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const configDir = yield* fs.makeTempDirectoryScoped();
+      yield* fs.writeFileString(
+        path.join(configDir, ".credentials.json"),
+        '{"claudeAiOauth":{"accessToken":"expired-token","expiresAt":0}}',
+      );
+      let calls = 0;
+      const client = HttpClient.make((request) => {
+        calls += 1;
+        return Effect.succeed(HttpClientResponse.fromWeb(request, Response.json({})));
+      });
+      const result = yield* ClaudeResetCredits.readClaudeOauthUsage({
+        configDir,
+        version: "2.1.0",
+      }).pipe(
+        Effect.provideService(HostProcess.Platform, "linux"),
+        Effect.provideService(HttpClient.HttpClient, client),
+      );
+      expect(result).toEqual({ _tag: "unavailable" });
+      expect(calls).toBe(0);
     }),
   );
 });
