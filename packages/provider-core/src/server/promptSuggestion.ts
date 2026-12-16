@@ -43,9 +43,36 @@ export function canSuggestPrompt(turn: {
   );
 }
 
-/** Instruction for providers that predict the next prompt by sampling a throwaway turn. */
-export const PROMPT_SUGGESTION_INSTRUCTION =
-  "Predict the human user's next message in their own words, under 20 words. Never mimic automatic notifications. If there's no clear follow-up, reply with nothing. Output only the message. Do not use tools.";
+/** Instruction for providers that suggest a next step by sampling a throwaway turn. */
+export const PROMPT_SUGGESTION_INSTRUCTION = `Suggest the smallest concrete next action that helps
+the user make observable progress toward their goal.
+
+Prefer doing, building, trying, demonstrating and
+experiencing over further discussion and research.
+
+When enough information is available, help the user
+move from thinking to doing.
+
+When learning, prefer interactive examples, exercises
+and predictions with immediate feedback.
+
+When building, prefer a working increment, a failing
+test, a prototype or an observable before/after result.
+
+When uncertain, suggest the smallest experiment
+that can resolve a decision.
+
+Do not introduce new research directions, speculative
+problems or additional abstractions unless they block
+the current objective.
+
+Never mimic automatic notifications.
+Never presume approval or consent.
+If no useful action remains, return nothing.
+
+Write as the user, in their language and style,
+in under 20 words. Do not use tools.
+Output only the suggested message.`;
 
 const ATTACHMENT_PLACEHOLDER_OPENING = ATTACHMENT_ONLY_BOOTSTRAP_PROMPT.slice(
   0,
