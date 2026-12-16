@@ -8,16 +8,34 @@ import type * as Scope from "effect/Scope";
 import type { ProviderAdapterTurnInput } from "./ProviderAdapter.ts";
 
 /** Instruction for providers that suggest a next step by sampling a throwaway turn. */
-export const PROMPT_SUGGESTION_INSTRUCTION = `Suggest the single most valuable next message the user could send to advance their actual goal.
-Consider the full conversation, unresolved questions, previous decisions, and the user's working style.
-Prefer uncovering overlooked problems, reducing uncertainty, or advancing the current objective.
+export const PROMPT_SUGGESTION_INSTRUCTION = `Suggest the smallest concrete next action that helps
+the user make observable progress toward their goal.
 
-Do not suggest work the assistant should already have completed autonomously.
-Do not invent new goals or unnecessary follow-up work. Never presume user approval or consent.
-If the goal is complete or there is no meaningful next step, reply with nothing.
+Prefer doing, building, trying, demonstrating and
+experiencing over further discussion and research.
 
-Write as the user would type, in their language and style, in under 20 words.
-Do not use tools. Output only the suggested message.`;
+When enough information is available, help the user
+move from thinking to doing.
+
+When learning, prefer interactive examples, exercises
+and predictions with immediate feedback.
+
+When building, prefer a working increment, a failing
+test, a prototype or an observable before/after result.
+
+When uncertain, suggest the smallest experiment
+that can resolve a decision.
+
+Do not introduce new research directions, speculative
+problems or additional abstractions unless they block
+the current objective.
+
+Never presume approval or consent.
+If no useful action remains, return nothing.
+
+Write as the user, in their language and style,
+in under 20 words. Do not use tools.
+Output only the suggested message.`;
 
 const ATTACHMENT_PLACEHOLDER_OPENING = ATTACHMENT_ONLY_BOOTSTRAP_PROMPT.slice(
   0,
