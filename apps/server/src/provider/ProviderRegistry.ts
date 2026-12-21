@@ -110,6 +110,7 @@ export class ProviderRegistry extends Context.Service<
       /** Directory the driver scans; the snapshot stays keyed by `cwd`. Defaults to `cwd`. */
       readonly scanCwd?: string;
       readonly fresh?: boolean;
+      readonly workspaceOnly?: boolean;
       /** Skip providers whose scan finds only skills and commands. */
       readonly modelsOnly?: boolean;
     }) => Effect.Effect<ReadonlyArray<ServerProvider>>;
@@ -1374,6 +1375,7 @@ export const layer = Layer.effect(
       readonly cwd: string;
       readonly scanCwd?: string;
       readonly fresh?: boolean;
+      readonly workspaceOnly?: boolean;
       readonly modelsOnly?: boolean;
       // Set by an instance's own report that its workspace skills changed.
       readonly rescan?: ProviderInstance;
@@ -1403,7 +1405,8 @@ export const layer = Layer.effect(
         ? (yield* Ref.get(workspaceRefreshesRef)).get(input.rescan)?.get(input.cwd)
         : undefined;
       if (runningScan) yield* Deferred.await(runningScan);
-      if (input.fresh) {
+      const refreshMachine = input.fresh && !input.workspaceOnly;
+      if (refreshMachine) {
         yield* updateProviders((providers) =>
           providers.map((candidate) =>
             candidate.instanceId === input.instanceId
@@ -1441,7 +1444,7 @@ export const layer = Layer.effect(
       }
       const token = yield* Deferred.make<void>();
       // A machine refresh can change this cwd's snapshot, so the scan publishes against the result.
-      const refreshMachineSnapshot = input.fresh
+      const refreshMachineSnapshot = refreshMachine
         ? (instance.invalidateCaches ?? Effect.void).pipe(
             Effect.andThen(refreshInstance(input.instanceId)),
             Effect.andThen(Ref.get(providersRef)),
@@ -1522,7 +1525,7 @@ export const layer = Layer.effect(
           const inFlight = yield* Ref.modify(workspaceRefreshesRef, (refreshes) => {
             const current = refreshes.get(instance);
             const running = current?.get(input.cwd);
-            if (!input.fresh && running) return [running, refreshes] as const;
+            if (!refreshMachine && running) return [running, refreshes] as const;
             const next = new Map(refreshes);
             next.set(instance, new Map(current).set(input.cwd, token));
             return [undefined, next] as const;

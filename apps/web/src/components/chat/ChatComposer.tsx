@@ -346,6 +346,7 @@ import { parseCodexFeedbackCommand } from "@t3tools/client-runtime/state/threads
 import {
   providerSkillHasFile,
   providerSkillInstructions,
+  refreshSlashMenuSkills,
   resolveProviderSkillsForCwd,
   resolveProviderSlashCommandsForCwd,
 } from "@t3tools/client-runtime/providerSkills";
@@ -1555,6 +1556,17 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       composerEnvironmentContexts.length,
   });
   const composerTriggerKind = composerTrigger?.kind ?? null;
+  const slashMenuOpen = composerTriggerKind === "slash-command";
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Rescan when entering the slash menu, independent of query edits.
+  useEffect(() => {
+    if (slashMenuOpen && environmentId && selectedInstanceId && gitCwd) {
+      refreshSlashMenuSkills(appAtomRegistry, serverEnvironment.refreshProviders, {
+        environmentId,
+        instanceId: selectedInstanceId,
+        cwd: gitCwd,
+      });
+    }
+  }, [slashMenuOpen, environmentId, selectedInstanceId, gitCwd]);
   const slashCommandAtPromptStart =
     composerTrigger?.kind === "slash-command" &&
     isTriggerAtPromptStart(
