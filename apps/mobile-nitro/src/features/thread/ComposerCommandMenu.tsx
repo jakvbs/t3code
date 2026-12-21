@@ -3,6 +3,7 @@ import {
   settleComposerSearch,
 } from "@t3tools/client-runtime/composer-editor/trigger-continuation";
 import { MACHINE_SYMBOLS } from "@t3tools/client-runtime/machine-symbols";
+import { serverEnvironment } from "../../state/server.ts";
 import { useAtomValue } from "@effect/atom-react";
 import { appThreadOpens } from "@t3tools/client-runtime/state/thread-search";
 import {
@@ -29,6 +30,7 @@ import {
   providerSkillSearchText,
   type ProviderSkillSourceKind,
   resolveProviderSkillSourceKind,
+  refreshSlashMenuSkills,
   resolveProviderSkillsForCwd,
   resolveProviderSlashCommandsForCwd,
 } from "@t3tools/client-runtime/providerSkills";
@@ -1198,6 +1200,16 @@ export const ComposerCommandMenu = memo(
       providers.find((candidate) => candidate.instanceId === picks.selection?.instanceId) ?? null;
     const instanceId = provider?.instanceId ?? null;
     const open = props.trigger !== null;
+    const slashMenuOpen = props.trigger?.kind === "slash-command";
+    useEffect(() => {
+      if (slashMenuOpen && environmentId && instanceId && cwd) {
+        refreshSlashMenuSkills(appAtomRegistry, serverEnvironment.refreshProviders, {
+          environmentId,
+          instanceId,
+          cwd,
+        });
+      }
+    }, [slashMenuOpen, environmentId, instanceId, cwd]);
     // Defer pre-scanning checkout skills past the thread-open transition unless the menu is open.
     useEffect(() => {
       if (!cwd || !instanceId) return;
