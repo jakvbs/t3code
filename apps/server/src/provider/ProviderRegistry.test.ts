@@ -187,6 +187,7 @@ const makeWorkspaceRescanHarness = Effect.gen(function* () {
     readonly cwd: string;
     readonly result: Deferred.Deferred<ProviderWorkspaceSnapshot>;
   }>();
+  const invalidations = yield* Ref.make(0);
   const makeInstance = Effect.gen(function* () {
     const rescans = yield* Queue.unbounded<string>();
     const reports = yield* Queue.unbounded<string>();
@@ -209,6 +210,7 @@ const makeWorkspaceRescanHarness = Effect.gen(function* () {
         streamChanges: Stream.empty,
         applyUsageLimits: () => Effect.void,
       },
+      invalidateCaches: Ref.update(invalidations, (n) => n + 1),
       // A pull-based stream pulls the next report only after the registry queued the last.
       workspaceRescans: Stream.fromQueue(rescans).pipe(
         Stream.tap((cwd) => Queue.offer(reports, cwd)),
@@ -285,6 +287,7 @@ const makeWorkspaceRescanHarness = Effect.gen(function* () {
     (providers) => providers[0]?.workspaceRescannedAt,
   );
   return {
+    invalidations,
     first,
     makeInstance,
     instances,
@@ -2542,6 +2545,26 @@ it.layer(
           assert.equal(yield* Queue.size(h.scans), 0);
           assert.isUndefined(yield* h.skillsOf("/workspace"));
         }),
+    );
+
+    it.effect("refreshes current slash menu skills without invalidating the machine catalog", () =>
+      Effect.gen(function* () {
+        const h = yield* makeWorkspaceRescanHarness;
+        yield* h.seed("/workspace");
+        const pending = yield* h.registry
+          .refreshWorkspaceSnapshot({
+            instanceId: h.first.instance.instanceId,
+            cwd: "/workspace",
+            fresh: true,
+            workspaceOnly: true,
+          })
+          .pipe(Effect.forkChild);
+        const complete = yield* h.nextScan("/workspace");
+        yield* complete("walk");
+        yield* Fiber.join(pending);
+        assert.deepEqual(yield* h.skillsOf("/workspace"), ["walk"]);
+        assert.equal(yield* Ref.get(h.invalidations), 0);
+      }),
     );
 
     it.effect("rescans a requested cwd whose snapshot is still current", () =>

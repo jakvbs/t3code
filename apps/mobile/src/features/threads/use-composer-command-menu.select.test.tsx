@@ -345,3 +345,59 @@ it.each([
   expect(consumed).toBe(false);
   act(() => root.unmount());
 });
+
+it("rescans a cached workspace once per slash menu opening, not per query change", async () => {
+  (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+  const checkedAt = "2026-01-01T00:00:00.000Z";
+  vi.useFakeTimers({ now: Date.parse(checkedAt), toFake: ["Date"] });
+  const environmentId = EnvironmentId.make("slash-menu");
+  const provider = {
+    instanceId: "codex",
+    driver: "codex",
+    skills: [],
+    slashCommands: [],
+    workspaceSnapshots: [{ cwd: "/project", checkedAt, skills: [], slashCommands: [] }],
+  } as unknown as NonNullable<
+    Parameters<typeof useComposerCommandMenu>[0]["selectedProviderStatus"]
+  >;
+  vi.mocked(serverEnvironment.providersValueAtom).mockReturnValue(Atom.make([provider]));
+  const run = vi.spyOn(serverEnvironment.refreshProviders, "run");
+  let menu: ReturnType<typeof useComposerCommandMenu>;
+  function Probe({ text }: { readonly text: string }) {
+    menu = useComposerCommandMenu({
+      draftMessage: text,
+      ownerKey: "slash",
+      environmentId,
+      projectCwd: "/project",
+      selectedProviderStatus: provider,
+      hasThread: true,
+      hasCompactableConversation: false,
+      onChangeDraftMessage: vi.fn(),
+      onOpenModelPicker: vi.fn(),
+    });
+    return null;
+  }
+  const root = createRoot(document.createElement("div"));
+  const type = async (text: string) => {
+    await act(async () => root.render(<Probe text={text} />));
+    await act(async () => menu.onSelectionChange({ start: text.length, end: text.length }));
+  };
+  try {
+    await type("");
+    expect(run).not.toHaveBeenCalled();
+    await type("/");
+    expect(run).toHaveBeenCalledWith(expect.anything(), {
+      environmentId,
+      input: { instanceId: "codex", cwd: "/project", fresh: true, workspaceOnly: true },
+    });
+    await type("/walk");
+    expect(run).toHaveBeenCalledTimes(1);
+    await type("");
+    await type("/");
+    expect(run).toHaveBeenCalledTimes(2);
+  } finally {
+    act(() => root.unmount());
+    run.mockRestore();
+    vi.useRealTimers();
+  }
+});

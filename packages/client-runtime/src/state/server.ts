@@ -1939,7 +1939,7 @@ export function createServerEnvironmentAtoms<R, E>(
           yield* servers.value.recordProviderRefresh(environmentId, {
             instanceId,
             cwd,
-            fresh: input.fresh === true,
+            fresh: input.fresh === true && !input.workspaceOnly,
             providers: result.providers,
             startedProvider: provider,
             ...(startedToken === undefined ? {} : { registrationToken: startedToken }),
@@ -1955,6 +1955,7 @@ export function createServerEnvironmentAtoms<R, E>(
             input.instanceId ?? null,
             input.cwd ?? null,
             input.fresh ?? false,
+            input.workspaceOnly ?? false,
             input.refreshModels ?? false,
             input.modelCatalogOnly ?? false,
             input.limitsOnly ?? false,

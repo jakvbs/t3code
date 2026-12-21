@@ -2613,6 +2613,7 @@ export const layerServerConfigWsRpc = (options: {
                   instanceId: input.instanceId,
                   cwd: input.cwd,
                   scanCwd: yield* projectService.workspaceScanDirectory(input.cwd),
+                  workspaceOnly: input.workspaceOnly === true,
                   fresh: input.fresh === true,
                 })
               : input.reloadSecrets === true

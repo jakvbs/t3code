@@ -10,11 +10,13 @@ import {
   type ServerProviderSlashCommand,
 } from "@t3tools/contracts/server";
 import * as Atom from "effect/reactivity/Atom";
+import type * as AtomRegistry from "effect/reactivity/AtomRegistry";
 
 import { deadlineStore } from "./clock.ts";
 import { maskMarkdownFrontmatter } from "@t3tools/shared/markdownFrontmatter";
 import { getProviderClient } from "./providerClients.ts";
 import type { RetainedSkillMentions } from "./state/environmentServers.ts";
+import type { createServerEnvironmentAtoms } from "./state/server.ts";
 import { type AtomCommand, runAtomCommand } from "./state/runtime.ts";
 
 export function providerSkillInstructions(
@@ -369,6 +371,20 @@ interface ProviderWorkspaceSnapshotRefreshTarget {
   readonly environmentId: EnvironmentId;
   readonly instanceId: ProviderInstanceId;
   readonly cwd: string;
+}
+
+/** Show cached items immediately and rescan only the open menu's checkout in the background. */
+export function refreshSlashMenuSkills(
+  registry: AtomRegistry.AtomRegistry,
+  refreshProviders: ReturnType<typeof createServerEnvironmentAtoms>["refreshProviders"],
+  { environmentId, instanceId, cwd }: ProviderWorkspaceSnapshotRefreshTarget,
+): void {
+  void runAtomCommand(
+    registry,
+    refreshProviders,
+    { environmentId, input: { instanceId, cwd, fresh: true, workspaceOnly: true } },
+    { reportFailure: false },
+  );
 }
 
 /**

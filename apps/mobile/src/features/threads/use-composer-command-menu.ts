@@ -1,3 +1,4 @@
+import { serverEnvironment } from "../../state/server";
 import { threadPullRequestKeyOf } from "@t3tools/client-runtime/thread-pull-requests";
 import * as Dialog from "../../components/ui/Dialog";
 import type { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
@@ -61,6 +62,7 @@ import {
   getProviderSlashCommandsForSlashMenu,
   isProviderSkillUserInvocable,
   providerSkillSearchText,
+  refreshSlashMenuSkills,
   resolveProviderSkillsForCwd,
   resolveProviderSlashCommandsForCwd,
 } from "@t3tools/client-runtime/providerSkills";
@@ -407,6 +409,17 @@ export function useComposerCommandMenu({
     }
     return detectComposerMenuTrigger(draftMessage, selection.end);
   })();
+  const slashMenuOpen = trigger?.kind === "slash-command";
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Rescan when entering the slash menu, independent of query edits.
+  useEffect(() => {
+    if (slashMenuOpen && environmentId && selectedProviderInstanceId && projectCwd) {
+      refreshSlashMenuSkills(appAtomRegistry, serverEnvironment.refreshProviders, {
+        environmentId,
+        instanceId: selectedProviderInstanceId,
+        cwd: projectCwd,
+      });
+    }
+  }, [slashMenuOpen, environmentId, selectedProviderInstanceId, projectCwd]);
   const pathSearch = useComposerPathSearch({
     environmentId,
     cwd: trigger?.kind === "path" ? projectCwd : null,
