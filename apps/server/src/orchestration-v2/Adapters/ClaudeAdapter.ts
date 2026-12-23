@@ -1,3 +1,4 @@
+import { sandboxActive } from "../../process/outerSandbox.ts";
 import * as Layer from "effect/Layer";
 import * as DocumentText from "../../provider/DocumentText.ts";
 import {
@@ -2419,6 +2420,40 @@ const subagentInstructions =
       },
     });
 
+const bashInput = Schema.is(
+  Schema.Struct({
+    command: Schema.String,
+    timeout: Schema.optional(Schema.Number),
+    run_in_background: Schema.optional(Schema.Boolean),
+  }),
+);
+const bashDeadline: HookCallback = (hook) => {
+  if (
+    hook.hook_event_name !== "PreToolUse" ||
+    hook.tool_name !== "Bash" ||
+    !bashInput(hook.tool_input)
+  )
+    return Promise.resolve({});
+  const input = hook.tool_input;
+  if (input.run_in_background && input.timeout === undefined) return Promise.resolve({});
+  const limit = Math.min(3600000, Math.max(1, Math.trunc(input.timeout ?? 300000)));
+  // Leave SDK authorization and the command body unchanged. The launch line
+  // is outside its redirections so a final comment, heredoc or pipe stays valid.
+  return Promise.resolve({
+    hookSpecificOutput: {
+      hookEventName: "PreToolUse" as const,
+      updatedInput: {
+        ...input,
+        command:
+          "/usr/bin/setsid -f /usr/bin/python3 -I /opt/t3/jobs/deadline.py $BASHPID " +
+          limit +
+          " </dev/null >/dev/null\n" +
+          input.command,
+      },
+    },
+  });
+};
+
 export function makeClaudeQueryOptions(input: {
   readonly modelSelection: ModelSelection;
   readonly modelCatalog?: ClaudeModelCatalog;
@@ -2629,9 +2664,12 @@ export function makeClaudeQueryOptions(input: {
         ...launchAppendSystemPrompt,
       ].join("\n\n"),
     },
-    ...(deviceInstructions || browserInstructions || input.onStop !== undefined
+    ...(sandboxActive() || deviceInstructions || browserInstructions || input.onStop !== undefined
       ? {
           hooks: {
+            ...(sandboxActive()
+              ? { PreToolUse: [{ matcher: "Bash", hooks: [bashDeadline] }] }
+              : {}),
             ...(deviceInstructions || browserInstructions
               ? {
                   SubagentStart: [

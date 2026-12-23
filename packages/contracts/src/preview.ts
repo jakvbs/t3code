@@ -335,6 +335,8 @@ export type PreviewEvent = typeof PreviewEvent.Type;
 const LocalServerPort = Schema.Int.check(Schema.isGreaterThan(0)).check(Schema.isLessThan(65536));
 
 export const DiscoveredLocalServer = Schema.Struct({
+  /** Broker endpoint on the Linux appliance. Browsers see the original port. */
+  forwardPort: Schema.optionalKey(LocalServerPort),
   host: TrimmedNonEmptyString,
   port: LocalServerPort,
   url: Url,

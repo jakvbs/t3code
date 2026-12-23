@@ -1708,6 +1708,12 @@ export function createServerEnvironmentAtoms<R, E>(
       execute: (input: EnvironmentRpcInput<typeof WS_METHODS.serverGetHostResources>) =>
         request(WS_METHODS.serverGetHostResources, input).pipe(Effect.timeout("5 seconds")),
     }),
+    sessionHome: createEnvironmentRpcQueryAtomFamily(runtime, {
+      label: "environment-data:server:session-home",
+      tag: WS_METHODS.serverGetSessionHome,
+      staleTimeMs: 5_000,
+      idleTtlMs: 0,
+    }),
     sessionJobHistory: createEnvironmentRpcQueryAtomFamily(runtime, {
       label: "environment-data:server:job-history",
       tag: WS_METHODS.serverGetSessionJobOutput,
@@ -2172,6 +2178,10 @@ export function createServerEnvironmentAtoms<R, E>(
     readSessionResources: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:server:read-session-resources",
       tag: WS_METHODS.serverGetHostResources,
+    }),
+    setSessionPaused: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:set-session-paused",
+      tag: WS_METHODS.serverSetSessionPaused,
     }),
     stopSessionJob: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:server:stop-session-job",

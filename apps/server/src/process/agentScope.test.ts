@@ -269,6 +269,7 @@ describe("AgentScope service", () => {
             terminalThreadId: "a",
           });
           expect(terminal.args).not.toContain("/opt/t3/job-lab/scope.sh");
+          expect(terminal.args).toContain("/opt/t3/workspaces/enter.py");
         }),
       { sandboxUnit: "rehearsal.service" },
     ),
@@ -288,7 +289,7 @@ describe("AgentScope service", () => {
               survivesRestart: true,
             });
             expect(launch.args).toContain("--property=BindsTo=rehearsal.service");
-            expect(launch.args).toContain("--property=After=rehearsal.service");
+            expect(launch.args).toContain("--property=Before=rehearsal.service");
             expect(launch.unit).toMatch(/^t3code-terminal-owner[0-9a-f]{32}-[0-9a-f]{8}\.scope$/);
           }),
         { sandboxUnit: "rehearsal.service" },
@@ -597,7 +598,7 @@ describe("AgentScope service", () => {
             .map((args) => args.slice(4));
         yield* launch;
         yield* launch;
-        expect(memoryLimits()).toEqual([[`MemoryHigh=${10 * GiB}`, `MemoryMax=${12 * GiB}`]]);
+        expect(memoryLimits()).toEqual([[`MemoryHigh=${12 * GiB}`, `MemoryMax=${14 * GiB}`]]);
 
         // A VM balloon or `pct set --memory` grows RAM while the server keeps running.
         memory.total = 22 * GiB;
@@ -607,9 +608,9 @@ describe("AgentScope service", () => {
         failingVerbs.delete("set-property");
         yield* launch;
         yield* launch;
-        const grown = [`MemoryHigh=${16 * GiB}`, `MemoryMax=${18 * GiB}`];
+        const grown = [`MemoryHigh=${16.5 * GiB}`, `MemoryMax=${19.25 * GiB}`];
         expect(memoryLimits()).toEqual([
-          [`MemoryHigh=${10 * GiB}`, `MemoryMax=${12 * GiB}`],
+          [`MemoryHigh=${12 * GiB}`, `MemoryMax=${14 * GiB}`],
           grown,
           grown,
           grown,
@@ -618,7 +619,7 @@ describe("AgentScope service", () => {
         // Without swap, MemoryHigh only throttles; MemoryMax must OOM-kill the runaway.
         memory.swapKb = 0;
         yield* launch;
-        expect(memoryLimits().at(-1)).toEqual(["MemoryHigh=infinity", `MemoryMax=${18 * GiB}`]);
+        expect(memoryLimits().at(-1)).toEqual(["MemoryHigh=infinity", `MemoryMax=${19.25 * GiB}`]);
       }),
     ),
   );

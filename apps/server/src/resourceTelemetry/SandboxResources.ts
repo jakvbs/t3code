@@ -1,3 +1,4 @@
+import { workspacePorts } from "../process/sessionWorkspace.ts";
 import { MacHostSample, type SandboxResources, type ThreadId } from "@t3tools/contracts";
 import type { AgentScopeShape } from "@t3tools/shared/AgentScope";
 import * as Clock from "effect/Clock";
@@ -146,8 +147,14 @@ export function makeSandboxResources(fs: FileSystem.FileSystem, scope: AgentScop
               "0::" + group.path.slice(root.length)
           )
             return [];
+          // Linux read(0, ...) on arm64 and amd64. Ignore ordinary polling and
+          // unblockable providers and terminals outside a command cgroup.
+          const waiting =
+            group.jobId !== undefined &&
+            /^(?:63|0) 0x0 /.test(yield* file("/proc/" + pid + "/syscall"));
           return [
             {
+              ...(waiting ? { waitingForStdin: true } : {}),
               pid: Number(pid),
               agent: group.agent,
               ...(group.jobId ? { jobId: group.jobId } : {}),
@@ -199,8 +206,12 @@ export function makeSandboxResources(fs: FileSystem.FileSystem, scope: AgentScop
         }),
       { concurrency: 4 },
     );
+    const ports = yield* workspacePorts(threadId);
     return {
       threadId,
+      ...(ports === undefined
+        ? {}
+        : { ports: ports.filter((p) => processes.some((proc) => proc.pid === p.pid)) }),
       sampledAt: time,
       host,
       cores: quota / period,
@@ -215,6 +226,7 @@ export function makeSandboxResources(fs: FileSystem.FileSystem, scope: AgentScop
   const stop = Effect.fn("SandboxResources.stop")(function* (
     threadId: ThreadId,
     expected: readonly string[],
+    pause?: Effect.Effect<boolean>,
   ) {
     const groups = yield* owned(threadId);
     // Compare the entire live set. The client cannot supply a path or select a replacement scope.
@@ -224,6 +236,7 @@ export function makeSandboxResources(fs: FileSystem.FileSystem, scope: AgentScop
       groups.some((g, i) => g.unit !== expected[i])
     )
       return false;
+    if (pause && !(yield* pause)) return false;
     const result = yield* Effect.forEach(
       groups,
       (g) =>
@@ -233,7 +246,9 @@ export function makeSandboxResources(fs: FileSystem.FileSystem, scope: AgentScop
         ),
       { concurrency: 4 },
     );
-    return result.every(Boolean);
+    if (result.every(Boolean)) return true;
+    // The voluntary interruption can have removed a scope before the write.
+    return (yield* owned(threadId)).length === 0;
   });
   const stopJob = Effect.fn("SandboxResources.stopJob")(function* (
     threadId: ThreadId,

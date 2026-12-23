@@ -1,5 +1,5 @@
 #!/bin/bash -p
-# Providers that reset BASH_ENV can still select this shell. Keep flags and input intact.
+# Providers that reset BASH_ENV can still select this shell. Preserve command flags and explicit redirections.
 set -e
 # shellcheck source=entry.sh
 source /opt/t3/jobs/entry.sh

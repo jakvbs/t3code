@@ -34,6 +34,24 @@ export function SandboxLoad({
   const canClose = useEnvironmentScope(environmentId, AuthTerminalOperateScope);
   const stop = useAtomCommand(serverEnvironment.stopSessionProcesses);
 
+  const toggle = useAtomCommand(serverEnvironment.setSessionPaused);
+  const pause = async () => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      const result = await toggle({
+        environmentId,
+        input: { threadId: data.threadId, paused: !data.automationPaused },
+      });
+      if (result._tag !== "Success" || !result.value)
+        toastManager.add({
+          type: "error",
+          title: gt`Could not update the session queue. Check the thread and try again.`,
+        });
+    } finally {
+      setBusy(false);
+    }
+  };
   const session = view === "session";
   const host = view === "host" ? data.host : null;
   const sample = session ? data.session : data.sandbox;
@@ -53,7 +71,7 @@ export function SandboxLoad({
     try {
       if (
         !(await ensureLocalApi().dialogs.confirm(
-          gt`Force stop this session’s agent, terminals and background processes? Unsaved work may be lost.`,
+          gt`Pause automation and stop this session’s agent, terminals and background processes? Unsaved work may be lost.`,
           { variant: "destructive" },
         ))
       )
@@ -148,6 +166,26 @@ export function SandboxLoad({
           )}
         </div>
       )}
+      {session && canMaintain && canOperate && data.automationPaused !== undefined ? (
+        <div className="mx-2.5 mt-1 flex items-center justify-between gap-2 text-xs">
+          <span className="text-muted-foreground">
+            {data.automationPaused ? gt`Queue paused` : gt`Automation`}
+          </span>
+          <Button
+            size="xs"
+            variant={data.automationPaused ? "outline" : "ghost-muted"}
+            disabled={busy}
+            onClick={() => void pause()}
+            title={
+              data.automationPaused
+                ? gt`Allow delegation and resume queued work`
+                : gt`Let current work finish. Hold new tasks and automatic replies.`
+            }
+          >
+            {data.automationPaused ? gt`Resume` : gt`Pause`}
+          </Button>
+        </div>
+      ) : null}
       {session &&
         (count === 0 ? (
           <p className="px-2.5 pt-1 text-xs text-muted-foreground">{gt`No active processes`}</p>

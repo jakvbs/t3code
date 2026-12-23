@@ -611,6 +611,9 @@ export const sameThreadGroup = (
 ) => a?.id === b?.id && a?.name === b?.name && iconKey(a?.icon) === iconKey(b?.icon);
 
 export const OrchestrationV2AppThread = Schema.Struct({
+  /** Persisted even with an empty queue. Only queue.resume releases this hold. */
+  automationPaused: Schema.optional(Schema.Boolean),
+  workspacePredecessor: Schema.optional(ThreadId),
   ...OrchestrationV2CreationFields,
   id: ThreadId,
   projectId: ProjectId,
@@ -3819,6 +3822,7 @@ export const OrchestrationV2Command = Schema.Union([
   }),
   Schema.Struct({
     type: Schema.Literal("thread.metadata.update"),
+    pauseAutomation: Schema.optional(Schema.Literal(true)),
     commandId: CommandId,
     threadId: ThreadId,
     title: Schema.optional(TrimmedNonEmptyString),
@@ -4142,6 +4146,8 @@ export const OrchestrationV2Command = Schema.Union([
   }),
   Schema.Struct({
     type: Schema.Literal("delegated_task.request"),
+    targetProjectId: Schema.optional(ProjectId),
+    workspacePredecessor: Schema.optional(ThreadId),
     ...OrchestrationV2CreationFields,
     commandId: CommandId,
     parentThreadId: ThreadId,

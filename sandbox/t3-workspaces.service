@@ -1,0 +1,22 @@
+[Unit]
+Description=T3 private session workspaces
+After=nftables.service
+Requires=nftables.service
+ConditionPathExists=/etc/t3-work
+ConditionPathExists=/var/lib/t3-workspaces/current
+ConditionPathExists=!/mnt/mac
+
+[Service]
+Type=simple
+ExecStartPre=/usr/sbin/nft list chain inet t3work forward
+ExecStart=/usr/bin/python3 -I -B /opt/t3/workspaces/manager.py
+RuntimeDirectory=t3-workspaces
+RuntimeDirectoryMode=0755
+KillMode=mixed
+Restart=on-failure
+TimeoutStopSec=10
+StandardOutput=null
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

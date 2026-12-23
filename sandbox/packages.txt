@@ -53,3 +53,7 @@ libavif16
 libglib2.0-0t64
 yq
 rustup
+postgresql-16
+postgresql-client-16
+redis-server
+btrfs-progs

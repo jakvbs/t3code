@@ -9,11 +9,22 @@ fi
 test "$(id -u jakub)" = 1000
 test "$(id -G jakub)" = 1000
 sed -i 's|http://ports.ubuntu.com|https://ports.ubuntu.com|g' /etc/apt/sources.list
+# Session services start lazily. Never create a shared cluster or Redis server.
+install -d -m755 /etc/postgresql-common/createcluster.d
+echo 'create_main_cluster = false' >/etc/postgresql-common/createcluster.d/t3.conf
+systemctl mask postgresql.service redis-server.service
 apt-get update -qq
 DEBIAN_FRONTEND=noninteractive xargs apt-get install -y --no-install-recommends < /opt/t3/packages.txt
 ln -sfn /usr/bin/fdfind /usr/local/bin/fd
 loginctl enable-linger jakub
 test "$(getent passwd jakub | cut -d: -f6)" = /Users/jakub
+install -m 755 /opt/t3/workspaces/t3-env /usr/local/bin/t3-env
+install -m 644 /opt/t3/t3-workspaces.service /etc/systemd/system/
+install -d -m755 /var/lib/t3-workspaces/{images,work,output,shared} /opt/t3/templates/postgres
+seed=$(runuser -u jakub -- mktemp -d /Users/jakub/seed.XXXXXXXX)
+runuser -u jakub -- /bin/bash /opt/t3/workspaces/postgres-template.sh "$seed"
+mv "$seed/pgdata" /opt/t3/templates/postgres/16-v1
+rm -rf -- "$seed"
 install -m 755 /opt/t3/host /usr/local/bin/host
 chmod 755 /opt/t3/jobs/bash /opt/t3/jobs/scope.sh
 install -m 644 /opt/t3/t3-work.nft /etc/nftables.conf

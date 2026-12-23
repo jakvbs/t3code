@@ -15,10 +15,18 @@ t3_enter_job() {
     # Only the session's tool shell is connected to its command output file.
     t3code-claude-*)
       [[ -n "${CLAUDE_CODE_SESSION_ID:-}" && -f /proc/self/fd/1 && -f /proc/self/fd/2 ]] || return 0
+      # Only the SDK's command shell inherits this open socket. Closing the
+      # provider's own stdin would also close the SDK protocol. Bash installs
+      # redirections, here-docs and pipeline fds after this startup hook.
+      if [[ ! -t 0 && -S /proc/self/fd/0 ]]; then exec </dev/null; fi
       tag=_ ;;
     # Ignore provider support scripts launched by shebang, such as a Git wrapper.
     # A user script started by an instrumented command already belongs to that job.
     *) [[ -n "${BASH_EXECUTION_STRING:-}" || "${BASH_SOURCE[2]:-}" == /opt/t3/jobs/bash ]] || return 0
+      # Only the SDK's command shell inherits this open socket. Closing the
+      # provider's own stdin would also close the SDK protocol. Bash installs
+      # redirections, here-docs and pipeline fds after this startup hook.
+      if [[ ! -t 0 && -S /proc/self/fd/0 ]]; then exec </dev/null; fi
       tag=_ ;;
   esac
   [[ "$tag" =~ ^[a-zA-Z0-9_:.-]{1,140}$ ]] || tag=_

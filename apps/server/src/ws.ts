@@ -1,3 +1,5 @@
+import { jobOutputDirectory, prepareWorkspace, workspaceHome } from "./process/sessionWorkspace.ts";
+import { sandboxActive } from "./process/outerSandbox.ts";
 import { revokeHost } from "./process/hostBridge.ts";
 import {
   AcpRegistryOperationError,
@@ -2450,6 +2452,7 @@ export const layerServerConfigWsRpc = (options: {
           cwd: config.cwd,
           hostname: yield* HostProcess.Hostname,
           homeDirectory: yield* HostProcess.HomeDirectory,
+          ...(sandboxActive() ? { sessionWorkspaces: true } : {}),
           keybindingsConfigPath: config.keybindingsConfigPath,
           keybindings: keybindingsConfig.keybindings,
           issues: keybindingsConfig.issues,
@@ -3517,6 +3520,46 @@ const layerWsRpc = (
             Effect.orDie,
             Effect.map((id) => CommandId.make(`server:${tag}:${id}`)),
           );
+        const setSessionPaused = Effect.fn("ws.setSessionPaused")(
+          function* (threadId: ThreadId, paused: boolean) {
+            const commandId = yield* serverCommandId(paused ? "pause" : "resume");
+            yield* orchestrationEngine.dispatch(
+              paused
+                ? {
+                    type: "thread.metadata.update",
+                    threadId,
+                    commandId,
+                    pauseAutomation: true,
+                  }
+                : { type: "queue.resume", threadId, commandId },
+            );
+            return true;
+          },
+          Effect.orElseSucceed(() => false),
+        );
+        const pauseAndStopSession = Effect.fn("ws.pauseAndStopSession")(
+          function* (threadId: ThreadId) {
+            if (!(yield* setSessionPaused(threadId, true))) return false;
+            // Commit intent before cgroup.kill. A deliberate Stop must not be
+            // reported as a provider crash or interrupt a different workspace.
+            yield* orchestrationEngine.dispatch({
+              type: "thread.stop",
+              commandId: yield* serverCommandId("stop-session"),
+              threadId,
+              stopDelegatedTasks: false,
+              reason: "Stopped from the session resource panel.",
+            });
+            // The provider confirms interrupts asynchronously. Bound the grace
+            // period so an unresponsive provider cannot prevent cleanup.
+            for (let attempt = 0; attempt < 20; attempt++) {
+              const shell = yield* orchestrationEngine.getThreadShell(threadId);
+              if (!shell?.activeRunId) break;
+              yield* Effect.sleep("75 millis");
+            }
+            return true;
+          },
+          Effect.orElseSucceed(() => false),
+        );
         const resolvePullRequestSyncKey = (reference: PullRequestRef) =>
           reference.host !== undefined && reference.repository.includes("/")
             ? Effect.succeed(pullRequestSyncKey(reference))
@@ -4492,17 +4535,51 @@ const layerWsRpc = (
             return Effect.gen(function* () {
               const snapshot = yield* hostResources.read;
               const sandboxResources = yield* sandbox.read(threadId);
-              return sandboxResources ? { ...snapshot, sandboxResources } : snapshot;
+              if (!sandboxResources) return snapshot;
+              const automationPaused = yield* orchestrationEngine
+                .getThreadRecords(threadId, [])
+                .pipe(
+                  Effect.map(({ thread }) => thread.automationPaused === true),
+                  Effect.orElseSucceed(() => undefined),
+                );
+              return {
+                ...snapshot,
+                sandboxResources: {
+                  ...sandboxResources,
+                  ...(automationPaused === undefined ? {} : { automationPaused }),
+                },
+              };
             });
           },
+          [WS_METHODS.serverGetSessionHome]: ({ threadId }) =>
+            authorizeEffect(
+              AuthOrchestrationReadScope,
+              Effect.gen(function* () {
+                if (!sandboxActive()) return null;
+                const { thread } = yield* orchestrationEngine.getThreadRecords(threadId, []);
+                if (thread.deletedAt !== null) return null;
+                const project = yield* projectService.getShell(thread.projectId);
+                const cwd = thread.worktreePath ?? Option.getOrUndefined(project)?.workspaceRoot;
+                yield* prepareWorkspace(
+                  threadId,
+                  thread.lineage.parentThreadId,
+                  thread.workspacePredecessor,
+                  undefined,
+                  cwd,
+                );
+                return workspaceHome(threadId);
+              }).pipe(Effect.orElseSucceed(() => null)),
+            ),
           [WS_METHODS.serverGetSessionJobOutput]: ({ threadId, jobId, after }) =>
             authorizeEffect(
               AuthDiagnosticsReadScope,
               authorizeEffect(
                 AuthOrchestrationReadScope,
-                readJobOutput(config.stateDir, threadId, jobId, after),
+                readJobOutput(jobOutputDirectory(threadId), threadId, jobId, after),
               ),
             ),
+          [WS_METHODS.serverSetSessionPaused]: ({ threadId, paused }) =>
+            authorizeEffect(AuthOrchestrationOperateScope, setSessionPaused(threadId, paused)),
           [WS_METHODS.serverStopSessionJob]: ({ threadId, jobId }) =>
             authorizeEffect(
               AuthTerminalOperateScope,
@@ -4516,7 +4593,10 @@ const layerWsRpc = (
               AuthTerminalOperateScope,
               authorizeEffect(
                 AuthOrchestrationOperateScope,
-                (hostResources.sandbox?.stop(threadId, groups) ?? Effect.succeed(false)).pipe(
+                (
+                  hostResources.sandbox?.stop(threadId, groups, pauseAndStopSession(threadId)) ??
+                  Effect.succeed(false)
+                ).pipe(
                   Effect.tap((stopped) =>
                     Effect.sync(() => {
                       if (stopped) revokeHost(threadId);

@@ -182,6 +182,7 @@ export const SandboxJobOutput = Schema.Struct({
 });
 export type SandboxJobOutput = typeof SandboxJobOutput.Type;
 export const SandboxResources = Schema.Struct({
+  automationPaused: Schema.optionalKey(Schema.Boolean),
   threadId: ThreadId,
   sampledAt: NonNegativeInt,
   host: Schema.NullOr(MacHostSample),
@@ -191,12 +192,16 @@ export const SandboxResources = Schema.Struct({
   session: LoadSample,
   groups: Schema.Array(NonBlankString),
   jobs: Schema.Array(SandboxJob),
+  ports: Schema.optionalKey(
+    Schema.Array(Schema.Struct({ port: PositiveInt, forwardPort: PositiveInt, pid: PositiveInt })),
+  ),
   processes: Schema.Array(
     Schema.Struct({
       pid: PositiveInt,
       name: NonBlankString,
       agent: NonBlankString,
       jobId: Schema.optionalKey(NonBlankString),
+      waitingForStdin: Schema.optionalKey(Schema.Boolean),
       rss: Schema.NullOr(NonNegativeInt),
     }),
   ),

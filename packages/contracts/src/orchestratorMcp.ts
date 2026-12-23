@@ -147,7 +147,7 @@ export const OrchestratorMcpTarget = Schema.Struct({
   projectId: Schema.optional(
     ProjectId.annotate({
       description:
-        "With `environmentId`: its project to run in. Default: the one with this project's repository.",
+        "Starting project. Defaults to your project here or its matching repository on a linked environment.",
     }),
   ),
 });
@@ -201,10 +201,10 @@ export const OrchestratorMcpDelegateTaskInput = Schema.Struct({
   ),
   title: Schema.optional(OrchestratorMcpTitle),
   role: Schema.optional(OrchestratorMcpTaskRole),
-  isolation: Schema.optional(
-    Schema.Literals(["shared", "worktree"]).annotate({
+  resumeFrom: Schema.optional(
+    ThreadId.annotate({
       description:
-        "'shared' (default): parent checkout. 'worktree': new prepared checkout from the parent commit, for a separate checkout or PR per child. Uncommitted edits stay out.",
+        "Local only. Take over the private workspace of your stopped child using its childThreadId.",
     }),
   ),
   mode: Schema.optional(

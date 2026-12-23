@@ -2743,7 +2743,7 @@ it.effect("a task cancelled while the box is unreachable is stopped there after 
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
-it.effect("delegations stay in the peer project root unless worktree isolation is asked for", () =>
+it.effect("delegations use the peer root and refuse workspace transfers between machines", () =>
   Effect.scoped(
     Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;
@@ -2776,15 +2776,6 @@ it.effect("delegations stay in the peer project root unless worktree isolation i
         model: "gpt-5.4",
       };
 
-      const shared = yield* a.call("delegate_task", {
-        task: "Inspect the repo in place.",
-        target,
-        isolation: "shared",
-        clientRequestId: "shared",
-      });
-      expect(shared.isError, JSON.stringify(shared.content)).toBe(false);
-      expect((yield* Ref.get(thread.launchedWith))?.workspaceStrategy).toEqual({ type: "root" });
-
       const omitted = yield* a.call("delegate_task", {
         task: "Inspect the repo with default isolation.",
         target,
@@ -2793,17 +2784,13 @@ it.effect("delegations stay in the peer project root unless worktree isolation i
       expect(omitted.isError, JSON.stringify(omitted.content)).toBe(false);
       expect((yield* Ref.get(thread.launchedWith))?.workspaceStrategy).toEqual({ type: "root" });
 
-      const worktree = yield* a.call("delegate_task", {
-        task: "Edit in a separate worktree.",
+      const invalid = yield* a.call("delegate_task", {
+        task: "Continue the other worker.",
         target,
-        isolation: "worktree",
-        clientRequestId: "worktree",
+        resumeFrom: "thread:local-child",
       });
-      expect(worktree.isError, JSON.stringify(worktree.content)).toBe(false);
-      expect((yield* Ref.get(thread.launchedWith))?.workspaceStrategy).toMatchObject({
-        type: "worktree",
-        startFromOrigin: true,
-      });
+      expect(invalid.isError).toBe(true);
+      expect(JSON.stringify(invalid.content)).toContain("local to this sandbox");
     }),
   ).pipe(Effect.provide(Layer.merge(NodeHttpServer.layerTest, NodeServices.layer))),
 );

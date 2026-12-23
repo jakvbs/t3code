@@ -52,7 +52,18 @@ export function ThreadJobsPanel({
   const gt = useGT();
   const snapshot = useThreadResourceSnapshot(environmentId, threadId);
   const data = snapshot?.sandboxResources?.threadId === threadId ? snapshot.sandboxResources : null;
-  const ports = useThreadDiscoveredPorts({ environmentId, threadId });
+  const legacyPorts = useThreadDiscoveredPorts({ environmentId, threadId });
+  const ports: ReadonlyArray<DiscoveredLocalServer> =
+    data?.ports?.map(({ port, forwardPort, pid }) => ({
+      host: "127.0.0.1",
+      port,
+      forwardPort,
+      pid,
+      url: "http://127.0.0.1:" + port,
+      terminal: null,
+      agent: { threadId },
+      processName: data.processes.find((p) => p.pid === pid)?.name ?? null,
+    })) ?? legacyPorts;
   const canMaintain = useEnvironmentScope(environmentId, AuthEnvironmentMaintainScope);
   const canOperate = useEnvironmentScope(environmentId, AuthOrchestrationOperateScope);
   const canClose = useEnvironmentScope(environmentId, AuthTerminalOperateScope);
@@ -147,7 +158,7 @@ export function ThreadJobsPanel({
       ) : null}
       {rows.length ? (
         <div className="max-h-96 divide-y divide-border/60 overflow-y-auto">
-          {rows.map(({ job, label, command, background, ports: jobPorts }) => (
+          {rows.map(({ job, label, command, background, processes, ports: jobPorts }) => (
             <div key={job.id} className="py-1">
               <div className="flex items-start gap-1">
                 <button
@@ -166,6 +177,9 @@ export function ThreadJobsPanel({
                   ) : null}
                   {background ? (
                     <span className="text-xs text-muted-foreground">{gt`Background`}</span>
+                  ) : null}
+                  {processes.some((p) => p.waitingForStdin) ? (
+                    <span className="text-xs text-destructive">{gt`Waiting for stdin`}</span>
                   ) : null}
                   <JobUsage job={job} />
                 </button>

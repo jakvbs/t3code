@@ -14,12 +14,15 @@ done
 echo "${controllers[*]}" > "$root/cgroup.subtree_control"
 [[ -r "$root/runtime/memory.current" && -r "$root/runtime/cpu.stat" ]]
 export T3_PROVIDER_PID=$$
-export T3_JOB_DB="$2"
 export BASH_ENV=/opt/t3/jobs/entry.sh
 if [[ "$1" != codex ]]; then
   export SHELL=/opt/t3/jobs/bash
   export PATH=/opt/t3/jobs:"$PATH"
-  if [[ "$1" == claude ]]; then export CLAUDE_CODE_SHELL="$SHELL"; fi
+  if [[ "$1" == claude ]]; then
+    export CLAUDE_CODE_SHELL="$SHELL"
+    export BASH_DEFAULT_TIMEOUT_MS="${BASH_DEFAULT_TIMEOUT_MS:-300000}"
+    export BASH_MAX_TIMEOUT_MS="${BASH_MAX_TIMEOUT_MS:-3600000}"
+  fi
 fi
-shift 2
-exec "$@"
+shift
+exec /usr/bin/python3 -I /opt/t3/workspaces/enter.py "$@"

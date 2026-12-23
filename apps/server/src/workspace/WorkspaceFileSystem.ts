@@ -31,6 +31,7 @@ import * as Semaphore from "effect/Semaphore";
 
 import { makeIsServerInternalPath } from "../auth/serverInternalPaths.ts";
 import * as KnownWorkspaces from "./KnownWorkspaces.ts";
+import { sessionFilePath } from "../process/sessionWorkspace.ts";
 import * as WorkspaceEntries from "./WorkspaceEntries.ts";
 import * as WorkspacePaths from "./WorkspacePaths.ts";
 import { fileHeaderMimeType } from "./fileHeaderMimeType.ts";
@@ -319,10 +320,11 @@ export const make = Effect.gen(function* () {
   ) {
     const resolveRealpath = yield* Realpath;
     const requestedPath = input.relativePath;
-    const hostPath =
+    const expanded =
       requestedPath.startsWith("~/") || requestedPath.startsWith("~\\")
         ? expandHomePath(requestedPath, yield* HostProcess.HomeDirectory)
         : yield* toHostPath(requestedPath);
+    const hostPath = sessionFilePath(input.cwd, expanded);
     if (
       isNetworkPath(hostPath) &&
       !KnownWorkspaces.isWithinRoot(path, path.resolve(hostPath), path.resolve(input.cwd))

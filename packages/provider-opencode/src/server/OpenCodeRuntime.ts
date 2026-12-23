@@ -818,7 +818,19 @@ const makeOpenCodeRuntime = Effect.gen(function* () {
     yield* Ref.set(stdoutRef, null);
     yield* Ref.set(stderrRef, null);
 
-    const url = readyOption.value;
+    let url = readyOption.value;
+    if (launch.forwardPort) {
+      // The service binds in its session. Never send its password to an
+      // unrelated process listening on the same number in the appliance.
+      const local = yield* launch.forwardPort(port);
+      if (local === undefined) {
+        return yield* new OpenCodeRuntimeError({
+          operation: "startOpenCodeServerProcess",
+          detail: "OpenCode is not listening in its private workspace.",
+        });
+      }
+      url = "http://127.0.0.1:" + local;
+    }
     const version = yield* (
       input.verify?.(url) ??
       createOpenCodeSdkClient({

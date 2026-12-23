@@ -5,6 +5,7 @@ import * as NodeFS from "node:fs";
 import * as NodeHttp from "node:http";
 import * as NodeOS from "node:os";
 import * as NodeReadline from "node:readline";
+import { repositoryBridge } from "./repositories.mjs";
 import { startCommand } from "./command.mjs";
 import { SessionGrants } from "./grants.mjs";
 const profile = JSON.parse(NodeFS.readFileSync(new URL("./profile.json", import.meta.url), "utf8"));
@@ -112,6 +113,7 @@ const relay = NodeChildProcess.spawn(
   },
 );
 const send = (msg) => relay.stdin.write(JSON.stringify(msg) + "\n");
+const catalog = repositoryBridge({ root: NodeOS.homedir() + "/.repos", orb, machineId, send });
 const reply = (id, fields) => send({ type: "reply", id, ...fields });
 function cancel(id) {
   const call = calls.get(id);
@@ -177,6 +179,9 @@ function launch({ id, threadId, op, args, input }) {
 NodeReadline.createInterface({ input: relay.stdout }).on("line", (line) => {
   const msg = JSON.parse(line);
   switch (msg.type) {
+    case "snapshot":
+      void catalog.snapshot(msg);
+      break;
     case "ready":
       reset();
       online = true;
@@ -199,6 +204,7 @@ NodeReadline.createInterface({ input: relay.stdout }).on("line", (line) => {
   }
 });
 function stop(code) {
+  catalog.close();
   reset();
   relay.stdin.end();
   process.exit(code);

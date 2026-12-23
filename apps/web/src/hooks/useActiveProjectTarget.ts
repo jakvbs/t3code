@@ -1,3 +1,4 @@
+import { useSessionPath } from "~/hooks/useSessionCwd";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type { ScopedThreadRef } from "@t3tools/contracts/environment";
@@ -24,7 +25,10 @@ export function useActiveProjectTarget(): ActiveProjectTarget | null {
           candidate.environmentId === thread.environmentId && candidate.id === thread.projectId,
       )
     : null;
-  const cwd = thread?.worktreePath ?? project?.workspaceRoot;
+  const sessionPath = useSessionPath(
+    activeThread ? scopeThreadRef(activeThread.environmentId, activeThread.id) : null,
+  );
+  const cwd = sessionPath(thread?.worktreePath ?? project?.workspaceRoot);
 
   if (!thread || !threadId || !project || !cwd) return null;
 

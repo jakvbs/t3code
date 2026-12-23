@@ -17,6 +17,7 @@ import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Semaphore from "effect/Semaphore";
 
+import { workspacePorts } from "./sessionWorkspace.ts";
 import { inOuterSandbox, scopeOwner, scopeAgent } from "./outerSandbox.ts";
 import * as ServerConfig from "../config.ts";
 import * as ProcessRunner from "../processRunner.ts";
@@ -40,13 +41,13 @@ const GiB = 1024 ** 3;
 
 /**
  * Agents leave about 6 GB free before throttling and 4 GB before an OOM kill (at
- * least half and three quarters of RAM go to agents) so the server and sshd keep
+ * least three quarters and seven eighths of RAM go to agents) so the server and sshd keep
  * working. Without swap, MemoryHigh stalls every agent and never reaches the kill.
  */
 function agentSliceMemoryLimits(totalBytes: number, hasSwap: boolean) {
   return {
-    high: hasSwap ? Math.max(totalBytes - 6 * GiB, Math.floor(totalBytes / 2)) : "infinity",
-    max: Math.max(totalBytes - 4 * GiB, Math.floor(totalBytes * 0.75)),
+    high: hasSwap ? Math.max(totalBytes - 6 * GiB, Math.floor(totalBytes * 0.75)) : "infinity",
+    max: Math.max(totalBytes - 4 * GiB, Math.floor(totalBytes * 0.875)),
   };
 }
 
@@ -686,7 +687,11 @@ export const make = Effect.gen(function* () {
       }
       yield* scope.applyMemoryLimits;
       const owner = !shared ? (terminalThreadId ?? threadId) : undefined;
-      const unit = unitName(owner ? `${name}-owner${scopeOwner(owner)}` : name, "scope");
+      // Inventory and capability probes also need private roots, without a
+      // thread's host access. The shared Chromium service has its own broker.
+      const workspace =
+        owner ?? (runtime && name !== "preview-browser" ? "inventory:" + name : undefined);
+      const unit = unitName(workspace ? `${name}-owner${scopeOwner(workspace)}` : name, "scope");
       if (owner) registerHostScope(unit, owner);
       // An agent outlives a tool's OOM kill. Terminals and preview browsers have no agent to spare.
       const continuing = scope.supportsOomPolicy && (shared === true || threadId !== undefined);
@@ -706,7 +711,9 @@ export const make = Effect.gen(function* () {
           "--property=TimeoutStopSec=1s",
           "--property=Delegate=yes",
           "--property=BindsTo=" + service,
-          "--property=After=" + service,
+          // A planned restart closes the server's event readers before
+          // systemd terminates idle providers. An early exit looked like a crash.
+          "--property=Before=" + service,
           ...(scope.supportsOomPolicy
             ? [`--property=OOMPolicy=${continuing ? "continue" : "stop"}`]
             : []),
@@ -719,19 +726,29 @@ export const make = Effect.gen(function* () {
           : { command: anchor(resolved), args };
       // Only a server-configured runtime can instrument an owned provider. Never use tool input.
       const jobRuntime = owner && threadId ? jobRuntimeFor(unit) : undefined;
+      const privateChild =
+        workspace && runtime && !jobRuntime
+          ? {
+              command: "/usr/bin/python3",
+              args: ["-I", "/opt/t3/workspaces/enter.py", child.command, ...child.args],
+            }
+          : child;
       return {
+        ...(workspace && name === "opencode"
+          ? {
+              forwardPort: (port: number) =>
+                workspacePorts(workspace).pipe(
+                  Effect.map((ports) => ports?.find((entry) => entry.port === port)?.forwardPort),
+                ),
+            }
+          : {}),
         ...agentScopeCommand({
           ...(jobRuntime
             ? {
                 command: path.join(jobRuntime, "scope.sh"),
-                args: [
-                  name,
-                  path.join(stateDir, "job-output.sqlite"),
-                  child.command,
-                  ...child.args,
-                ],
+                args: [name, child.command, ...child.args],
               }
-            : child),
+            : privateChild),
           scope: systemdScope,
           shell,
         }),

@@ -52,7 +52,6 @@ import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
-import * as FileSystem from "effect/FileSystem";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -2645,322 +2644,115 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService provider resolution", (it)
     }),
   );
 
-  // docs/user/multi-repo-projects.md: each repository branches from the thread's base branch.
-  it.effect(
-    "starts a worktree child of a multi-repository project from the parent task folder's branch",
-    () =>
-      Effect.gen(function* () {
-        // The parent works in its task folder on its own branch; the project folder is not a repository.
-        const workspaceRoot = "/work/several-repos";
-        const commands: Array<OrchestrationV2ServerCommand> = [];
-        const task = makeSubagent({
-          id: taskId,
-          threadId: parentThreadId,
-          childThreadId,
-          providerInstanceId: codexInstanceId,
-          model: "gpt-5.4",
-          status: "running",
-        });
-        const notARepository = (cwd: string) =>
-          new GitCommandError({
-            operation: "GitVcsDriver.resolveCommit",
-            command: "git rev-parse --verify HEAD^{commit}",
-            cwd,
-            detail: "fatal: not a git repository (or any of the parent directories): .git",
-          });
-        yield* Effect.gen(function* () {
-          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
-          const result = yield* service
-            .delegateTask(scope, {
-              task: "Add a line to a/README.md.",
-              isolation: "worktree",
-              mode: "async",
-              clientRequestId: "worktree-several-repos-parent-branch",
-            })
-            .pipe(Effect.result);
-          assert.isTrue(
-            Result.isSuccess(result),
-            `worktree isolation was refused: ${Result.isFailure(result) ? result.failure.message : ""}`,
-          );
-          assert.deepInclude((commands[0] as { workspaceStrategy?: object }).workspaceStrategy, {
-            baseRef: "feature/parent",
-            repositories: [{ path: `${workspaceRoot}/a` }],
-          });
-        }).pipe(
-          Effect.provide(
-            layerOrchestratorMcp({
-              providers: [
-                providerSnapshot({
-                  instanceId: codexInstanceId,
-                  driver: ProviderDriverKind.make("codex"),
-                  model: "gpt-5.4",
-                }),
-              ],
-              adapterInstanceIds: [codexInstanceId],
-              wrapThreads: (real) =>
-                ThreadManagementService.ThreadManagementService.of({
-                  ...real,
-                  hasReceipt: () => Effect.succeed(false),
-                  getThreadRecords: (threadId) =>
-                    Effect.succeed(
-                      threadId === parentThreadId
-                        ? (() => {
-                            const parent = parentProjection(commands.length > 0 ? [task] : []);
-                            return {
-                              ...parent,
-                              thread: {
-                                ...parent.thread,
-                                worktreePath: "/work/task-folders/parent/several-repos",
-                                branch: "feature/parent",
-                              },
-                            };
-                          })()
-                        : childProjection,
-                    ),
-                  dispatch: (command) =>
-                    Effect.sync(() => {
-                      commands.push(command);
-                      return {
-                        sequence: 1,
-                        storedEvents: [subagentUpdatedEvent(1, task)],
-                      };
-                    }),
-                }),
-              wrapProjects: (real) =>
-                ProjectService.ProjectService.of({
-                  ...real,
-                  getById: () =>
-                    Effect.succeedSome(
-                      makeProject({ id: projectId, title: "parent", workspaceRoot }),
-                    ),
-                }),
-              wrapThreadLaunch: (real) =>
-                ThreadLaunchService.ThreadLaunchService.of({
-                  ...real,
-                  isNonGitProject: () => Effect.succeed(true),
-                  childWorktreeRepositories: () => Effect.succeed([{ path: `${workspaceRoot}/a` }]),
-                }),
-              wrapGit: (real) =>
-                GitVcsDriver.GitVcsDriver.of({
-                  ...real,
-                  resolveCommit: ({ cwd }) => Effect.fail(notARepository(cwd)),
-                }),
-            }),
-          ),
+  it.effect.each([
+    "folder",
+    "another project",
+    "successor",
+    "active predecessor",
+    "retry",
+  ] as const)("prepares a private session without creating a checkout for %s", (scenario) =>
+    Effect.gen(function* () {
+      const commands: Array<OrchestrationV2ServerCommand> = [];
+      const other = ProjectId.make("project:other");
+      const old = ThreadId.make("thread:stopped");
+      const task = makeSubagent({
+        id: taskId,
+        threadId: parentThreadId,
+        childThreadId,
+        providerInstanceId: codexInstanceId,
+        model: "gpt-5.4",
+        status: "running",
+      });
+      const input = {
+        task: "Change a and b together.",
+        ...(scenario === "another project" ? { target: { projectId: other } } : {}),
+        ...(scenario === "successor" || scenario === "active predecessor"
+          ? { resumeFrom: old }
+          : {}),
+        ...(scenario === "retry" ? { clientRequestId: "single-request" } : {}),
+      };
+      yield* Effect.gen(function* () {
+        const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+        const result = yield* service.delegateTask(scope, input).pipe(Effect.result);
+        if (scenario === "active predecessor") {
+          assert.isTrue(Result.isFailure(result));
+          assert.lengthOf(commands, 0);
+          return;
+        }
+        assert.isTrue(
+          Result.isSuccess(result),
+          Result.isFailure(result) ? result.failure.message : "",
         );
-      }),
-  );
-
-  // docs/user/multi-repo-projects.md: each repository starts from the thread's base branch
-  // where it has one, so the child's launch has to carry the parent's branch, not only its commit.
-  it.effect(
-    "names the parent's branch as a worktree child's base so other repositories can match it",
-    () =>
-      Effect.scoped(
-        Effect.gen(function* () {
-          const fileSystem = yield* FileSystem.FileSystem;
-          const git = yield* GitVcsDriver.GitVcsDriver;
-          const workspaceRoot = yield* fileSystem.realPath(
-            yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-mcp-delegate-base-" }),
-          );
-          for (const args of [
-            ["init", "-b", "main"],
-            ["config", "user.email", "delegate@example.test"],
-            ["config", "user.name", "Delegate"],
-            ["commit", "--allow-empty", "-m", "main"],
-            ["checkout", "-b", "release"],
-            ["commit", "--allow-empty", "-m", "release"],
-          ]) {
-            yield* git.execute({ operation: "delegate-base-test", cwd: workspaceRoot, args });
-          }
-          const commands: Array<OrchestrationV2ServerCommand> = [];
-          const task = makeSubagent({
-            id: taskId,
-            threadId: parentThreadId,
-            childThreadId,
-            providerInstanceId: codexInstanceId,
-            model: "gpt-5.4",
-            status: "running",
-          });
-          yield* Effect.gen(function* () {
-            const service = yield* OrchestratorMcpService.OrchestratorMcpService;
-            yield* service.delegateTask(scope, {
-              task: "Change a and b together.",
-              isolation: "worktree",
-              mode: "async",
-              clientRequestId: "worktree-parent-branch",
-            });
-            const workspaceStrategy = (commands[0] as { workspaceStrategy?: unknown })
-              .workspaceStrategy;
-            assert.include(
-              JSON.stringify(workspaceStrategy),
-              "release",
-              "the child's workspace names only the parent's commit, so other repositories fall back to their default branch",
-            );
-          }).pipe(
-            Effect.provide(
-              layerOrchestratorMcp({
-                providers: [
-                  providerSnapshot({
-                    instanceId: codexInstanceId,
-                    driver: ProviderDriverKind.make("codex"),
-                    model: "gpt-5.4",
+        assert.lengthOf(commands, 1);
+        const command = commands[0];
+        assert.isTrue(command?.type === "delegated_task.request");
+        if (command?.type !== "delegated_task.request") return;
+        assert.isUndefined(command.workspaceStrategy);
+        assert.equal(command.targetProjectId, scenario === "another project" ? other : undefined);
+        assert.equal(command.workspacePredecessor, scenario === "successor" ? old : undefined);
+        if (scenario === "retry") {
+          yield* service.delegateTask({ ...scope, requestNamespace: "reconnected" }, input);
+          assert.equal(commands[1]?.commandId, command.commandId);
+        }
+      }).pipe(
+        Effect.provide(
+          layerOrchestratorMcp({
+            providers: [
+              providerSnapshot({
+                instanceId: codexInstanceId,
+                driver: ProviderDriverKind.make("codex"),
+                model: "gpt-5.4",
+              }),
+            ],
+            adapterInstanceIds: [codexInstanceId],
+            wrapThreads: (real) =>
+              ThreadManagementService.ThreadManagementService.of({
+                ...real,
+                hasReceipt: () => Effect.succeed(commands.length > 0),
+                getThreadRecords: (id) =>
+                  Effect.succeed(
+                    id === parentThreadId
+                      ? parentProjection(commands.length ? [task] : [])
+                      : childProjection,
+                  ),
+                getThreadShell: (id) =>
+                  Effect.succeed({
+                    ...liveThreadShell(id),
+                    activeRunId: scenario === "active predecessor" ? parentRunId : null,
+                    lineage: {
+                      parentThreadId,
+                      relationshipToParent: "subagent",
+                      rootThreadId: parentThreadId,
+                    },
                   }),
-                ],
-                adapterInstanceIds: [codexInstanceId],
-                wrapThreads: (real) =>
-                  ThreadManagementService.ThreadManagementService.of({
-                    ...real,
-                    hasReceipt: () => Effect.succeed(false),
-                    getThreadRecords: (threadId) =>
-                      Effect.succeed(
-                        threadId === parentThreadId
-                          ? (() => {
-                              const parent = parentProjection(commands.length > 0 ? [task] : []);
-                              return {
-                                ...parent,
-                                thread: { ...parent.thread, worktreePath: null, branch: "release" },
-                              };
-                            })()
-                          : childProjection,
-                      ),
-                    dispatch: (command) =>
-                      Effect.sync(() => {
-                        commands.push(command);
-                        return {
-                          sequence: 1,
-                          storedEvents: [subagentUpdatedEvent(1, task)],
-                        };
-                      }),
-                  }),
-                wrapProjects: (real) =>
-                  ProjectService.ProjectService.of({
-                    ...real,
-                    getById: () =>
-                      Effect.succeedSome(
-                        makeProject({ id: projectId, title: "parent", workspaceRoot }),
-                      ),
-                  }),
-                wrapThreadLaunch: (real) =>
-                  ThreadLaunchService.ThreadLaunchService.of({
-                    ...real,
-                    isNonGitProject: () => Effect.succeed(false),
-                    childWorktreeRepositories: () => Effect.undefined,
+                dispatch: (command) =>
+                  Effect.sync(() => {
+                    commands.push(command);
+                    return { sequence: 1, storedEvents: [subagentUpdatedEvent(1, task)] };
                   }),
               }),
-            ),
-          );
-        }),
-      ),
-  );
-
-  // Past TASK_FOLDER_DEFAULT_REPOSITORIES_MAX the launch's default selection takes none,
-  // and delegate_task cannot name repositories, so a Git-root project must pass them itself.
-  it.effect(
-    "a worktree child of a Git-root project with more than 8 nested repositories gets them",
-    () =>
-      Effect.scoped(
-        Effect.gen(function* () {
-          const fileSystem = yield* FileSystem.FileSystem;
-          const git = yield* GitVcsDriver.GitVcsDriver;
-          const workspaceRoot = yield* fileSystem.realPath(
-            yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-mcp-delegate-nested-" }),
-          );
-          for (const args of [
-            ["init", "-b", "main"],
-            ["config", "user.email", "delegate@example.test"],
-            ["config", "user.name", "Delegate"],
-            ["commit", "--allow-empty", "-m", "root"],
-          ]) {
-            yield* git.execute({ operation: "delegate-nested-test", cwd: workspaceRoot, args });
-          }
-          const nested = Array.from({ length: 9 }, (_, index) => ({
-            path: `${workspaceRoot}/nested${index + 1}`,
-          }));
-          const commands: Array<OrchestrationV2ServerCommand> = [];
-          const task = makeSubagent({
-            id: taskId,
-            threadId: parentThreadId,
-            childThreadId,
-            providerInstanceId: codexInstanceId,
-            model: "gpt-5.4",
-            status: "running",
-          });
-          yield* Effect.gen(function* () {
-            const service = yield* OrchestratorMcpService.OrchestratorMcpService;
-            const result = yield* service
-              .delegateTask(scope, {
-                task: "List your folder.",
-                isolation: "worktree",
-                mode: "async",
-                clientRequestId: "worktree-git-root-many-nested",
-              })
-              .pipe(Effect.result);
-            // Refusing with a reason is also acceptable; launching silently without them is not.
-            if (Result.isFailure(result)) return;
-            const workspaceStrategy = (commands[0] as { workspaceStrategy?: object })
-              .workspaceStrategy;
-            assert.deepInclude(
-              workspaceStrategy,
-              { repositories: nested, discoveredOptional: true },
-              `the child launched without the project's nested repositories: ${JSON.stringify(workspaceStrategy)}`,
-            );
-          }).pipe(
-            Effect.provide(
-              layerOrchestratorMcp({
-                providers: [
-                  providerSnapshot({
-                    instanceId: codexInstanceId,
-                    driver: ProviderDriverKind.make("codex"),
-                    model: "gpt-5.4",
-                  }),
-                ],
-                adapterInstanceIds: [codexInstanceId],
-                wrapThreads: (real) =>
-                  ThreadManagementService.ThreadManagementService.of({
-                    ...real,
-                    hasReceipt: () => Effect.succeed(false),
-                    getThreadRecords: (threadId) =>
-                      Effect.succeed(
-                        threadId === parentThreadId
-                          ? (() => {
-                              const parent = parentProjection(commands.length > 0 ? [task] : []);
-                              return {
-                                ...parent,
-                                thread: { ...parent.thread, worktreePath: null, branch: "main" },
-                              };
-                            })()
-                          : childProjection,
-                      ),
-                    dispatch: (command) =>
-                      Effect.sync(() => {
-                        commands.push(command);
-                        return {
-                          sequence: 1,
-                          storedEvents: [subagentUpdatedEvent(1, task)],
-                        };
-                      }),
-                  }),
-                wrapProjects: (real) =>
-                  ProjectService.ProjectService.of({
-                    ...real,
-                    getById: () =>
-                      Effect.succeedSome(
-                        makeProject({ id: projectId, title: "parent", workspaceRoot }),
-                      ),
-                  }),
-                wrapThreadLaunch: (real) =>
-                  ThreadLaunchService.ThreadLaunchService.of({
-                    ...real,
-                    isNonGitProject: () => Effect.succeed(false),
-                    // What the project's task-folder plan offers for its 9 tracked repositories.
-                    childWorktreeRepositories: () => Effect.succeed(nested),
-                  }),
+            wrapProjects: (real) =>
+              ProjectService.ProjectService.of({
+                ...real,
+                getById: (id) =>
+                  Effect.succeedSome(
+                    makeProject({ id, title: "not a repo", workspaceRoot: "/work/folder" }),
+                  ),
               }),
-            ),
-          );
-        }),
-      ),
+            wrapThreadLaunch: (real) =>
+              ThreadLaunchService.ThreadLaunchService.of({
+                ...real,
+                childWorktreeRepositories: () => Effect.die("unexpected worktree creation"),
+              }),
+            wrapGit: (real) =>
+              GitVcsDriver.GitVcsDriver.of({
+                ...real,
+                resolveCommit: () => Effect.die("delegation should not require git"),
+              }),
+          }),
+        ),
+      );
+    }),
   );
 
   it.effect("driver-only delegation skips an instance the project turned off", () =>

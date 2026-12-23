@@ -1,3 +1,4 @@
+import { prepareWorkspace } from "../process/sessionWorkspace.ts";
 import { hostPrompt } from "../process/hostBridge.ts";
 import {
   CommandId,
@@ -3828,6 +3829,14 @@ export const layer: Layer.Layer<
                     .pipe(Effect.map(Option.getOrUndefined))
                 : undefined;
             const cwd = thread.worktreePath ?? project?.workspaceRoot;
+            // A CLI, schedule or delegation may start before any UI opens the project.
+            yield* prepareWorkspace(
+              thread.id,
+              thread.lineage.parentThreadId,
+              thread.workspacePredecessor,
+              input.runId,
+              cwd,
+            );
             const shared = project ? yield* sharedCheckoutRoots(project, policyPaths) : undefined;
             // Settling a turn a restart cut off, or moving to a compacted session, changes what a
             // start reads, so it starts again; each can happen once.

@@ -13,6 +13,9 @@ import sqlite3
 import subprocess
 from pathlib import Path
 
+output = Path(os.environ["T3_JOB_DB"])
+assert output == Path("/run/t3-output/job-output.sqlite")
+
 def command(marker, script, **kwargs):
     env = dict(os.environ, CODEX_TOOL_CALL_ID=marker)
     return subprocess.run(["/bin/bash", "-c", script], env=env, capture_output=True, timeout=8, **kwargs)
@@ -26,8 +29,8 @@ p = command("huge", "head -c 524288 /dev/zero; printf marker")
 assert p.stdout == bytes(524288) + b"marker"
 p = command("empty", ":")
 assert not p.stdout and not p.stderr
-assert Path("output.sqlite").stat().st_mode & 0o077 == 0
-with sqlite3.connect("output.sqlite") as db:
+assert output.stat().st_mode & 0o077 == 0
+with sqlite3.connect(output) as db:
     def saved(call, stream):
         return b"".join(row[0] for row in db.execute(
             "SELECT body FROM chunks c JOIN jobs j ON c.job=j.id WHERE call_id=? AND stream=? ORDER BY seq", (call,stream)))
@@ -44,5 +47,7 @@ p = command("no-log", "echo forwarded")
 assert (p.stdout,p.returncode) == (b"forwarded\n",0)
 print("Job output passed: wait, stdin, exit code, binary data, UTF-8, stderr, retention, private permissions and failed logging")
 PY
+cd "$HOME"
 systemd-run --user --scope --quiet --collect --unit="$unit" -p Delegate=yes \
-  /opt/t3/jobs/scope.sh codex "$dir/output.sqlite" /usr/bin/python3 -I driver.py
+  --slice=app-t3code-agents-abcde1234567.slice \
+  /opt/t3/jobs/scope.sh codex /usr/bin/python3 -I - < "$dir/driver.py"

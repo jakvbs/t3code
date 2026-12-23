@@ -1,0 +1,310 @@
+#!/usr/bin/python3 -I
+"""Start a private development service or explicitly share a local resource."""
+import argparse
+import fcntl
+import hashlib
+import secrets
+import sys
+import json
+import os
+from pathlib import Path
+import socket
+import subprocess as sp
+import tempfile
+import time
+
+DATA = Path("/var/lib/t3-data")
+PG = Path("/usr/lib/postgresql/16/bin")
+RUN = Path("/run/t3-session")
+USER = "jakub"
+
+
+def request(**payload):
+    with socket.socket(socket.AF_UNIX) as control:
+        control.settimeout(250)
+        control.connect(str(RUN / "share.sock"))
+        control.sendall(json.dumps(payload).encode() + b"\n")
+        reply = json.loads(control.makefile("rb").readline(4096))
+    if "error" in reply:
+        raise SystemExit(reply["error"])
+    return reply
+
+
+def run(*args, **kwargs):
+    return sp.run(args, check=True, **kwargs)
+
+
+def postgres(action, version):
+    template = Path("/opt/t3/templates/postgres") / version
+    base = DATA / "postgres"
+    db = base / "pgdata"
+    if not base.exists() and action == "start":
+        if not (template / "PG_VERSION").is_file() or (template / "postmaster.pid").exists():
+            raise SystemExit("A clean PG16 template is required")
+        start = time.monotonic()
+        # Copy into a unique staging directory, never publish an interrupted clone.
+        staging = Path(tempfile.mkdtemp(prefix="pg.", dir=DATA))
+        run("/usr/bin/cp", "-a", "--reflink=always", template, staging / "pgdata")
+        (staging / "version").write_text(version)
+        staging.rename(base)
+        print(f"PostgreSQL template {version} cloned in {(time.monotonic()-start)*1000:.1f} ms", flush=True)
+    if not base.exists():
+        print("PostgreSQL not provisioned")
+        return
+    if action == "start" and (base / "version").read_text() != version:
+        raise SystemExit("Existing PostgreSQL data uses a different template. Use a fresh workspace.")
+    ctl = [PG / "pg_ctl", "-D", db, "-w", "-t", "45"]
+    running = sp.run([*ctl, "status"], stdout=sp.DEVNULL).returncode == 0
+    if action == "start" and not running:
+        run(*ctl, "start", "-l", base / "postgres.log", "-o",
+            "-p 5432 -h 127.0.0.1 -k /tmp -c shared_buffers=64MB -c max_connections=35")
+        running = True
+    if action == "stop" and running:
+        run(*ctl, "stop", "-m", "fast")
+        running = False
+    if running:
+        print(f"postgresql://{USER}@127.0.0.1:5432/skinbase")
+    else:
+        print("PostgreSQL stopped")
+
+
+def redis(action):
+    folder = DATA / "redis"
+    unix = "/tmp/t3-redis.sock"
+    ctl = ["/usr/bin/redis-cli", "-s", unix]
+    def ready():
+        return sp.run([*ctl, "ping"], capture_output=True).stdout.strip() == b"PONG"
+    if action == "start" and not ready():
+        folder.mkdir(exist_ok=True)
+        run("/usr/bin/redis-server", "--bind", "127.0.0.1", "--port", "6379",
+            "--dir", folder, "--daemonize", "yes", "--logfile", folder / "redis.log",
+            "--pidfile", "/tmp/t3-redis.pid", "--unixsocket", unix)
+        until = time.monotonic() + 5
+        while not ready():
+            if time.monotonic() >= until:
+                raise SystemExit("Redis failed to start")
+            time.sleep(0.02)
+    elif action == "stop" and ready():
+        run(*ctl, "shutdown", "save")
+    print("redis://127.0.0.1:6379" if ready() else "Redis stopped")
+
+
+def git(*args, cwd=None):
+    return run("/usr/bin/git", *args, cwd=cwd, stdout=sp.PIPE).stdout.decode(errors="replace").strip()
+
+
+def head(folder):
+    return git("rev-parse", "--verify", "HEAD^{commit}", cwd=folder)
+
+
+def git_root():
+    return Path(git("rev-parse", "--show-toplevel"))
+
+
+def remembered(folder):
+    name = hashlib.sha256(os.fsencode(folder)).hexdigest()
+    return DATA / f"base-{name}"
+
+
+def remember():
+    folder = git_root()
+    if not remembered(folder).exists():
+        start = head(folder)
+        try:
+            with remembered(folder).open("x") as f:
+                f.write(start)
+        except FileExistsError:
+            pass
+
+
+def publish(base):
+    folder = git_root()
+    if base is None:
+        if not remembered(folder).is_file():
+            raise SystemExit("Supply --base REV for a repository opened after startup")
+        base = remembered(folder).read_text()
+    base = git("rev-parse", "--verify", "--end-of-options", base + "^{commit}")
+    tip = head(folder)
+    if base == tip:
+        raise SystemExit("Commit changes before publishing")
+    git("merge-base", "--is-ancestor", base, tip)
+    revision = json.loads((RUN / "context.json").read_text())["taskRevision"]
+    key = secrets.token_hex(16)
+    path = DATA / (key + ".bundle")
+    try:
+        # HEAD in a bundle is a commit, with no arbitrary ref names to import.
+        git("bundle", "create", str(path), "HEAD", "^" + base)
+        if head(folder) != tip:
+            raise SystemExit("HEAD changed while publishing")
+        print(json.dumps(request(action="publish", file=key, revision=revision,
+                                 baseCommit=base, commit=tip)))
+    finally:
+        path.unlink(missing_ok=True)
+
+
+def clean(folder):
+    if git("status", "--porcelain", "--untracked-files=normal", cwd=folder):
+        raise SystemExit("Commit or set aside local changes before integration")
+
+
+def verify_migration(script, command):
+    # Runs in the verification network only. No live PGDATA, sockets or Redis
+    # state are shared with the development stack.
+    with tempfile.TemporaryDirectory(prefix="verify.", dir=DATA) as name:
+        db = Path(name) / "pgdata"
+        run("/usr/bin/cp", "-a", "--reflink=always", "/opt/t3/templates/postgres/16-v1", db)
+        pg = [PG / "pg_ctl", "-D", db, "-w", "-t", "45"]
+        run(*pg, "start", "-l", Path(name) / "pg.log", "-o",
+            f"-p 5432 -h 127.0.0.1 -k {name} -c shared_buffers=32MB")
+        try:
+            url = f"postgresql://{USER}@127.0.0.1:5432/skinbase"
+            os.environ.update(PGHOST="127.0.0.1", PGPORT="5432", PGDATABASE="skinbase", PGUSER=USER,
+                              DATABASE_URL=url, SKINBASE_DATABASE_URL=url)
+            if script.endswith(".sql"):
+                run(PG / "psql", "-X", "-v", "ON_ERROR_STOP=1", "-f", script)
+            else:
+                run("/bin/bash", "--", script)
+            run(*command)
+        finally:
+            run(*pg, "stop", "-m", "fast")
+
+
+def integrate(args):
+    verify = args.command[1:] if args.command[:1] == ["--"] else args.command
+    if not verify:
+        raise SystemExit("Specify a verification command after --")
+    if args.migrate and args.online:
+        raise SystemExit("Run migrations with a private verification network")
+    folder = git_root()
+    branch = git("symbolic-ref", "--short", "HEAD")
+    if args.branch and args.branch != branch:
+        raise SystemExit(f"Expected {args.branch}, got {branch}")
+    clean(folder)
+    target = head(folder)
+    metadata = request(action="review", token=args.token)
+    base, tip = metadata["baseCommit"], metadata["commit"]
+    bundle = Path("/run/t3-inbox") / (args.token + ".bundle")
+    with tempfile.TemporaryDirectory(prefix="integrate.", dir=DATA) as name:
+        stage = Path(name) / "checkout"
+        git("clone", "--quiet", "--shared", "--no-checkout", "--", str(folder), str(stage))
+        git("checkout", "--quiet", "--detach", target, cwd=stage)
+        git("bundle", "verify", str(bundle), cwd=stage)
+        git("fetch", "--quiet", "--no-tags", str(bundle), "HEAD", cwd=stage)
+        if git("rev-parse", "FETCH_HEAD", cwd=stage) != tip:
+            raise SystemExit("Published commit mismatch")
+        git("merge-base", "--is-ancestor", base, tip, cwd=stage)
+        git("merge-base", "--is-ancestor", base, target, cwd=stage)
+        if target == base:
+            git("merge", "--ff-only", tip, cwd=stage)
+        else:
+            print("Target advanced. Replaying commits on", target, flush=True)
+            git("cherry-pick", base + ".." + tip, cwd=stage)
+        candidate = head(stage)
+        changed = git("diff", "--name-only", "-z", target, candidate, cwd=stage).split("\0")
+        if not args.migrate and any(p.endswith(".sql") or "migrations" in Path(p).parts for p in changed):
+            raise SystemExit("Supply --migrate PATH for SQL or migration changes")
+        if args.migrate:
+            script = (stage / args.migrate).resolve(strict=True)
+            if not script.is_relative_to(stage) or not script.is_file():
+                raise SystemExit("Use a migration entry point from the integrated checkout")
+            verify = ["/usr/local/bin/t3-env", "verify-migration", str(script), *verify]
+        run(*test_command(verify, args.online), cwd=stage)
+        clean(stage)
+        if head(stage) != candidate or request(action="review", token=args.token) != metadata:
+            raise SystemExit("Candidate or assignment changed during verification")
+        if not args.verify_only:
+            git("fetch", "--quiet", "--no-tags", "--no-write-fetch-head", str(stage), candidate)
+            clean(folder)
+            if head(folder) != target or git("symbolic-ref", "--short", "HEAD") != branch:
+                raise SystemExit("Target changed during verification. Retry on the new base.")
+            git("merge", "--ff-only", candidate)
+            if head(folder) != candidate:
+                raise SystemExit("Target moved during integration")
+        print(json.dumps({**metadata, "branch": branch, "verifiedOn": target,
+                          "candidate": candidate, "applied": not args.verify_only}))
+
+
+def test_command(command, online=False):
+    if command[:1] == ["--"]:
+        command = command[1:]
+    if not command:
+        raise SystemExit("Specify the test command after --")
+    if online:
+        return command
+    # A nested user namespace grants just enough privilege to enable
+    # loopback in an empty network namespace. The test receives no caps.
+    return ["/usr/bin/unshare", "--user", "--map-current-user", "--net", "--keep-caps",
+            "/bin/sh", "-ec",
+            '/usr/sbin/ip link set lo up; exec /usr/bin/setpriv --no-new-privs '
+            '--bounding-set=-all --inh-caps=-all --ambient-caps=-all "$@"',
+            "t3-env", *command]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="action", required=True)
+    for action in ("start", "status", "stop"):
+        sub = commands.add_parser(action)
+        sub.add_argument("service", choices=("postgres", "redis", "all"), default="all", nargs="?")
+        if action == "start":
+            sub.add_argument("--template", choices=[p.name for p in Path("/opt/t3/templates/postgres").iterdir()
+                                                    if p.is_dir()], default="16-v1")
+    test = commands.add_parser("test", help="Run with loopback only. --online allows public networking.")
+    test.add_argument("--online", action="store_true")
+    test.add_argument("command", nargs=argparse.REMAINDER)
+    commands.add_parser("info", help="Show the workspace snapshot and task revision")
+    commands.add_parser("publish", help="Deliver committed changes to the parent").add_argument("--base")
+    apply = commands.add_parser("integrate", help="Replay a publication against a clean branch and verify it")
+    apply.add_argument("--migrate", help="SQL file or Bash script to run against a fresh database")
+    apply.add_argument("--online", action="store_true")
+    apply.add_argument("--verify-only", action="store_true")
+    apply.add_argument("--branch")
+    apply.add_argument("token")
+    apply.add_argument("command", nargs=argparse.REMAINDER)
+    commands.add_parser("repos")
+    commands.add_parser("open").add_argument("name")
+    commands.add_parser("share").add_argument("port", type=int)
+    connect = commands.add_parser("connect")
+    connect.add_argument("code")
+    connect.add_argument("--port", type=int, default=0)
+    commands.add_parser("revoke").add_argument("port", type=int)
+    args = parser.parse_args()
+    if not DATA.is_dir() or not RUN.is_dir():
+        raise SystemExit("Only available inside a T3 session")
+    if args.action == "info":
+        print((RUN / "context.json").read_text())
+        return
+    if args.action == "publish":
+        return publish(args.base)
+    if args.action == "integrate":
+        return integrate(args)
+    if args.action == "test":
+        command = test_command(args.command, args.online)
+        os.execvp(command[0], command)
+    if args.action == "repos":
+        path = Path("/run/t3-catalog/names.json")
+        if not path.is_file():
+            raise SystemExit("Repository catalog offline")
+        print(*json.loads(path.read_text()), sep="\n")
+        return
+    if args.action in ("share", "connect", "revoke", "open"):
+        print(json.dumps(request(**vars(args))))
+        return
+    with (DATA / "services.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if args.service in ("all", "postgres"):
+            postgres(args.action, getattr(args, "template", "16-v1"))
+        if args.service in ("all", "redis"):
+            redis(args.action)
+
+
+if __name__ == "__main__":
+    try:
+        if sys.argv[1:] == ["record-base"]:
+            remember()
+        elif sys.argv[1:2] == ["verify-migration"]:
+            verify_migration(sys.argv[2], sys.argv[3:])
+        else:
+            main()
+    except sp.CalledProcessError as error:
+        raise SystemExit(error.returncode) from None

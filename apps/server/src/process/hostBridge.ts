@@ -27,9 +27,12 @@ export function accessNote(on: boolean) {
     : "[T3 environment] Host access OFF. Continue in Linux. host status reports current access.";
 }
 export function hostPrompt(threadId: string, text: string) {
-  return channel?.readyState === "open" && text.length > 0
-    ? text + "\n\n" + accessNote(enabled.has(threadId))
-    : text;
+  if (!text || channel?.readyState !== "open") return text;
+  return [
+    text + "\n",
+    accessNote(enabled.has(threadId)),
+    "Your Linux files, ports, services and /tmp are private. t3-env repos lists Mac checkouts even when OFF. t3-env open NAME imports a filtered private copy. Changes stay private. Use t3-env start for Postgres and Redis, t3-env test -- COMMAND for offline verification, and t3-env --help for sharing or integrating changes.",
+  ].join("\n");
 }
 const Input = Schema.fromJsonString(
   Schema.Union([

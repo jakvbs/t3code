@@ -336,16 +336,24 @@ export class ServerBrowserContexts {
     await browser.close().catch(Function.constVoid);
   }
 
-  contextFor(profileId: string, isolationKey?: string): Promise<BrowserContext> {
+  contextFor(
+    profileId: string,
+    isolationKey?: string,
+    proxyPort?: number,
+  ): Promise<BrowserContext> {
     if (this.closing) return Promise.reject(new Error("The preview browser is closed."));
-    const key = JSON.stringify([profileId, isolationKey ?? null]);
+    const key = JSON.stringify([
+      profileId,
+      isolationKey ?? null,
+      ...(proxyPort ? [proxyPort] : []),
+    ]);
     const cached = this.contexts.get(key);
     if (cached) return cached;
     const cleared = this.clearing.get(key)?.catch(Function.constVoid) ?? Promise.resolve();
     const pending = cleared
       .then(() => {
         if (this.closing) throw new Error("The preview browser is closed.");
-        return this.createContext(profileId, isolationKey);
+        return this.createContext(profileId, isolationKey, proxyPort);
       })
       .then(async (context) => {
         context.on("close", () => {
@@ -366,8 +374,14 @@ export class ServerBrowserContexts {
     return pending;
   }
 
-  private async createContext(profileId: string, isolationKey?: string) {
+  private async createContext(profileId: string, isolationKey?: string, proxyPort?: number) {
     const contextOptions = { viewport: { width: 1280, height: 800 }, deviceScaleFactor: 2 };
+    if (proxyPort) {
+      return this.sharedContext({
+        ...contextOptions,
+        proxy: { server: "socks5://127.0.0.1:" + proxyPort, bypass: "<-loopback>" },
+      });
+    }
     if (isolationKey !== undefined || profileId === INCOGNITO_BROWSER_PROFILE_ID) {
       return this.sharedContext(contextOptions);
     }

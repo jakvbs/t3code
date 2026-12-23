@@ -8,7 +8,7 @@ id=${1:?expected OrbStack machine id}
 orb info -f json "$id" | jq -e --arg id "$id" --slurpfile p profile.json '
  .record | .id==$id and .name==$p[0].name and .config.isolated and .config.isolate_network and (.config.forward_ssh_agent|not)' >/dev/null
 test -z "$(orb config get "machine.$(jq -er .name profile.json).mounts")"
-files=(bridge.mjs command.mjs grants.mjs profile.json)
+files=(repositories.mjs bridge.mjs command.mjs grants.mjs profile.json)
 git diff --exit-code HEAD -- "${files[@]}" >/dev/null
 git ls-files --error-unmatch "${files[@]}" >/dev/null
 base="$HOME/.t3-fork/releases"

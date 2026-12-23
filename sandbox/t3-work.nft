@@ -3,6 +3,25 @@
 table inet t3work
 flush table inet t3work
 table inet t3work {
+  # An inner namespace gets public egress and DNS. Never route between sessions,
+  # to guest services, or to the Mac. Install the policy before creating a veth.
+  chain input {
+    type filter hook input priority filter; policy accept;
+    iifname "t3w*" counter reject
+  }
+  chain forward {
+    type filter hook forward priority filter; policy accept;
+    iifname "t3w*" oifname != "eth0" counter reject
+    iifname "t3w*" ip daddr 0.250.250.200 meta l4proto { tcp, udp } th dport 53 accept
+    iifname "t3w*" ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4, 240.0.0.0/4 } counter reject
+    iifname "t3w*" meta nfproto ipv6 counter reject
+    oifname "t3w*" ct direction reply accept
+    oifname "t3w*" counter reject
+  }
+  chain postrouting {
+    type nat hook postrouting priority srcnat; policy accept;
+    iifname "t3w*" oifname "eth0" masquerade
+  }
   chain output {
     type filter hook output priority filter; policy accept;
     oifname "lo" accept

@@ -107,6 +107,8 @@ export interface AgentControlGroups {
 export interface AgentScopeCommand {
   readonly command: string;
   readonly args: ReadonlyArray<string>;
+  /** Resolve a provider's private listener to a server-side loopback port. */
+  readonly forwardPort?: (port: number) => Effect.Effect<number | undefined>;
   /** The systemd scope of this launch. */
   readonly unit?: string | undefined;
   /** The POSIX shell that runs the launch script. */

@@ -16,8 +16,8 @@ import * as ServerOwnership from "./serverOwnership.ts";
 
 const layerServer = Layer.unwrap(
   Effect.gen(function* () {
-    assertSandbox(yield* HostProcess.Platform, yield* HostProcess.Environment);
     const config = yield* ServerConfig.ServerConfig;
+    assertSandbox(yield* HostProcess.Platform, yield* HostProcess.Environment, config.host);
     // Before anything opens the database: one server per T3 home.
     const ownership = yield* ServerOwnership.acquireServerOwnership(config.serverRuntimeStatePath);
     yield* ServerOwnership.claimServerOwnerMachine(config.serverRuntimeStatePath);

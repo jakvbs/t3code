@@ -1,3 +1,4 @@
+import { useSessionPath } from "~/hooks/useSessionCwd";
 import { T, useGT, useMessages, Var, plural, part } from "gt-react";
 import { RefreshIcon } from "~/components/ui/refresh-icon";
 import { RegistryContext, useAtomValue } from "@effect/atom-react";
@@ -346,7 +347,8 @@ export default function DiffPanel({
         }
       : null,
   );
-  const activeCwd = activeThread?.worktreePath ?? activeProject?.workspaceRoot;
+  const sessionPath = useSessionPath(threadRef);
+  const activeCwd = sessionPath(activeThread?.worktreePath ?? activeProject?.workspaceRoot);
   const availableEditors = useAtomValue(
     serverEnvironment.configValueAtom(activeThread?.environmentId ?? null),
     (config) => config?.availableEditors,
@@ -443,7 +445,7 @@ export default function DiffPanel({
     (taskFolderQuery.isPending || projectFoldersQuery.isPending);
   const gitRepository =
     savedGitRepository ?? (threadFolderIsRepo ? null : (gitRepositories[0] ?? null));
-  const gitCwd = gitRepositoryResolving ? null : (gitRepository?.cwd ?? activeCwd);
+  const gitCwd = gitRepositoryResolving ? null : (sessionPath(gitRepository?.cwd) ?? activeCwd);
   const isGitRepo = threadFolderIsRepo || gitRepository !== null;
   const turnDiffSummaries = useThreadCheckpointSummaries(threadRef);
   const orderedTurnDiffSummaries = turnDiffSummaries.toSorted((left, right) => {

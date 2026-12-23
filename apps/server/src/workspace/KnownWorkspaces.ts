@@ -1,3 +1,4 @@
+import { logicalWorkspacePath } from "../process/sessionWorkspace.ts";
 // Client-supplied worktrees count only under managed folders or when Git lists them for the project.
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
@@ -70,7 +71,9 @@ export const make = Effect.gen(function* () {
 
   const contains: KnownWorkspaces["Service"]["contains"] = Effect.fn("KnownWorkspaces.contains")(
     function* (realPath) {
-      const within = (root: string | null) => root !== null && isWithinRoot(path, realPath, root);
+      const logicalPath = logicalWorkspacePath(realPath);
+      const within = (root: string | null) =>
+        root !== null && isWithinRoot(path, logicalPath, root);
       const worktreeSettings = yield* settings.getSettings.pipe(
         Effect.orElseSucceed(() => ({ worktreesDirectory: "", previousWorktreesDirectories: [] })),
       );

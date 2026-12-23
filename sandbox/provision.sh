@@ -18,13 +18,13 @@ id=$(orb info -f json "$name" | jq -er '.record | select(.config.isolated and .c
 root(){ orb run -m "$id" -u root -w / "$@"; }
 user(){ orb run -m "$id" -u jakub -w /Users/jakub "$@"; }
 root mkdir -p /opt/t3
-/usr/bin/tar --no-xattrs --no-mac-metadata -cf - packages.txt profile.json host relay.py key.py jobs t3-keys.socket t3-keys@.service t3-work.nft user-service.conf user-manager.conf t3-work.service |
+/usr/bin/tar --no-xattrs --no-mac-metadata -cf - packages.txt profile.json host relay.py key.py jobs workspaces t3-workspaces.service t3-keys.socket t3-keys@.service t3-work.nft user-service.conf user-manager.conf t3-work.service |
   root tar --no-same-owner -xf - -C /opt/t3
 root bash -se < bootstrap.sh
 root tar --zstd -xf - -C / < "$bundle"
 root chmod -R a+rX /opt/t3
 root systemctl daemon-reload
-root systemctl enable --now nftables t3-keys.socket
+root systemctl enable --now nftables t3-keys.socket t3-workspaces.service
 root systemctl restart user@1000.service
 user rustup set profile minimal
 user rustup default "$(get .runtime.rust)"

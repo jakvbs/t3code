@@ -123,16 +123,18 @@ function JobPortsList(props: JobPortsProps) {
       event.preventDefault();
       // This machine's browser reaches another environment's loopback only through a forward.
       // Starting a forward runs the probe; only a confirmed local environment opens directly.
-      const forwarding = forwardable && locality !== "local";
+      const forwarding = forwardable && (server.forwardPort !== undefined || locality !== "local");
       const url = forwarding
-        ? await forwardPort(props.environmentId, server.port, m).then(
+        ? await forwardPort(props.environmentId, server.forwardPort ?? server.port, m).then(
             (forward) => forwardedUrl(forward, server.url),
             (error: unknown) => {
               reportFailure(gt`Could not forward port ${{ port: server.port }}`, error);
               return null;
             },
           )
-        : resolveExternalServerUrl(props.environmentId, server.url);
+        : server.forwardPort
+          ? null
+          : resolveExternalServerUrl(props.environmentId, server.url);
       if (url === null) return;
       // Without a forward, a remote environment's localhost would open this machine's instead.
       if (
@@ -178,8 +180,8 @@ function JobPortsList(props: JobPortsProps) {
     setForwardingPort(server.port);
     await (
       forwarded
-        ? stopPortForward(props.environmentId, server.port)
-        : forwardPort(props.environmentId, server.port, m)
+        ? stopPortForward(props.environmentId, server.forwardPort ?? server.port)
+        : forwardPort(props.environmentId, server.forwardPort ?? server.port, m)
     ).catch((error: unknown) =>
       reportFailure(gt`Could not forward port ${{ port: server.port }}`, error),
     );
@@ -196,7 +198,11 @@ function JobPortsList(props: JobPortsProps) {
               server.processName ?? "",
             );
           const stoppable = !props.managed && canStop && supportsStop && server.pid !== null;
-          const forward = findPortForward(forwards, props.environmentId, server.port);
+          const forward = findPortForward(
+            forwards,
+            props.environmentId,
+            server.forwardPort ?? server.port,
+          );
           const actionCount = Number(stoppable) + Number(canForward);
           return (
             <li

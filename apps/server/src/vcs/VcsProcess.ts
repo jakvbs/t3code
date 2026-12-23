@@ -1,3 +1,4 @@
+import { sessionVcsLaunch } from "../process/sessionWorkspace.ts";
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -322,13 +323,17 @@ export const make = Effect.gen(function* () {
     baseError: VcsProcessErrorContext,
   ) {
     let failedExit = false;
+    const session = yield* Effect.try({
+      try: () => sessionVcsLaunch(input.cwd, input.command, input.args),
+      catch: (cause) => new VcsProcessSpawnError({ ...baseError, cause }),
+    });
     const execution = processRunner
       .run({
-        command: input.command,
-        args: input.args,
-        ...(input.shell !== undefined ? { shell: input.shell } : {}),
-        cwd: input.cwd,
-        ...(input.spawnCwd !== undefined ? { spawnCwd: input.spawnCwd } : {}),
+        command: session?.command ?? input.command,
+        args: session?.args ?? input.args,
+        ...(!session && input.shell !== undefined ? { shell: input.shell } : {}),
+        cwd: session?.cwd ?? input.cwd,
+        ...(!session && input.spawnCwd !== undefined ? { spawnCwd: input.spawnCwd } : {}),
         ...(input.stdin !== undefined ? { stdin: input.stdin } : {}),
         ...(input.onStdoutChunk !== undefined ? { onStdoutChunk: input.onStdoutChunk } : {}),
         ...(input.onSpawn !== undefined ? { onSpawn: input.onSpawn } : {}),
@@ -357,6 +362,9 @@ export const make = Effect.gen(function* () {
         timeoutBehavior: "error",
       })
       .pipe(
+        Effect.map((result) =>
+          session ? { ...result, stdout: session.paths(result.stdout) } : result,
+        ),
         Effect.tap((result) => {
           failedExit = result.code === null || (!input.allowNonZeroExit && result.code !== 0);
           return Effect.void;

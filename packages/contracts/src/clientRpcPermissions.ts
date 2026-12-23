@@ -19,6 +19,7 @@ import { WS_METHODS } from "./rpc.ts";
 
 /** Incremental client enforcement; the server still authorizes every request. */
 export const CLIENT_GUARDED_RPC_SCOPES = {
+  [WS_METHODS.serverSetSessionPaused]: AuthEnvironmentMaintainScope,
   [WS_METHODS.serverStopSessionJob]: AuthEnvironmentMaintainScope,
   [WS_METHODS.serverStopSessionProcesses]: AuthEnvironmentMaintainScope,
   [WS_METHODS.providerAuthRemoveMethod]: AuthProvidersManageScope,

@@ -696,8 +696,10 @@ export const WS_METHODS = {
   serverLogoutAcpRegistry: "server.logoutAcpRegistry",
   serverGetTraceDiagnostics: "server.getTraceDiagnostics",
   serverGetProcessDiagnostics: "server.getProcessDiagnostics",
+  serverGetSessionHome: "server.getSessionHome",
   serverGetSessionJobOutput: "server.getSessionJobOutput",
   serverStopSessionJob: "server.stopSessionJob",
+  serverSetSessionPaused: "server.setSessionPaused",
   serverStopSessionProcesses: "server.stopSessionProcesses",
   serverGetHostResources: "server.getHostResources",
   serverGetProcessResourceHistory: "server.getProcessResourceHistory",
@@ -1310,6 +1312,11 @@ const WsServerGetProcessDiagnosticsRpc = Rpc.make(WS_METHODS.serverGetProcessDia
   error: EnvironmentAuthorizationError,
 });
 
+const WsServerGetSessionHomeRpc = Rpc.make(WS_METHODS.serverGetSessionHome, {
+  payload: Schema.Struct({ threadId: ThreadId }),
+  success: Schema.NullOr(Schema.String),
+  error: EnvironmentAuthorizationError,
+});
 const WsServerGetSessionJobOutputRpc = Rpc.make(WS_METHODS.serverGetSessionJobOutput, {
   payload: Schema.Struct({
     threadId: ThreadId,
@@ -1319,6 +1326,11 @@ const WsServerGetSessionJobOutputRpc = Rpc.make(WS_METHODS.serverGetSessionJobOu
     ),
   }),
   success: SandboxJobOutput,
+  error: EnvironmentAuthorizationError,
+});
+const WsServerSetSessionPausedRpc = Rpc.make(WS_METHODS.serverSetSessionPaused, {
+  payload: Schema.Struct({ threadId: ThreadId, paused: Schema.Boolean }),
+  success: Schema.Boolean,
   error: EnvironmentAuthorizationError,
 });
 const WsServerStopSessionJobRpc = Rpc.make(WS_METHODS.serverStopSessionJob, {
@@ -2903,8 +2915,10 @@ export const WsRpcGroup = RpcGroup.make(
   WsServerLogoutAcpRegistryRpc,
   WsServerGetTraceDiagnosticsRpc,
   WsServerGetProcessDiagnosticsRpc,
+  WsServerGetSessionHomeRpc,
   WsServerGetSessionJobOutputRpc,
   WsServerStopSessionJobRpc,
+  WsServerSetSessionPausedRpc,
   WsServerStopSessionProcessesRpc,
   WsServerGetHostResourcesRpc,
   WsServerGetProcessResourceHistoryRpc,

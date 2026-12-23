@@ -1,0 +1,262 @@
+"""Fixed-purpose local control plane. No host paths, shell commands or caller PIDs in its protocol."""
+import asyncio
+import errno
+import json
+import os
+from pathlib import Path
+import secrets
+import signal
+import socket
+import struct
+import subprocess as sp
+import sys
+import time
+import traceback
+
+sys.path.insert(0, "/opt/t3/workspaces")
+from admission import Admission, has_room
+from catalog import bring
+from changes import inbox, publish, current
+from network import Forward, Network, listeners, socks
+from store import HOME, SCOPES, SCOPE, RUN, Store, active, identifier, run
+
+
+def peer(writer):
+    pid, uid, _ = struct.unpack("3i", writer.get_extra_info("socket").getsockopt(
+        socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+    group = Path(f"/proc/{pid}/cgroup").read_text().strip().removeprefix("0::")
+    if uid == 0:
+        return None
+    if uid != 1000:
+        raise PermissionError("Unknown user")
+    if group == "/user.slice/user-1000.slice/user@1000.service/app.slice/t3-work.service":
+        main = run("systemctl", "--user", "--machine=jakub@.host", "show",
+                   "t3-work.service", "-p", "MainPID", "--value", stdout=sp.PIPE)
+        if int(main.stdout) == pid:
+            return None
+    scope = Path("/sys/fs/cgroup" + group.split(".scope/")[0]+(".scope" if ".scope/" in group else "")).relative_to(SCOPES)
+    match = SCOPE.fullmatch(str(scope))
+    if not match:
+        raise PermissionError("Missing owning scope")
+    return match[2]
+
+
+class Manager:
+    def __init__(self):
+        self.store = Store()
+        self.admission = Admission(lambda: has_room(SCOPES))
+        self.networks = {}
+        self.offers = {}
+        self.browsers = {}
+        self.sharing = {}
+        self.lock = asyncio.Lock()
+
+    def revoke(self, owner, port=None):
+        for token, (origin, offered, _) in list(self.offers.items()):
+            if origin == owner and (port is None or offered == port):
+                del self.offers[token]
+        for net in self.networks.values():
+            for pair in list(net.routes):
+                if pair[0] == owner and (port is None or port == pair[1]):
+                    net.routes.pop(pair).close()
+
+    async def share(self, owner, req):
+        action = req["action"]
+        if action == "publish":
+            return publish(self.store, owner, req)
+        if action == "review":
+            return current(self.store, owner, req["token"])
+        port = req.get("port", 0)
+        if not isinstance(port, int) or not (0 <= port <= 65535):
+            raise ValueError("Invalid port")
+        if action == "revoke":
+            self.revoke(owner, port)
+            return {"revoked": port}
+        now = time.monotonic()
+        self.offers = {k: v for k, v in self.offers.items() if v[2] > now}
+        network = self.networks[owner]
+        if action == "share":
+            if port not in listeners(network.pid, active(owner)):
+                raise ValueError("No matching listener in this session")
+            if len(self.offers) >= 512:
+                raise ValueError("Too many pending offers")
+            token = secrets.token_urlsafe(24)
+            self.offers[token] = (owner, port, now + 300)
+            return {"connect": f"t3-env connect {token}", "expiresInSeconds": 300}
+        if action == "connect":
+            origin, offered, _ = self.offers[req["code"]]
+            if origin == owner or (origin, offered) in network.routes:
+                raise ValueError("Duplicate route")
+            source = self.networks[origin]
+            if offered not in listeners(source.pid, active(origin)):
+                raise ValueError("No matching listener in source session")
+            try:
+                route = await Forward().open(source.pid, offered, port or offered, network.pid)
+            except OSError as exc:
+                if exc.errno == errno.EADDRINUSE:
+                    raise ValueError(f"Port {port or offered} is busy. Retry with --port <free-port>") from exc
+                raise
+            del self.offers[req["code"]]
+            network.routes[origin, offered] = route
+            return {"url": f"http://127.0.0.1:{route.port}", "port": route.port}
+        raise ValueError("Unknown request")
+
+    async def ports(self, owner):
+        network = self.networks.get(owner)
+        if not network or not network.alive():
+            return {"ports": []}
+        entries = listeners(network.pid, active(owner))
+        for key in list(network.routes):
+            if key[0] == "forward" and key[1] not in entries:
+                network.routes.pop(key).close()
+        result = []
+        for port, (pid, _) in sorted(entries.items())[:128]:
+            key = ("forward", port)
+            if key not in network.routes:
+                network.routes[key] = await Forward().open(network.pid, port)
+            result.append(dict(port=port, pid=pid, forwardPort=network.routes[key].port))
+        return {"ports": result}
+
+    async def browser(self, owner):
+        if owner not in self.browsers:
+            server = await asyncio.start_server(
+                lambda r, w: socks(r, w, lambda: self.networks.get(owner)), "127.0.0.1", 0)
+            self.browsers[owner] = server
+        return {"port": self.browsers[owner].sockets[0].getsockname()[1]}
+
+    def stop(self, owner):
+        self.revoke(owner)
+        self.sharing.pop(owner).close()
+        self.networks.pop(owner).close()
+
+    async def watch(self):
+        while True:
+            await asyncio.sleep(2)
+            async with self.lock:
+                for owner, net in list(self.networks.items()):
+                    if not net.alive():
+                        self.stop(owner)
+                    elif any(active(owner)):
+                        net.idle = None
+                    elif net.idle is None:
+                        net.idle = time.monotonic()
+                    elif time.monotonic() - net.idle >= 4:
+                        self.stop(owner)
+
+    async def enter(self, owner):
+        row = self.store.prepare(owner)
+        inbox(owner)
+        if owner in self.networks and not self.networks[owner].alive():
+            self.stop(owner)
+        if owner not in self.networks:
+            used = {net.number for net in self.networks.values()}
+            number = next(i for i in range(1, 16384) if i not in used)
+            net = Network(number)
+            try:
+                await net.start(self.store.trial)
+                path = RUN / owner / "session/share.sock"
+                path.unlink(missing_ok=True)
+                server = await asyncio.start_unix_server(
+                    lambda r, w: self.handle(r, w, owner), path, limit=4096)
+                os.chown(path, 0, 1000)
+                path.chmod(0o660)
+                self.sharing[owner] = server
+                self.networks[owner] = net
+            except BaseException:
+                net.close()
+                raise
+        net = self.networks[owner]
+        net.idle = None
+        return dict(owner=owner, workspace=row["id"], trial=self.store.trial, pid=net.pid)
+
+    async def action(self, caller, req):
+        if caller:
+            if req["op"] != "enter":
+                raise PermissionError("Only T3 can assign workspaces")
+            return await self.enter(caller)
+        if req["op"] == "status":
+            return dict(image=self.store.image, sessions=len(self.networks), queued=len(self.admission.pending))
+        owner = identifier(req["owner"])
+        if req["op"] == "ports":
+            return await self.ports(owner)
+        if req["op"] == "browser":
+            return await self.browser(owner)
+        if req["op"] == "prepare":
+            old = req.get("predecessor")
+            if old and not req.get("revision") and not self.store.get(owner):
+                raise ValueError("Only a new run may transfer a workspace")
+            row = self.store.assign(owner, req.get("parent"), old, req.get("revision"))
+            if old and old in self.networks:
+                self.stop(old)
+            return row
+        raise ValueError("Invalid request")
+
+    async def handle(self, reader, writer, expected=None):
+        try:
+            caller = peer(writer)
+            req = json.loads(await asyncio.wait_for(reader.readline(), 3))
+            if expected is not None and caller != expected:
+                raise PermissionError("Mismatched share socket")
+            waiting = 0
+            if expected is None and caller and req["op"] == "enter" and caller not in self.networks:
+                waiting = await self.admission.admit(caller, reader)
+            # Never keep the control plane locked while waiting for memory or
+            # receiving a repository. Other sessions must be able to stop.
+            if expected and req.get("action") == "open":
+                reply = await bring(RUN / caller / "home", req["name"])
+            else:
+                async with self.lock:
+                    if expected is not None:
+                        reply = await self.share(caller, req)
+                    else:
+                        reply = await self.action(caller, req)
+                if expected is None and caller and req["op"] == "enter":
+                    reply["waitMs"] = waiting
+                    if req.get("repository"):
+                        await bring(RUN / caller / "home", req["repository"])
+                if caller is None and req["op"] == "prepare" and req.get("cwd"):
+                    cwd = Path(req["cwd"])
+                    if not cwd.is_relative_to(HOME) or ".." in cwd.parts:
+                        raise ValueError("Expected a project under the sandbox home")
+                    folder = RUN / identifier(req["owner"])
+                    repos = HOME / ".repos"
+                    if cwd != repos and cwd.is_relative_to(repos):
+                        await bring(folder / "home", cwd.relative_to(repos).parts[0])
+                    # Some providers start in HOME and receive cwd later, over their protocol.
+                    if req.get("revision") and self.store.get(req["owner"]):
+                        name = folder / "session/project"
+                        name.write_text(str(cwd))
+                        name.chmod(0o444)
+        except ConnectionError:
+            reply = {"error": "Caller disconnected"}
+        except KeyError:
+            reply = {"error":"Invalid or expired request"}
+        except Exception as exc:
+            if not isinstance(exc, (PermissionError, ValueError)):
+                traceback.print_exc()
+            reply = {"error": str(exc)}
+        try:
+            writer.write(json.dumps(reply).encode() + b"\n")
+            await writer.drain()
+        finally:
+            writer.close()
+
+
+async def main():
+    manager = Manager()
+    path = RUN / "control.sock"
+    path.unlink(missing_ok=True)
+    server = await asyncio.start_unix_server(manager.handle, path, limit=4096)
+    os.chown(path, 0, 1000)
+    path.chmod(0o660)
+    stop = asyncio.Event()
+    asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, stop.set)
+    watch = asyncio.create_task(manager.watch())
+    async with server:
+        await stop.wait()
+    watch.cancel()
+    for owner in list(manager.networks):
+        manager.stop(owner)
+
+
+asyncio.run(main())
