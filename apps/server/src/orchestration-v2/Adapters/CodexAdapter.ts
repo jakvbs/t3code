@@ -102,7 +102,7 @@ import {
 } from "@t3tools/contracts/settings";
 import { imageMimeTypeFromBytes } from "@t3tools/shared/image";
 import { SKILL_MENTION_PATTERN } from "@t3tools/shared/composerInlineTokens";
-import { trackAgentProcess, AgentScope } from "@t3tools/shared/AgentScope";
+import { AgentScope } from "@t3tools/shared/AgentScope";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import {
   COMPUTER_USE_TOOL_SOURCE,
@@ -154,7 +154,6 @@ import {
   resolveAttachmentPathById,
 } from "../../attachmentStore.ts";
 import * as PortScanner from "../../preview/PortScanner.ts";
-import * as WindowsProcessEnvironment from "../../process/windowsProcessEnvironment.ts";
 import { getCodexServiceTierOptionValue } from "../../codexModelOptions.ts";
 import { ServerConfig } from "../../config.ts";
 import * as ServerSettings from "../../serverSettings.ts";
@@ -2145,7 +2144,7 @@ export const makeCodexAppServerSpawnCommand = Effect.fn(
     name: "codex",
     threadId: input.threadId,
     env: input.env,
-    shared: true,
+    shared: CodexProviderCapabilities.sessions.supportsMultipleProviderThreadsPerSession,
   });
   const spawnCommand = yield* resolveSpawnCommand(launch.command, launch.args, {
     ...(input.env === undefined ? {} : { env: input.env }),
@@ -2436,8 +2435,20 @@ export const openCodexAppServerClient: (
     env: environment,
     threadId: input.threadId,
   }).pipe(Effect.provideService(AgentScope, agentScope));
+  if (unit === undefined) {
+    return yield* new ProviderAdapter.ProviderAdapterOpenSessionError({
+      driver: CODEX_PROVIDER,
+      providerSessionId: input.providerSessionId,
+      cause: new ProviderSetupError({
+        instanceId: input.instanceId,
+        operation: "scope",
+        detail:
+          "T3 sandbox refused to start Codex. Check the executable and the systemd user manager.",
+      }),
+    });
+  }
   // Finalizers run in reverse order: reap detached work after terminating the app-server.
-  if (unit !== undefined) yield* Scope.addFinalizer(scope, agentScope.stop(unit));
+  yield* Scope.addFinalizer(scope, agentScope.stop(unit));
   const handle = yield* spawner.spawn(command).pipe(
     Effect.provideService(Scope.Scope, scope),
     Effect.mapError(
@@ -2449,7 +2460,6 @@ export const openCodexAppServerClient: (
         }),
     ),
   );
-  yield* trackAgentProcess(agentScope, scope, handle.pid, "codex");
   if (unit !== undefined) yield* agentScope.hold(unit, handle.pid);
   // Its shells carry each thread's T3CODE_THREAD_ID, so port discovery reads listeners' threads.
   yield* Effect.acquireRelease(Effect.sync(portDiscovery.trackAgent), (release) =>
@@ -2468,26 +2478,9 @@ export const openCodexAppServerClient: (
           logger: protocolLogger,
         };
   const context = yield* Layer.build(CodexClient.layerChildProcess(handle, clientOptions));
-  const client = {
+  return {
     ...(yield* Effect.service(CodexClient.CodexAppServerClient).pipe(Effect.provide(context))),
     watchProgram: watchCodexProgram(handle.pid, fileSystem, spawner),
-  };
-  const jobPids = agentScope.windowsJobPids;
-  if (unit === undefined || jobPids === undefined) return client;
-  return {
-    ...client,
-    windowsShellThreads: Effect.gen(function* () {
-      const binding = yield* WindowsProcessEnvironment.NativeBinding;
-      if (binding === null) return [];
-      // MCP servers also inherit T3CODE_THREAD_ID. Codex stamps CODEX_THREAD_ID on its shells.
-      const processes = WindowsProcessEnvironment.readNativeWindowsProcessEnvironments(
-        binding,
-        jobPids(unit),
-        "CODEX_THREAD_ID",
-      );
-      if (!processes) return [];
-      return [...processes.values()].flatMap(({ value }) => (value ? [value] : []));
-    }),
   };
 });
 
@@ -10202,13 +10195,6 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               }
             }
             if (undeliveredResults.size > 0) return true;
-            // Start-Process can finish while its worker still belongs to the app-server's kill job.
-            if (client.windowsShellThreads !== undefined) {
-              const threads = yield* client.windowsShellThreads;
-              return threads.some(
-                (id) => appThreadByNativeThread.has(id) || registeredSubagents.has(id),
-              );
-            }
             return false;
           }),
           // Untraced: the run's event stream calls this once per provider event.

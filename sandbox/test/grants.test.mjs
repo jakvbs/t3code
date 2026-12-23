@@ -1,0 +1,37 @@
+import * as NodeAssert from "node:assert/strict";
+import * as NodeTest from "node:test";
+import { SessionGrants } from "../grants.mjs";
+NodeTest.test("OFF is immediate, restart and stale writes cannot regrant", () => {
+  let now = 0;
+  const g = new SessionGrants(() => now);
+  const old = g.status("a");
+  NodeAssert.equal(old.enabled, false);
+  const request = g.begin("a", old.revision);
+  NodeAssert.ok(request);
+  NodeAssert.equal(g.begin("a", g.status("a").revision), undefined);
+  NodeAssert.equal(g.complete("a", request), true);
+  NodeAssert.equal(g.status("a").enabled, true);
+  NodeAssert.equal(g.status("b").enabled, false);
+  NodeAssert.ok(g.revoke("a"));
+  NodeAssert.equal(g.status("a").enabled, false);
+  const next = g.status("a").revision;
+  now = 9999;
+  NodeAssert.equal(g.begin("a", next), undefined);
+  NodeAssert.equal(g.status("a").retryMs, 1);
+  NodeAssert.equal(g.revoke("a"), false);
+  now = 10000;
+  NodeAssert.equal(g.begin("a", old.revision), undefined);
+  NodeAssert.ok(g.begin("a", next));
+  const other = g.begin("b", g.status("b").revision);
+  NodeAssert.ok(g.complete("b", other));
+  g.reset();
+  NodeAssert.equal(g.status("b").enabled, false);
+  NodeAssert.equal(g.begin("a", old.revision), undefined);
+});
+NodeTest.test("a late acknowledgement after Stop cannot reopen access", () => {
+  const g = new SessionGrants();
+  const token = g.begin("a", g.status("a").revision);
+  NodeAssert.ok(g.revoke("a"));
+  NodeAssert.equal(g.complete("a", token), false);
+  NodeAssert.equal(g.status("a").enabled, false);
+});

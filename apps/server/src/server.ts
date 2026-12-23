@@ -1,3 +1,4 @@
+import { hostBridgeLayer } from "./process/hostBridge.ts";
 import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
 import * as DatabaseMigrationProgress from "./persistence/DatabaseMigrationProgress.ts";
 import * as Random from "effect/Random";
@@ -1487,6 +1488,7 @@ export const layerApplication = Layer.unwrap(
     );
     const layerServerApplication = Layer.mergeAll(
       // Discard unused forks before runtime shutdown closes the provider connections.
+      Layer.unwrap(Effect.map(OrchestratorV2, hostBridgeLayer)),
       layerBackgroundCompactionWorker,
       layerRoutes,
       layerHttpListening,

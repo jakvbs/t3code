@@ -41,6 +41,7 @@ import {
   base64UrlEncode,
   resolveLegacySessionCookieName,
   resolveSessionCookieName,
+  sessionCookiePort,
 } from "./utils.ts";
 
 export interface IssuedSession {
@@ -575,7 +576,7 @@ const make = Effect.gen(function* () {
   const latestSessionByProofKey = new Map<string, AuthSessionId>();
   const cookieInput = {
     mode: serverConfig.mode,
-    port: serverConfig.port,
+    port: yield* sessionCookiePort(serverConfig.port),
     host: serverConfig.host,
     instanceKey: serverConfig.stateDir,
     environmentId: yield* serverEnvironment.getEnvironmentId,

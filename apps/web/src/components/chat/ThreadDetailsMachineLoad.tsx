@@ -4,7 +4,7 @@ import {
   percentOf,
   summarizeHostStorage,
 } from "@t3tools/client-runtime/host-storage";
-import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type {
   HostPressureLevel,
   HostResourcesSnapshot,
@@ -18,6 +18,7 @@ import { formatBytes } from "../../lib/formatBytes";
 import { environmentHostPressureAtom, environmentPresentations } from "../../state/presentation";
 import { serverEnvironment } from "../../state/server";
 import { HiddenThreadContext } from "./backgroundThread";
+import { SandboxLoad } from "./SandboxLoad";
 import { ThreadDetailsSection } from "./ThreadDetailsSection";
 import { UsageRow, type UsageTone } from "./ThreadDetailsUsage";
 
@@ -152,35 +153,21 @@ function DiskTooltip({
 /** CPU, memory and disk on the machine the thread runs on, colored by whether work there stalls. */
 export function ThreadDetailsMachineLoad({
   environmentId,
+  threadId,
 }: {
+  readonly threadId: ThreadId;
   readonly environmentId: EnvironmentId;
 }) {
   const gt = useGT();
-  const hiddenThread = use(HiddenThreadContext);
-  const documentVisible = useSyncExternalStore(
-    subscribeDocumentVisibility,
-    readDocumentVisible,
-    readServerDocumentVisible,
-  );
-  const pollingActive = !hiddenThread && documentVisible;
-  const result = useAtomValue(
-    pollingActive
-      ? serverEnvironment.liveHostResources({ environmentId, input: {} })
-      : IDLE_HOST_RESOURCES_ATOM,
-  );
   const pressure = useAtomValue(environmentHostPressureAtom, (pressures) =>
     pressures.get(environmentId),
   );
-  const connected = useAtomValue(
-    environmentPresentations.presentationsAtom,
-    (presentations) => presentations.get(environmentId)?.connection.phase === "connected",
-  );
-  // A reconnecting query keeps its last sample, also briefly after it reconnects. Live gauges
-  // stay hidden until a sample newer than the one held when the connection dropped arrives.
-  const sample = result._tag === "Success" ? result.value : null;
-  const [staleSample, setStaleSample] = useState<typeof sample>(null);
-  if (!connected && sample !== null && sample !== staleSample) setStaleSample(sample);
-  if (!connected || sample === null || sample === staleSample) return null;
+  const sample = useThreadResourceSnapshot(environmentId, threadId);
+  if (!sample) return null;
+  if (sample.sandboxResources)
+    return sample.sandboxResources.threadId === threadId ? (
+      <SandboxLoad key={threadId} environmentId={environmentId} data={sample.sandboxResources} />
+    ) : null;
   const snapshot = sample;
   const usedMemory = snapshot.totalMemoryBytes - snapshot.availableMemoryBytes;
   const storage = summarizeHostStorage(snapshot);
@@ -269,4 +256,37 @@ export function ThreadDetailsMachineLoad({
       </div>
     </ThreadDetailsSection>
   );
+}
+
+// Both sections subscribe to one shared sample, even with either section hidden.
+export function useThreadResourceSnapshot(environmentId: EnvironmentId, threadId: ThreadId) {
+  const hiddenThread = use(HiddenThreadContext);
+  const documentVisible = useSyncExternalStore(
+    subscribeDocumentVisibility,
+    readDocumentVisible,
+    readServerDocumentVisible,
+  );
+  const pollingActive = !hiddenThread && documentVisible;
+  // Keep the normal 15s cadence on servers that do not return per-session metrics.
+  const [fastEnvironment, setFastEnvironment] = useState<EnvironmentId | null>(null);
+  const query =
+    fastEnvironment === environmentId
+      ? serverEnvironment.liveSessionResources
+      : serverEnvironment.liveHostResources;
+  const result = useAtomValue(
+    pollingActive ? query({ environmentId, input: { threadId } }) : IDLE_HOST_RESOURCES_ATOM,
+  );
+  const connected = useAtomValue(
+    environmentPresentations.presentationsAtom,
+    (presentations) => presentations.get(environmentId)?.connection.phase === "connected",
+  );
+  // A reconnecting query keeps its last sample, also briefly after it reconnects. Live gauges
+  // stay hidden until a sample newer than the one held when the connection dropped arrives.
+  const sample = result._tag === "Success" ? result.value : null;
+  if (sample?.sandboxResources && fastEnvironment !== environmentId)
+    setFastEnvironment(environmentId);
+  const [staleSample, setStaleSample] = useState<typeof sample>(null);
+  if (!connected && sample !== null && sample !== staleSample) setStaleSample(sample);
+  if (!connected || sample === null || sample === staleSample) return null;
+  return sample;
 }

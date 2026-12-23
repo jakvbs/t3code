@@ -1,0 +1,16 @@
+#!/usr/sbin/nft -f
+# This dedicated VM can reach public providers but cannot call the Mac or its tailnet.
+table inet t3work
+flush table inet t3work
+table inet t3work {
+  chain output {
+    type filter hook output priority filter; policy accept;
+    oifname "lo" accept
+    ct direction reply accept
+    ip daddr 0.250.250.200 meta l4proto { tcp, udp } th dport 53 accept
+    udp sport 68 udp dport 67 accept
+    meta l4proto ipv6-icmp icmpv6 type { nd-router-solicit, nd-neighbor-solicit, nd-neighbor-advert } accept
+    ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4, 240.0.0.0/4 } counter reject
+    ip6 daddr { ::/128, ::1/128, fc00::/7, fe80::/10, ff00::/8 } counter reject
+  }
+}

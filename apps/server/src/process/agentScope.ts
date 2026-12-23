@@ -3,7 +3,6 @@ import * as NodeCrypto from "node:crypto";
 
 import {
   type AgentControlGroups,
-  type AgentProcess,
   AgentScope,
   agentScopeCommand,
   type AgentScopeShape,
@@ -11,7 +10,6 @@ import {
 } from "@t3tools/shared/AgentScope";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { resolveCommandPath } from "@t3tools/shared/shell";
-import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
@@ -19,10 +17,11 @@ import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Semaphore from "effect/Semaphore";
 
+import { inOuterSandbox, scopeOwner, scopeAgent } from "./outerSandbox.ts";
 import * as ServerConfig from "../config.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import * as ProviderProcesses from "./providerProcesses.ts";
-import { type WindowsKillJob, windowsKillJob } from "./windowsJob.ts";
+import { registerHostScope, forgetHostScope } from "./hostBridge.ts";
 
 const AGENT_SLICE = "app-t3code-agents.slice";
 // Owns every agent slice and competes with the server's unit or scope under app.slice.
@@ -123,60 +122,23 @@ const unitName = (name: string, suffix: string) =>
   `t3code-${name}-${NodeCrypto.randomUUID().slice(0, 8)}.${suffix}`;
 
 // A job is created only once the agent runs, so a unit that is never held costs nothing.
-function makeWindows(): AgentScopeShape {
-  const jobs = new Map<string, WindowsKillJob>();
-  return {
-    ...AgentScope.defaultValue(),
-    wrap: ({ command, args, name }) =>
-      Effect.sync(() => ({ command, args, unit: unitName(name, "job") })),
-    hold: (unit, pid) =>
-      Effect.sync(() => {
-        const existing = jobs.get(unit);
-        if (existing) {
-          existing.add(pid);
-          return;
-        }
-        const job = windowsKillJob(pid);
-        if (job !== undefined) jobs.set(unit, job);
-      }),
-    windowsJobPids: (unit) => jobs.get(unit)?.pids() ?? [],
-    stop: (unit, options) => {
-      const stopJob = Effect.sync(() => {
-        const job = jobs.get(unit);
-        jobs.delete(unit);
-        job?.stop();
-      });
-      return options?.stopDelay === undefined ? stopJob : Effect.delay(stopJob, options.stopDelay);
-    },
-  };
-}
-
 export const make = Effect.gen(function* () {
   const platform = yield* HostProcess.Platform;
-  if (platform === "win32") return makeWindows();
-  if (platform === "darwin") {
-    const clock = yield* Clock.Clock;
-    const roots = new Map<number, AgentProcess>();
-    return {
-      ...AgentScope.defaultValue(),
-      processes: {
-        roots,
-        register(pid, agent, threadId) {
-          const entry = { agent, threadId, registeredAt: clock.currentTimeMillisUnsafe() };
-          roots.set(pid, entry);
-          return () => {
-            if (roots.get(pid) === entry) roots.delete(pid);
-          };
-        },
-      },
-    } satisfies AgentScopeShape;
-  }
-  if (platform !== "linux") return AgentScope.defaultValue();
-
   const runner = yield* ProcessRunner.ProcessRunner;
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const hostEnvironment = yield* HostProcess.Environment;
+  const outerSandbox = inOuterSandbox(platform, hostEnvironment);
+  const runtime = hostEnvironment.T3CODE_JOB_RUNTIME;
+  const jobRuntimeFor = (unit: string) =>
+    outerSandbox &&
+    runtime &&
+    path.isAbsolute(runtime) &&
+    /^t3code-(?:codex|pi|claude|acp|opencode)-owner[0-9a-f]{32}-[0-9a-f]{8}\.scope$/.test(unit)
+      ? runtime
+      : undefined;
+  const service = hostEnvironment.T3CODE_OUTER_SANDBOX ?? "";
+  const validService = /^[A-Za-z0-9][A-Za-z0-9_.-]*\.service$/.test(service);
   const { stateDir } = yield* ServerConfig.ServerConfig;
   const { hasOtherLiveOwner } = yield* ProviderProcesses.ProviderProcesses;
   const totalMemoryBytes = yield* HostProcess.TotalMemoryBytes;
@@ -486,7 +448,10 @@ export const make = Effect.gen(function* () {
     state: ScopeState,
   ) {
     if (state.oomPolicy !== "continue" || tracked.pid === undefined) return undefined;
-    const procs = yield* readCgroupFile(state.controlGroup, "cgroup.procs");
+    const procs = yield* readCgroupFile(
+      state.controlGroup,
+      jobRuntimeFor(tracked.unit) ? "runtime/cgroup.procs" : "cgroup.procs",
+    );
     const alive = procs.split("\n").includes(String(tracked.pid));
     if (alive) tracked.toolOomKills = state.oomKills ?? tracked.toolOomKills;
     return alive;
@@ -573,12 +538,28 @@ export const make = Effect.gen(function* () {
     )
       return true;
     if (options?.stopDelay !== undefined) yield* Effect.sleep(options.stopDelay);
+    if (jobRuntimeFor(unit)) {
+      // A provider can exit while another independent job still serves this thread.
+      // Stop only its runtime (including the holder). systemd retires the scope once
+      // the last job exits. Explicit session stop and server teardown still own it all.
+      if (!state.controlGroup.endsWith("/" + unit)) return false;
+      return yield* fileSystem
+        .writeFileString(
+          path.join("/sys/fs/cgroup", state.controlGroup, "runtime/cgroup.kill"),
+          "1",
+        )
+        .pipe(
+          Effect.as(true),
+          Effect.orElseSucceed(() => false),
+        );
+    }
     const stopped = yield* run(scope.systemctl, ["--user", "stop", "--no-block", unit]);
     // systemctl exits 5 for a unit that has unloaded since the read above.
     return stopped._tag === "Some" && (stopped.value.code === 0 || stopped.value.code === 5);
   });
 
   const stop: AgentScopeShape["stop"] = Effect.fn("AgentScope.stop")(function* (unit, options) {
+    forgetHostScope(unit);
     if (!unit.startsWith("t3code-") || !unit.endsWith(".scope")) return;
     const scope = yield* systemd;
     if (scope === undefined) return;
@@ -661,7 +642,13 @@ export const make = Effect.gen(function* () {
         const agent = /^t3code-(.+)-[0-9a-f]{8}\.scope$/.exec(unit)?.[1];
         return agent === undefined
           ? []
-          : [{ path: path.join(ownedControlGroup, unit), threadId: threadByUnit.get(unit), agent }];
+          : [
+              {
+                path: path.join(ownedControlGroup, unit),
+                threadId: threadByUnit.get(unit),
+                agent: scopeAgent(agent),
+              },
+            ];
       }),
     } satisfies AgentControlGroups;
   });
@@ -680,14 +667,27 @@ export const make = Effect.gen(function* () {
       threadId,
       env,
       survivesRestart,
+      terminalThreadId,
       shared,
     }) {
       const resolved = yield* resolve(command, env ?? hostEnvironment);
-      if (resolved === null) return { command, args };
       const scope = yield* systemd;
-      if (scope === undefined) return agentScopeCommand({ command: resolved, args, shell });
+      if (!outerSandbox || !validService || scope === undefined || resolved === null) {
+        // wrap has no error channel. Refuse through the normal child startup error path.
+        return {
+          unit: undefined,
+          command: shell,
+          args: [
+            "-c",
+            'echo "T3 sandbox cannot launch without a resolved command and a systemd scope" >&2; exit 126',
+          ],
+          shell,
+        };
+      }
       yield* scope.applyMemoryLimits;
-      const unit = unitName(name, "scope");
+      const owner = !shared ? (terminalThreadId ?? threadId) : undefined;
+      const unit = unitName(owner ? `${name}-owner${scopeOwner(owner)}` : name, "scope");
+      if (owner) registerHostScope(unit, owner);
       // An agent outlives a tool's OOM kill. Terminals and preview browsers have no agent to spare.
       const continuing = scope.supportsOomPolicy && (shared === true || threadId !== undefined);
       // A continuing shared scope cannot attribute a tool's OOM to one thread.
@@ -698,23 +698,40 @@ export const make = Effect.gen(function* () {
       const systemdScope: AgentSystemdScope = {
         systemdRun: scope.systemdRun,
         runtimeDir: scope.runtimeDir,
-        slice: survivesRestart === true ? AGENT_SLICE : ownedSlice,
+        slice: survivesRestart === true && !owner ? AGENT_SLICE : ownedSlice,
         unit,
         // Without an owning thread nothing reads the result, so let systemd
         // unload the unit even when it fails.
         options: [
-          ...SCOPE_OPTIONS,
+          "--property=TimeoutStopSec=1s",
+          "--property=Delegate=yes",
+          "--property=BindsTo=" + service,
+          "--property=After=" + service,
           ...(scope.supportsOomPolicy
             ? [`--property=OOMPolicy=${continuing ? "continue" : "stop"}`]
             : []),
           ...(owned ? [] : ["--collect"]),
         ],
       };
+      const child =
+        owned && continuing
+          ? { command: shell, args: ["-c", HOLD_SCRIPT, "t3-agent", anchor(resolved), ...args] }
+          : { command: anchor(resolved), args };
+      // Only a server-configured runtime can instrument an owned provider. Never use tool input.
+      const jobRuntime = owner && threadId ? jobRuntimeFor(unit) : undefined;
       return {
         ...agentScopeCommand({
-          ...(owned && continuing
-            ? { command: shell, args: ["-c", HOLD_SCRIPT, "t3-agent", anchor(resolved), ...args] }
-            : { command: anchor(resolved), args }),
+          ...(jobRuntime
+            ? {
+                command: path.join(jobRuntime, "scope.sh"),
+                args: [
+                  name,
+                  path.join(stateDir, "job-output.sqlite"),
+                  child.command,
+                  ...child.args,
+                ],
+              }
+            : child),
           scope: systemdScope,
           shell,
         }),

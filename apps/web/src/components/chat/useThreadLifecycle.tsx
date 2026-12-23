@@ -25,6 +25,9 @@ import { useDeadlinePassed, useNowAfter } from "../../hooks/useDeadline";
 import type { usePendingThreadRequests } from "./usePendingThreadRequests";
 import {
   AuthOrchestrationOperateScope,
+  AuthDiagnosticsReadScope,
+  AuthEnvironmentMaintainScope,
+  AuthTerminalOperateScope,
   AuthSourceControlWriteScope,
 } from "@t3tools/contracts/auth";
 import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
@@ -70,6 +73,8 @@ import { linkedThreadRouteParams } from "../../linkedThreadSurface";
 import { threadEnvironment } from "../../state/threads";
 import { vcsEnvironment } from "../../state/vcs";
 import { useChildThreadInputs, readThreadShell, waitForThreadShell } from "../../state/entities";
+import { ensureLocalApi } from "../../localApi";
+import { linkSandboxJob } from "./sandboxJobLink";
 import { serverEnvironment } from "../../state/server";
 import { environmentShell } from "../../state/shell";
 import {
@@ -461,6 +466,17 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
     pendingBackgroundTasks,
     useDeadlinePassed(backgroundWorkStop?.retryAt ?? null),
   );
+  const readSession = useAtomCommand(serverEnvironment.readSessionResources, {
+    reportFailure: false,
+  });
+  const stopSessionJob = useAtomCommand(serverEnvironment.stopSessionJob);
+  const stopStillCurrent = useStableCallback(
+    (request: BackgroundWorkStopRequest) =>
+      !runIsLive &&
+      request.threadKey === `${environmentId}:${activeThreadId}` &&
+      request.taskIds.length === pendingBackgroundTasks.length &&
+      pendingBackgroundTasks.every((t) => request.taskIds.includes(t.taskId)),
+  );
   const handleStopBackgroundWork = async () => {
     if (
       isStoppingBackgroundWork ||
@@ -474,10 +490,54 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
       retryAt: null,
     };
     setBackgroundWorkStops((current) => ({ ...current, [request.threadKey]: request }));
-    const result = await interruptThreadTurn({
-      environmentId,
-      input: { threadId: activeThread.id },
-    });
+    // Snapshot the actual groups before a native interrupt can orphan a detached child.
+    // Only the confirmed jobs can be cleaned up, never an id looked up after the interrupt.
+    const threadId = activeThread.id;
+    const target = { environmentId, input: { threadId } };
+    const canInspect =
+      serverConfig?.environment.platform.os === "linux" &&
+      readEnvironmentScope(environmentId, AuthDiagnosticsReadScope) &&
+      readEnvironmentScope(environmentId, AuthEnvironmentMaintainScope) &&
+      readEnvironmentScope(environmentId, AuthTerminalOperateScope) &&
+      pendingBackgroundTasks.some((t) => t.kind !== "subagent");
+    const sample = canInspect ? await readSession(target) : null;
+    const data = sample?._tag === "Success" ? sample.value.sandboxResources : null;
+    const linked =
+      data?.threadId === threadId
+        ? data.jobs.filter(
+            (job) =>
+              linkSandboxJob(threadId, job, data.jobs, turnItems, pendingBackgroundTasks)?.task,
+          )
+        : [];
+    const count = linked.length;
+    const approved =
+      !count ||
+      (await ensureLocalApi().dialogs.confirm(
+        gt`Stop background work and all processes in the linked jobs (${{ count }})? Other jobs keep running.`,
+        { variant: "destructive" },
+      ));
+    if (!approved || (canInspect && !stopStillCurrent(request))) {
+      setBackgroundWorkStops((current) =>
+        current[request.threadKey] === request
+          ? { ...current, [request.threadKey]: undefined }
+          : current,
+      );
+      return;
+    }
+    const result = await interruptThreadTurn(target);
+    if (result._tag === "Success" && count) {
+      for (const job of linked) {
+        const stopped = await stopSessionJob({ environmentId, input: { threadId, jobId: job.id } });
+        if (stopped._tag === "Success" && !stopped.value) {
+          const latest = await readSession(target);
+          if (
+            latest._tag !== "Success" ||
+            latest.value.sandboxResources?.jobs.some((j) => j.id === job.id)
+          )
+            setThreadError(threadId, gt`Could not verify process cleanup. Check Running jobs.`);
+        }
+      }
+    }
     setBackgroundWorkStops((current) =>
       current[request.threadKey] !== request
         ? current

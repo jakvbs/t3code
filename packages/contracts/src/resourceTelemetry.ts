@@ -134,7 +134,77 @@ export const HostDiskSnapshot = Schema.Struct({
 });
 export type HostDiskSnapshot = typeof HostDiskSnapshot.Type;
 
+export const MacHostSample = Schema.Struct({
+  sampledAt: NonNegativeInt,
+  cores: PositiveInt,
+  usedCores: Schema.Number,
+  memory: PositiveInt,
+  usedMemory: NonNegativeInt,
+  disk: PositiveInt,
+  usedDisk: NonNegativeInt,
+  sandboxDisk: PositiveInt,
+  sandboxUsedDisk: NonNegativeInt,
+});
+const LoadSample = Schema.Struct({
+  usedCores: Schema.NullOr(Schema.Number),
+  memory: NonNegativeInt,
+  ioBytesPerSecond: Schema.NullOr(NonNegativeInt),
+});
+export const SandboxJob = Schema.Struct({
+  id: NonBlankString,
+  callId: Schema.NullOr(NonBlankString),
+  agent: NonBlankString,
+  load: LoadSample,
+});
+export type SandboxJob = typeof SandboxJob.Type;
+export const SandboxJobOutput = Schema.Struct({
+  recent: Schema.Array(
+    Schema.Struct({
+      id: NonBlankString,
+      agent: NonBlankString,
+      callId: Schema.NullOr(NonBlankString),
+      started: NonNegativeInt,
+      total: NonNegativeInt,
+      name: Schema.NullOr(NonBlankString),
+      pid: PositiveInt,
+    }),
+  ),
+  chunks: Schema.Array(
+    Schema.Struct({
+      seq: PositiveInt,
+      stream: Schema.Literals(["stdout", "stderr"]),
+      text: Schema.String,
+    }),
+  ),
+  found: Schema.Boolean,
+  cursor: NonNegativeInt,
+  truncated: Schema.Boolean,
+});
+export type SandboxJobOutput = typeof SandboxJobOutput.Type;
+export const SandboxResources = Schema.Struct({
+  threadId: ThreadId,
+  sampledAt: NonNegativeInt,
+  host: Schema.NullOr(MacHostSample),
+  sandbox: LoadSample,
+  cores: Schema.Number,
+  memoryLimit: PositiveInt,
+  session: LoadSample,
+  groups: Schema.Array(NonBlankString),
+  jobs: Schema.Array(SandboxJob),
+  processes: Schema.Array(
+    Schema.Struct({
+      pid: PositiveInt,
+      name: NonBlankString,
+      agent: NonBlankString,
+      jobId: Schema.optionalKey(NonBlankString),
+      rss: Schema.NullOr(NonNegativeInt),
+    }),
+  ),
+});
+export type SandboxResources = typeof SandboxResources.Type;
+
 export const HostResourcesSnapshot = Schema.Struct({
+  sandboxResources: Schema.optionalKey(SandboxResources),
   sampledAt: NonNegativeInt,
   cpuUtilization: Schema.NullOr(Schema.Number.check(Schema.isBetween({ minimum: 0, maximum: 1 }))),
   cpuCount: NonNegativeInt,

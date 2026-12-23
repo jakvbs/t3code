@@ -1,3 +1,4 @@
+import { ThreadHostAccess } from "./ThreadHostAccess";
 import type { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { EditorId } from "@t3tools/contracts/editor";
 import type { ResolvedKeybindingsConfig } from "@t3tools/contracts/keybindings";
@@ -20,7 +21,7 @@ import { ThreadDetailsMachineLoad } from "./ThreadDetailsMachineLoad";
 import { ThreadAutomationsPanel } from "./ThreadAutomationsPanel";
 import { ThreadRelationshipsPanel } from "./ThreadRelationshipsControl";
 import { ThreadRepositorySections } from "./ThreadRepositorySections";
-import { ThreadServersPanel } from "./ThreadServersPanel";
+import { ThreadJobsPanel } from "./ThreadJobsPanel";
 import {
   ThreadDetailsContext,
   ThreadDetailsUsage,
@@ -321,7 +322,11 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
           ) : null,
           servers:
             density === "full" && !props.draftId && visible.servers ? (
-              <ThreadServersPanel environmentId={props.environmentId} threadId={props.threadId} />
+              <ThreadJobsPanel
+                key={props.threadId}
+                environmentId={props.environmentId}
+                threadId={props.threadId}
+              />
             ) : null,
           automations:
             density === "full" && !props.draftId && visible.automations ? (
@@ -354,9 +359,19 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
             visible.context && props.usage.contextWindow ? (
               <ThreadDetailsContext usage={props.usage.contextWindow} />
             ) : null,
-          machineLoad: visible.machineLoad ? (
-            <ThreadDetailsMachineLoad environmentId={props.environmentId} />
-          ) : null,
+          machineLoad: (
+            <>
+              {!props.draftId ? (
+                <ThreadHostAccess environmentId={props.environmentId} threadId={props.threadId} />
+              ) : null}
+              {visible.machineLoad ? (
+                <ThreadDetailsMachineLoad
+                  environmentId={props.environmentId}
+                  threadId={props.threadId}
+                />
+              ) : null}
+            </>
+          ),
         };
         return (
           <>

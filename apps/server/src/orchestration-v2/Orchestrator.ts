@@ -1,3 +1,4 @@
+import { revokeHost } from "../process/hostBridge.ts";
 import { graphemeSegmenter } from "@t3tools/shared/graphemes";
 
 import {
@@ -9471,6 +9472,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     }
     // Deliver background results under the thread lock. Never interrupt or restart a turn for one.
     const noticeKind = command.notification?.source.kind;
+    const hostNotice =
+      noticeKind === "system" &&
+      command.creationSource === "server" &&
+      command.commandId.startsWith("host-access:");
     const goalNotice =
       command.creationSource === "server" &&
       (noticeKind === "command" ||
@@ -9487,7 +9492,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             (id) =>
               projection.subagents.find((task) => task.id === id)?.completionWake === "always",
           )
-        : noticeKind === "delegated_task" || launchNotice || goalNotice)
+        : noticeKind === "delegated_task" || launchNotice || goalNotice || hostNotice)
     ) {
       const active = projection.runs.find((run) => run.status === "running");
       const providerThread = projection.providerThreads.find(
@@ -9627,6 +9632,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         }
       }
     }
+    // A grant change never starts, restarts or queues a turn if the live target disappeared.
+    if (
+      hostNotice &&
+      (dispatchMode.type !== "steer_active" ||
+        dispatchMode.targetRunId !== notification?.sourceRunId)
+    )
+      return;
     if (dispatchMode.type === "steer_active" || dispatchMode.type === "restart_active") {
       yield* ensureGoalCommandSupported(command, command, modelSelection.instanceId);
       yield* dispatchSteerIntoRun({
@@ -19086,6 +19098,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       "orchestration_v2.thread_id": commandThreadId(command),
     });
 
+    if (
+      command.type === "thread.stop" ||
+      command.type === "run.interrupt" ||
+      command.type === "thread.archive" ||
+      command.type === "thread.delete" ||
+      command.type === "thread.interrupt.unresponsive"
+    )
+      revokeHost(command.threadId);
     const events = yield* Ref.make<Array<OrchestrationV2DomainEvent>>([]);
     const effects = yield* Ref.make<Array<PendingOrchestrationEffectV2>>([]);
     let cancelUnsettledEffects:

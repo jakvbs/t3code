@@ -12,17 +12,13 @@ it.effect("writes a BROWSER script that reaches this server's own state", () =>
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-browser-command-" });
-    const write = (input: {
-      readonly stateDir: string;
-      readonly devUrl?: URL;
-      readonly platform?: NodeJS.Platform;
-    }) =>
+    const write = (input: { readonly stateDir: string; readonly devUrl?: URL }) =>
       writeTerminalBrowserCommand({
         baseDir: root,
         stateDir: path.join(root, input.stateDir),
         devUrl: input.devUrl,
       }).pipe(
-        Effect.provideService(HostProcess.Platform, input.platform ?? "linux"),
+        Effect.provideService(HostProcess.Platform, "linux"),
         Effect.provideService(HostProcess.ExecutablePath, "/opt/T3 Code/node"),
         Effect.provideService(HostProcess.IsExecutable, false),
         Effect.provideService(HostProcess.Arguments, ["/opt/T3 Code/node", "/opt/t3/bin.mjs"]),
@@ -40,9 +36,6 @@ it.effect("writes a BROWSER script that reaches this server's own state", () =>
     const dev = yield* write({ stateDir: "dev", devUrl: new URL("http://localhost:5733") });
     expect(yield* script(dev)).toContain(`'open' '--dev-url' 'http://localhost:5733/' "$@"`);
 
-    for (const platform of ["win32", "darwin"] as const) {
-      expect(yield* write({ stateDir: "userdata", platform }), platform).toBeUndefined();
-    }
     expect(yield* write({ stateDir: "user data" })).toBeUndefined();
     expect(yield* write({ stateDir: "o'connor" })).toBeUndefined();
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),

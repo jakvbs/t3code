@@ -39,7 +39,7 @@ import { isWindowsCommandNotFound } from "@t3tools/provider-core/server/snapshot
 import * as OpenCodeServerLedger from "./OpenCodeServerLedger.ts";
 import { collectStreamAsString } from "@t3tools/provider-core/server/snapshotProbe";
 import * as NetService from "@t3tools/shared/Net";
-import { trackAgentProcess, AgentScope } from "@t3tools/shared/AgentScope";
+import { AgentScope } from "@t3tools/shared/AgentScope";
 import { imageMimeTypeFromBytes } from "@t3tools/shared/image";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import {
@@ -339,6 +339,7 @@ export class OpenCodeRuntime extends Context.Service<
   {
     /** Closing the caller's scope kills the child. */
     readonly startOpenCodeServerProcess: (input: {
+      readonly threadId?: string;
       readonly binaryPath: string;
       readonly directory: string;
       readonly serverPassword?: string;
@@ -349,6 +350,7 @@ export class OpenCodeRuntime extends Context.Service<
       readonly verify?: (url: string) => Effect.Effect<string, OpenCodeRuntimeError>;
     }) => Effect.Effect<OpenCodeServerProcess, OpenCodeRuntimeError, Scope.Scope>;
     readonly connectToOpenCodeServer: (input: {
+      readonly threadId?: string;
       readonly binaryPath: string;
       readonly directory: string;
       readonly serverUrl?: string | null;
@@ -653,7 +655,7 @@ const makeOpenCodeRuntime = Effect.gen(function* () {
       args,
       name: "opencode",
       env: input.environment,
-      shared: true,
+      ...(input.threadId ? { threadId: input.threadId } : { shared: true }),
     });
     const spawnCommand = yield* resolveCommand(launch.command, launch.args, input.environment);
     // A server T3 starts always has a password; without a configured one it is generated and
@@ -707,7 +709,6 @@ const makeOpenCodeRuntime = Effect.gen(function* () {
     // Registered before recording, so an interrupt while the ledger writes
     // still stops the group.
     yield* Scope.addFinalizer(runtimeScope, terminateChild);
-    yield* trackAgentProcess(agentScope, runtimeScope, Number(child.pid), "opencode");
     if (launch.unit !== undefined) yield* agentScope.hold(launch.unit, Number(child.pid));
     const forgetServer = yield* serverLedger.track({ pid: Number(child.pid), port, args });
     yield* Scope.addFinalizer(ledgerScope, forgetServer);
@@ -885,6 +886,7 @@ const makeOpenCodeRuntime = Effect.gen(function* () {
     }
 
     return startOpenCodeServerProcess({
+      ...(input.threadId ? { threadId: input.threadId } : {}),
       binaryPath: input.binaryPath,
       directory: input.directory,
       ...(input.serverPassword !== undefined ? { serverPassword: input.serverPassword } : {}),

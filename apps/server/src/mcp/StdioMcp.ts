@@ -12,7 +12,6 @@ import * as HttpServerResponse from "effect/http/HttpServerResponse";
 
 import type * as SpawnWorker from "../process/SpawnWorker.ts";
 import type * as LaunchedChild from "../process/launchedChild.ts";
-import { windowsKillJob, type WindowsKillJob } from "../process/windowsJob.ts";
 
 const fields = Schema.Record(Schema.String, Schema.Unknown);
 const Message = Schema.StructWithRest(
@@ -54,13 +53,6 @@ export function connectStdio(
 ) {
   const pending = new Map<Message["id"], ReturnType<typeof Promise.withResolvers<Message>>>();
   let closed = false;
-  let job: WindowsKillJob | undefined;
-  if ("killsTree" in child) {
-    child.once("spawn", () => {
-      if (child.pid) job = windowsKillJob(child.pid);
-      if (closed) job?.stop();
-    });
-  }
   const close = () => {
     if (closed) return;
     closed = true;
@@ -70,13 +62,7 @@ export function connectStdio(
     // npx can exit before its children. Give the whole group time to clean up after SIGINT.
     const signal = (name: NodeJS.Signals) => {
       try {
-        // A Windows tree kill is always forced. Give stdin EOF a chance first.
-        if ("killsTree" in child) {
-          if (name === "SIGKILL") {
-            if (job) job.stop();
-            else child.kill(name);
-          }
-        } else if (child.pid) signalProcessGroup(child.pid, name);
+        if (child.pid) signalProcessGroup(child.pid, name);
         else child.kill(name);
         return true;
       } catch {

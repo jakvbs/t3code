@@ -11,7 +11,14 @@ import {
 import { isLoopbackHost } from "@t3tools/shared/preview";
 import { useMessages, T, useGT, Var } from "gt-react";
 
-import { CableIcon, GlobeIcon, SquareIcon, ChevronDownIcon, ChevronUpIcon } from "lucide-react";
+import {
+  CableIcon,
+  DatabaseIcon,
+  GlobeIcon,
+  SquareIcon,
+  ChevronDownIcon,
+  ChevronUpIcon,
+} from "lucide-react";
 import { memo, type MouseEvent, useState } from "react";
 
 import {
@@ -20,7 +27,6 @@ import {
 } from "../../browser/browserTargetResolver";
 import { readLocalApi } from "../../localApi";
 import { cn, isMacPlatform } from "../../lib/utils";
-import { useThreadDiscoveredPorts } from "../../portDiscoveryState";
 import { readEnvironment } from "../../state/environments";
 import {
   canForwardPorts,
@@ -41,35 +47,33 @@ import { stackedThreadToast, toastManager } from "../ui/toast";
 import { Tooltip, TooltipPopup, TooltipProvider, TooltipTrigger } from "../ui/tooltip";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 import { ThreadDetailsControl } from "./ThreadDetailsControl";
-import { ThreadDetailsSection } from "./ThreadDetailsSection";
+
 import { THREAD_DETAILS_PANEL_ICON_CLASS } from "./threadDetailsPanelStyles";
 
 const SERVER_PAGE_COUNT = 4;
 
 const serverKey = (server: DiscoveredLocalServer) => `${server.pid}:${server.port}`;
 
-interface ThreadServersPanelProps {
+interface JobPortsProps {
   readonly environmentId: EnvironmentId;
   readonly threadId: ThreadId;
+  readonly servers: readonly DiscoveredLocalServer[];
+  readonly managed?: boolean;
 }
 
-/**
- * Local servers the thread's terminals and agent started. Hidden while none run. Memoized: the
- * details card builds this element inside a render prop, so each server config push re-creates it.
- */
-export const ThreadServersPanel = memo(function ThreadServersPanel(props: ThreadServersPanelProps) {
+export const JobPorts = memo(function JobPorts(props: JobPortsProps) {
   return (
     // Adjacent rows share the hover delay, so the next row's tooltip opens at once.
     <TooltipProvider>
-      <ThreadServersList key={`${props.environmentId}:${props.threadId}`} {...props} />
+      <JobPortsList key={`${props.environmentId}:${props.threadId}`} {...props} />
     </TooltipProvider>
   );
 });
 
-function ThreadServersList(props: ThreadServersPanelProps) {
+function JobPortsList(props: JobPortsProps) {
   const m = useMessages();
   const gt = useGT();
-  const servers = useThreadDiscoveredPorts(props);
+  const { servers } = props;
   const canOpen = useEnvironmentScope(props.environmentId, AuthPreviewOperateScope);
   const canStop = useAtomValue(
     previewEnvironment.stopLocalServer.permissionAtom(props.environmentId),
@@ -183,14 +187,15 @@ function ThreadServersList(props: ThreadServersPanelProps) {
   };
 
   return (
-    <ThreadDetailsSection
-      headingId="thread-details-servers-heading"
-      title={gt({ context: "thread details section: running dev servers" })`Servers`}
-    >
+    <>
       <ul className="m-0 list-none p-0">
         {servers.slice(0, visibleCount).map((server, index) => {
           const key = serverKey(server);
-          const stoppable = canStop && supportsStop && server.pid !== null;
+          const dataService =
+            /^(postgres|postmaster|redis-server|valkey-server|mysqld|mariadbd|mongod|memcached|clickhouse-serv)$/i.test(
+              server.processName ?? "",
+            );
+          const stoppable = !props.managed && canStop && supportsStop && server.pid !== null;
           const forward = findPortForward(forwards, props.environmentId, server.port);
           const actionCount = Number(stoppable) + Number(canForward);
           return (
@@ -208,13 +213,17 @@ function ThreadServersList(props: ThreadServersPanelProps) {
                       variant="ghost"
                       part="row"
                       multiline
-                      disabled={!canOpen}
+                      disabled={!canOpen || dataService}
                       onClick={(event) => void open(server, event)}
                       onAuxClick={(event) => void open(server, event)}
                     />
                   }
                 >
-                  <GlobeIcon aria-hidden className={THREAD_DETAILS_PANEL_ICON_CLASS} />
+                  {dataService ? (
+                    <DatabaseIcon aria-hidden className={THREAD_DETAILS_PANEL_ICON_CLASS} />
+                  ) : (
+                    <GlobeIcon aria-hidden className={THREAD_DETAILS_PANEL_ICON_CLASS} />
+                  )}
                   {/* The end padding keeps text clear of the stop button. */}
                   <span
                     className={cn(
@@ -226,28 +235,34 @@ function ThreadServersList(props: ThreadServersPanelProps) {
                     <span className="truncate text-sm font-medium leading-4 text-foreground/85">
                       localhost:{server.port}
                     </span>
-                    <span className="truncate text-2xs font-normal leading-4 text-muted-foreground">
-                      {[
-                        // First, so the narrow panel truncates the less useful parts.
-                        forward
-                          ? gt({
-                              context: "a remote dev server reachable on this machine's port",
-                            })`Forwarded to :${{ port: forward.localPort }}`
-                          : null,
-                        server.terminal === null
-                          ? gt({ context: "who started a dev server" })`Agent`
-                          : gt({ context: "who started a dev server" })`Terminal`,
-                        server.processName,
-                      ]
-                        .filter(Boolean)
-                        .join(" · ")}
-                    </span>
+                    {!props.managed || forward || dataService ? (
+                      <span className="truncate text-2xs font-normal leading-4 text-muted-foreground">
+                        {[
+                          // First, so the narrow panel truncates the less useful parts.
+                          forward
+                            ? gt({
+                                context: "a remote dev server reachable on this machine's port",
+                              })`Forwarded to :${{ port: forward.localPort }}`
+                            : null,
+                          server.terminal === null
+                            ? gt({ context: "who started a dev server" })`Agent`
+                            : gt({ context: "who started a dev server" })`Terminal`,
+                          server.processName,
+                        ]
+                          .filter(Boolean)
+                          .join(" · ")}
+                      </span>
+                    ) : null}
                   </span>
                 </TooltipTrigger>
                 <TooltipPopup side="left">
-                  <T>
-                    Open in the browser panel. <Var>{externalClickLabel}</Var> for your browser.
-                  </T>
+                  {dataService ? (
+                    gt`Database port`
+                  ) : (
+                    <T>
+                      Open in the browser panel. <Var>{externalClickLabel}</Var> for your browser.
+                    </T>
+                  )}
                 </TooltipPopup>
               </Tooltip>
               {actionCount > 0 ? (
@@ -356,6 +371,6 @@ function ThreadServersList(props: ThreadServersPanelProps) {
           )}
         </ThreadDetailsControl>
       ) : null}
-    </ThreadDetailsSection>
+    </>
   );
 }

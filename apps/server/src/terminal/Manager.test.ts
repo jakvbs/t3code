@@ -20,7 +20,6 @@ import {
   type TerminalOpenInput,
 } from "@t3tools/contracts/terminal";
 import * as HostProcess from "@t3tools/shared/HostProcess";
-import * as FfiRs from "ffi-rs";
 import { SpawnExecutableResolution } from "@t3tools/shared/shell";
 import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
@@ -34,10 +33,8 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as PlatformError from "effect/PlatformError";
 import * as Path from "effect/Path";
-import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as Ref from "effect/Ref";
 import * as Queue from "effect/Queue";
-import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
@@ -51,7 +48,6 @@ import * as RuntimeLayer from "../orchestration-v2/runtimeLayer.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as ProcessRunner from "../processRunner.ts";
-import * as WindowsProcessTable from "../process/windowsProcessTable.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as ProjectEnrichmentService from "../project/ProjectEnrichmentService.ts";
 import * as ProjectFaviconResolver from "../project/ProjectFaviconResolver.ts";
@@ -77,14 +73,6 @@ import { layerRealGit } from "../../testkit/ProviderTurnStartFixtures.ts";
 import { withWorkspaceLease } from "../workspace/workspaceLease.ts";
 import { terminalOutputStream } from "./OutputProtocol.ts";
 import * as PtyAdapter from "@t3tools/shared/PtyAdapter";
-
-const POWERSHELL_ARGS = [
-  "-NoLogo",
-  "-NoExit",
-  "-Command",
-  "[Console]::OutputEncoding = $OutputEncoding = [System.Text.UTF8Encoding]::new()",
-];
-const encodeUnknownJson = Schema.encodeUnknownSync(Schema.fromJsonString(Schema.Unknown));
 
 class FakePtyProcess implements PtyAdapter.PtyProcess {
   readonly writes: Array<string | Buffer> = [];
@@ -1291,27 +1279,26 @@ it.layer(
     }),
   );
 
-  it.effect.each([
-    ["linux", ["SIGHUP", "SIGTERM"]],
-    ["win32", ["SIGTERM"]],
-  ] as const)("closing a %s terminal hangs up the shell's jobs", ([platform, signals]) =>
-    Effect.gen(function* () {
-      const { manager, ptyAdapter } = yield* createManager(5).pipe(
-        Effect.provide(layerWithHostPlatform(platform)),
-      );
-      yield* manager.open(openInput());
-      const shell = ptyAdapter.processes[0]!;
-      const terminated = yield* Deferred.make<void>();
-      shell.onKill = (signal) => {
-        if (signal === "SIGTERM") Deferred.doneUnsafe(terminated, Effect.void);
-      };
+  it.effect.each([["linux", ["SIGHUP", "SIGTERM"]]] as const)(
+    "closing a %s terminal hangs up the shell's jobs",
+    ([platform, signals]) =>
+      Effect.gen(function* () {
+        const { manager, ptyAdapter } = yield* createManager(5).pipe(
+          Effect.provide(layerWithHostPlatform(platform)),
+        );
+        yield* manager.open(openInput());
+        const shell = ptyAdapter.processes[0]!;
+        const terminated = yield* Deferred.make<void>();
+        shell.onKill = (signal) => {
+          if (signal === "SIGTERM") Deferred.doneUnsafe(terminated, Effect.void);
+        };
 
-      yield* manager.close({ threadId: "thread-1" });
-      yield* Deferred.await(terminated);
+        yield* manager.close({ threadId: "thread-1" });
+        yield* Deferred.await(terminated);
 
-      expect(shell.killSignals).toEqual(signals);
-      shell.emitExit({ exitCode: 0, signal: 0 });
-    }).pipe(Effect.provide(TestClock.layer())),
+        expect(shell.killSignals).toEqual(signals);
+        shell.emitExit({ exitCode: 0, signal: 0 });
+      }).pipe(Effect.provide(TestClock.layer())),
   );
 
   it.effect("keeps a shell with a childless shell-named foreground job running on settle", () =>
@@ -1329,24 +1316,6 @@ it.layer(
       yield* manager.closeOnSettle({ threadId: "thread-1" });
 
       expect(ptyAdapter.processes[0]?.killed).toBe(false);
-    }),
-  );
-
-  it.effect("keeps a nested PowerShell running when its thread settles", () =>
-    Effect.gen(function* () {
-      const { manager } = yield* createManager(5, {
-        shellResolver: () => "powershell.exe",
-        processTable: Effect.succeed([
-          { pid: 9000, ppid: 1, name: "powershell.exe" },
-          { pid: 100, ppid: 9000, name: "powershell.exe" },
-        ]),
-      }).pipe(Effect.provide(layerWithHostPlatform("win32")));
-      const input = openInput();
-      yield* manager.open(input);
-
-      yield* manager.closeOnSettle({ threadId: input.threadId });
-
-      expect((yield* manager.listMetadata).map((terminal) => terminal.status)).toEqual(["running"]);
     }),
   );
 
@@ -1387,109 +1356,6 @@ it.layer(
       expect(yield* activity).toEqual(["node", null]);
       yield* manager.close({ threadId: "thread-1" });
     }).pipe(Effect.provide(TestClock.layer())),
-  );
-
-  const nativeWindowsHost =
-    HostProcess.Platform.defaultValue() === "win32" &&
-    ["x64", "arm64"].includes(HostProcess.Architecture.defaultValue());
-
-  it.effect.skipIf(!nativeWindowsHost)(
-    "reads the Windows process table via FFI without spawning PowerShell",
-    () =>
-      Effect.gen(function* () {
-        const processes = yield* WindowsProcessTable.readWindowsProcessTableNative();
-        expect(processes).not.toBeNull();
-        const self = processes!.find((entry) => entry.pid === process.pid);
-        expect(self).toBeDefined();
-        expect(self?.ppid).toBe(process.ppid);
-        expect(self?.name.toLowerCase()).toBe(process.execPath.split(/[\\/]/).pop()!.toLowerCase());
-
-        let runnerCalls = 0;
-        const { manager } = yield* createManager(5, {
-          processTable: null,
-          ptyAdapter: new FakePtyAdapter(process.ppid),
-          subprocessPollIntervalMs: 60_000,
-        }).pipe(
-          Effect.provideService(ProcessRunner.ProcessRunner, {
-            run: () =>
-              Effect.sync(() => {
-                runnerCalls += 1;
-                throw new Error("native FFI is available; PowerShell must not run");
-              }),
-          }),
-          Effect.provide(layerWithHostPlatform("win32")),
-        );
-        yield* manager.open(openInput());
-        // `process.pid` is a live child of `process.ppid`, so native enumeration must detect it.
-        expect(yield* manager.hasActiveSubprocess({ threadId: "thread-1" })).toBe(true);
-        expect(runnerCalls).toBe(0);
-        yield* manager.close({ threadId: "thread-1" });
-      }),
-  );
-
-  it.effect("falls back to PowerShell when the native Windows process walk fails midway", () =>
-    Effect.gen(function* () {
-      // The walk yields the shell, then fails with ERROR_ACCESS_DENIED before reaching its child.
-      function fakeLoad<
-        T extends FfiRs.FieldType,
-        E = undefined,
-        R extends boolean | undefined = undefined,
-      >(call: FfiRs.FFIParams<T, E, R>): ReturnType<typeof FfiRs.load<T, E, R>>;
-      function fakeLoad(
-        call: FfiRs.FFIParams<FfiRs.FieldType, boolean | undefined, boolean | undefined>,
-      ): bigint | number | { value: number; errnoCode: number; errnoMessage: string } {
-        const result = (value: number, errnoCode: number) =>
-          call.errno ? { value, errnoCode, errnoMessage: "" } : value;
-        if (call.funcName === "CreateToolhelp32Snapshot") return 1n;
-        if (call.funcName === "Process32FirstW") {
-          const entry = call.paramsValue[1];
-          if (Buffer.isBuffer(entry)) {
-            entry.writeUInt32LE(9000, 8);
-            entry.writeUInt32LE(1, 32);
-            entry.write("pwsh.exe\0", 44, "utf16le");
-          }
-          return result(1, 0);
-        }
-        if (call.funcName === "Process32NextW") return result(0, 5);
-        return 1;
-      }
-      const binding: typeof FfiRs = { ...FfiRs, load: fakeLoad };
-      let runnerCalls = 0;
-      const { manager } = yield* createManager(5, {
-        processTable: null,
-        subprocessPollIntervalMs: 60_000,
-      }).pipe(
-        Effect.provideService(ProcessRunner.ProcessRunner, {
-          run: () =>
-            Effect.sync(() => {
-              runnerCalls += 1;
-              return {
-                stdout: "100|9000|node.exe\n",
-                stderr: "",
-                code: ChildProcessSpawner.ExitCode(0),
-                timedOut: false,
-                stdoutTruncated: false,
-                stderrTruncated: false,
-                stdoutInvalidUtf8: false,
-                stderrInvalidUtf8: false,
-              };
-            }),
-        }),
-        Effect.provide(layerWithHostPlatform("win32")),
-      );
-      yield* manager.open(openInput());
-      // The process table is read in the caller's context, as in production.
-      const busy = yield* manager
-        .hasActiveSubprocess({ threadId: "thread-1" })
-        .pipe(
-          Effect.provideService(WindowsProcessTable.NativeBinding, binding),
-          Effect.provideService(HostProcess.Architecture, "x64"),
-          Effect.provide(layerWithHostPlatform("win32")),
-        );
-      expect(busy).toBe(true);
-      expect(runnerCalls).toBe(1);
-      yield* manager.close({ threadId: "thread-1" });
-    }),
   );
 
   it.effect("bounds closeIdle's linux query so other operations on the thread still run", () =>
@@ -2059,9 +1925,7 @@ it.layer(
 
   it.effect("retries with fallback shells when preferred shell spawn fails", () =>
     Effect.gen(function* () {
-      const platform = yield* HostProcess.Platform;
-      const missingShell =
-        platform === "win32" ? "C:\\definitely\\missing-shell.exe" : "/definitely/missing-shell -l";
+      const missingShell = "/definitely/missing-shell -l";
       const { manager, ptyAdapter } = yield* createManager(5, {
         shellResolver: () => missingShell,
       });
@@ -2071,132 +1935,13 @@ it.layer(
 
       assert.equal(snapshot.status, "running");
       expect(ptyAdapter.spawnInputs.length).toBeGreaterThanOrEqual(2);
-      expect(ptyAdapter.spawnInputs[0]?.shell).toBe(
-        platform === "win32" ? missingShell : "/definitely/missing-shell",
-      );
+      expect(ptyAdapter.spawnInputs[0]?.shell).toBe("/definitely/missing-shell");
 
-      if (platform === "win32") {
-        expect(
-          ptyAdapter.spawnInputs.some(
-            (input) =>
-              input.shell === "pwsh.exe" ||
-              input.shell === "powershell.exe" ||
-              input.shell === "cmd.exe",
-          ),
-        ).toBe(true);
-      } else {
-        expect(
-          ptyAdapter.spawnInputs
-            .slice(1)
-            .some((input) => input.shell !== "/definitely/missing-shell"),
-        ).toBe(true);
-      }
-    }),
-  );
-
-  it.effect("prefers the configured terminal shell on win32", () =>
-    Effect.gen(function* () {
-      const shell = String.raw`C:\Program Files\Git\bin\bash.exe`;
-      const { manager, ptyAdapter } = yield* createManager(5, {
-        env: { T3CODE_TERMINAL_SHELL: ` ${shell} `, SHELL: "/bin/zsh" },
-      }).pipe(Effect.provide(layerWithHostPlatform("win32")));
-
-      yield* manager.open(openInput());
-
-      expect(ptyAdapter.spawnInputs[0]?.shell).toBe(shell);
-    }),
-  );
-
-  it.effect("preserves Windows Path casing when appending managed ACP binaries", () =>
-    Effect.gen(function* () {
-      const fileSystem = yield* FileSystem.FileSystem;
-      const path = yield* Path.Path;
-      const cacheDir = yield* fileSystem.makeTempDirectoryScoped({
-        prefix: "t3-terminal-acp-path-",
-      });
-      const installBin = path.join(
-        cacheDir,
-        "tools",
-        "example-agent",
-        "1.2.3",
-        "windows-x86_64",
-        "bin",
-      );
-      yield* fileSystem.makeDirectory(installBin, { recursive: true });
-      yield* fileSystem.makeDirectory(path.join(cacheDir, "acp-registry"), { recursive: true });
-      yield* fileSystem.writeFileString(
-        path.join(cacheDir, "acp-registry", "registry.json"),
-        encodeUnknownJson({
-          version: "1.0.0",
-          agents: [
-            {
-              id: "example-agent",
-              name: "Example Agent",
-              version: "1.2.3",
-              description: "ACP Registry test agent",
-              distribution: {
-                binary: {
-                  "windows-x86_64": {
-                    archive: "https://registry.test/example-agent.zip",
-                    cmd: "bin/example-agent.exe",
-                  },
-                },
-              },
-            },
-          ],
-        }),
-      );
-      const { manager, ptyAdapter } = yield* createManager(5, {
-        managedBinaryCacheDir: cacheDir,
-        managedBinaryToolsDir: path.join(cacheDir, "tools"),
-        env: {
-          ComSpec: "C:\\Windows\\System32\\cmd.exe",
-          Path: "C:\\Windows\\System32",
-          SystemRoot: "C:\\Windows",
-        },
-      }).pipe(
-        Effect.provide(
-          Layer.merge(
-            layerWithHostPlatform("win32"),
-            Layer.succeed(HostProcess.Architecture, "x64"),
-          ),
-        ),
-      );
-
-      yield* manager.open(openInput());
-
-      const spawnEnv = ptyAdapter.spawnInputs[0]?.env;
-      expect(spawnEnv?.PATH).toBeUndefined();
-      expect(spawnEnv?.Path).toBe(`C:\\Windows\\System32;${installBin}`);
-    }),
-  );
-
-  it.effect("falls back to built-in PowerShell by absolute path on Windows", () =>
-    Effect.gen(function* () {
-      const ptyAdapter = new FakePtyAdapter();
-      const { manager } = yield* createManager(5, {
-        ptyAdapter,
-        env: {
-          T3CODE_TERMINAL_SHELL: "C:\\missing\\custom-shell.exe",
-          ComSpec: "C:\\Windows\\System32\\cmd.exe",
-          PATH: "C:\\Windows\\System32",
-          SystemRoot: "C:\\Windows",
-        },
-      }).pipe(Effect.provide(layerWithHostPlatform("win32")));
-      ptyAdapter.spawnFailures.push(
-        new Error("spawn custom-shell.exe ENOENT"),
-        new Error("spawn pwsh.exe ENOENT"),
-      );
-
-      yield* manager.open(openInput());
-
-      expect(ptyAdapter.spawnInputs.map((input) => input.shell)).toEqual([
-        "C:\\missing\\custom-shell.exe",
-        "pwsh.exe",
-        "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
-      ]);
-      expect(ptyAdapter.spawnInputs[1]?.args).toEqual(POWERSHELL_ARGS);
-      expect(ptyAdapter.spawnInputs[2]?.args).toEqual(POWERSHELL_ARGS);
+      expect(
+        ptyAdapter.spawnInputs
+          .slice(1)
+          .some((input) => input.shell !== "/definitely/missing-shell"),
+      ).toBe(true);
     }),
   );
 
@@ -2280,7 +2025,6 @@ it.layer(
 
   it.effect("gives terminal shells a UTF-8 character locale when the server has none", () =>
     Effect.gen(function* () {
-      // launchd and systemd start the background service with no LANG or LC_*.
       const { manager, ptyAdapter } = yield* createManager(5, {
         env: { PATH: "/usr/bin:/bin", TEST_TERMINAL_KEEP: "keep-me" },
       });
@@ -2291,7 +2035,7 @@ it.layer(
 
       const characterLocale = env.LC_ALL || env.LC_CTYPE || env.LANG;
       expect(characterLocale).toMatch(/UTF-?8/i);
-    }).pipe(Effect.provide(layerWithHostPlatform("darwin"))),
+    }).pipe(Effect.provide(layerWithHostPlatform("linux"))),
   );
 
   it.effect("strips AppImage runtime env from terminal sessions", () =>
@@ -2557,46 +2301,23 @@ it.layer(
       yield* TestClock.adjust("1 second");
       yield* Fiber.join(shutdown);
 
-      const platform = yield* HostProcess.Platform;
-      expect(process.killSignals).toEqual(
-        platform === "win32" ? ["SIGTERM", "SIGKILL"] : ["SIGHUP", "SIGTERM", "SIGKILL"],
-      );
+      expect(process.killSignals).toEqual(["SIGHUP", "SIGTERM", "SIGKILL"]);
       expect(process.exitListenerCount).toBe(0);
     }).pipe(Effect.provide(TestClock.layer())),
   );
 
-  it.effect("starts bash as a login shell on macOS and Windows", () =>
+  it.effect("starts interactive shells with Linux flags", () =>
     Effect.gen(function* () {
       for (const [platform, shell, args] of [
-        ["darwin", "/bin/bash", ["-l"]],
-        ["darwin", "/opt/homebrew/bin/bash", ["-l"]],
         ["linux", "/bin/bash", undefined],
-        ["win32", "C:\\Program Files\\Git\\bin\\bash.exe", ["--login", "-i"]],
-        ["win32", "C:/Program Files/Git/bin/bash.exe", ["--login", "-i"]],
-        ["darwin", "/bin/zsh", ["-l", "-o", "nopromptsp"]],
         ["linux", "/bin/zsh", ["-o", "nopromptsp"]],
         ["linux", "/opt/team\\zsh", undefined],
-        ["win32", "pwsh.exe", POWERSHELL_ARGS],
       ] as const) {
         const { manager, ptyAdapter } = yield* createManager(5, {
           shellResolver: () => shell,
         }).pipe(Effect.provide(layerWithHostPlatform(platform)));
         yield* manager.open(openInput());
         expect.soft(ptyAdapter.spawnInputs[0]?.args, `${platform} ${shell}`).toEqual(args);
-      }
-    }),
-  );
-
-  it.effect("starts zsh as a login shell on macOS so ~/.zprofile is read", () =>
-    Effect.gen(function* () {
-      for (const shell of ["/bin/zsh", "/opt/homebrew/bin/zsh"]) {
-        const { manager, ptyAdapter } = yield* createManager(5, {
-          shellResolver: () => shell,
-        }).pipe(Effect.provide(layerWithHostPlatform("darwin")));
-        yield* manager.open(openInput());
-        const args = ptyAdapter.spawnInputs[0]?.args ?? [];
-        expect.soft(args, shell).toContain("-l");
-        expect.soft(args, shell).toEqual(expect.arrayContaining(["-o", "nopromptsp"]));
       }
     }),
   );

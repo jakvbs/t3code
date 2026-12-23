@@ -93,7 +93,6 @@ import * as ServerSettings from "../serverSettings.ts";
 import { increment, terminalSessionsTotal } from "../observability/Metrics.ts";
 import { expandHomeVariable } from "@t3tools/provider-core/server/pathExpansion";
 import * as ProcessRunner from "../processRunner.ts";
-import * as WindowsProcessTable from "../process/windowsProcessTable.ts";
 import * as PortScanner from "../preview/PortScanner.ts";
 import * as NativeTelemetryClient from "../resourceTelemetry/NativeTelemetryClient.ts";
 import { terminalOutputStream } from "./OutputProtocol.ts";
@@ -126,12 +125,11 @@ const MAX_SUBPROCESS_POLL_INTERVAL_MS = 60_000;
 const SHELL_PREPARATION_TIMEOUT = "15 seconds";
 // A short per-candidate limit bounds the fallback search across the finite candidate list.
 const SHELL_LOOKUP_TIMEOUT = "2 seconds";
-// `ps` and WMI can take seconds on a loaded host and their tables are still
-// valid then; the timeout only ends a query that is truly stuck.
+// A busy Linux guest may take seconds to read the process table.
 const PROCESS_TABLE_QUERY_TIMEOUT = "15 seconds";
 // closeIdle queries while holding the thread lock, so it keeps a short budget
 // rather than stalling other operations on that thread behind a slow table.
-const CLOSE_IDLE_QUERY_TIMEOUT = { posix: "1 second", win32: "1500 millis" } as const;
+const CLOSE_IDLE_QUERY_TIMEOUT = "1 second";
 // Discover children started without terminal input or output.
 const QUIET_SUBPROCESS_SNAPSHOT_EVERY_TICKS = 30;
 // Bounds how late a steady command's silent exit or new child is seen.
@@ -447,7 +445,7 @@ function truncateTerminalWireLabel(value: string): string {
   return value.slice(0, MAX_TERMINAL_LABEL_LENGTH).replace(/\p{Surrogate}$/u, "");
 }
 
-function normalizeChildCommandName(raw: string, platform: NodeJS.Platform): string | null {
+function normalizeChildCommandName(raw: string): string | null {
   let trimmed = raw.trim();
   if (trimmed.length === 0) return null;
   if (
@@ -456,12 +454,7 @@ function normalizeChildCommandName(raw: string, platform: NodeJS.Platform): stri
   ) {
     trimmed = trimmed.slice(1, -1).trim();
   }
-  // Process names and macOS `comm` paths can contain spaces ("Google Chrome").
-  const separators = platform === "win32" ? /[\\/]/ : /\//;
-  const base = (trimmed.split(separators).at(-1) ?? trimmed).trim();
-  const withoutExe =
-    platform === "win32" && base.toLowerCase().endsWith(".exe") ? base.slice(0, -4) : base;
-  return withoutExe.length > 0 ? withoutExe : null;
+  return (trimmed.split("/").at(-1) ?? trimmed).trim() || null;
 }
 
 function terminalWireLabel(session: TerminalSessionState): string {
@@ -735,24 +728,16 @@ function enqueueProcessEvent(
   return true;
 }
 
-function defaultShellResolver(platform: NodeJS.Platform, env: NodeJS.ProcessEnv): string {
-  if (platform === "win32") {
-    return "pwsh.exe";
-  }
+function defaultShellResolver(env: NodeJS.ProcessEnv): string {
   return env.SHELL ?? "bash";
 }
 
 const normalizeShellCommand = Effect.fn("terminal.normalizeShellCommand")(function* (
   value: string | undefined,
-  platform: NodeJS.Platform,
 ) {
   if (!value) return null;
   const trimmed = value.trim();
   if (trimmed.length === 0) return null;
-
-  if (platform === "win32") {
-    return trimmed;
-  }
 
   const quoted = /^(['"])(.*?)\1(?:\s|$)/.exec(trimmed);
   if (quoted) return quoted[2] || null;
@@ -773,68 +758,18 @@ const normalizeShellCommand = Effect.fn("terminal.normalizeShellCommand")(functi
   return trimmed.split(/\s+(?=-)/)[0]?.replace(/^['"]|['"]$/g, "") || null;
 });
 
-function basenameForPlatform(command: string, platform: NodeJS.Platform): string {
-  const parts = command
-    .split(platform === "win32" ? /[\\/]+/ : /\/+/)
-    .filter((part) => part.length > 0);
+function shellBasename(command: string): string {
+  const parts = command.split(/\/+/).filter((part) => part.length > 0);
   return parts.at(-1) ?? command;
 }
 
-function joinWindowsPath(...parts: ReadonlyArray<string>): string {
-  return parts
-    .map((part, index) => {
-      if (index === 0) return part.replace(/[\\/]+$/g, "");
-      return part.replace(/^[\\/]+|[\\/]+$/g, "");
-    })
-    .filter((part) => part.length > 0)
-    .join("\\");
-}
-
-// PowerShell decodes native output with the console code page (often OEM 437), mangling UTF-8.
-const POWERSHELL_UTF8_SETUP =
-  "[Console]::OutputEncoding = $OutputEncoding = [System.Text.UTF8Encoding]::new()";
-
-function shellCandidateFromCommand(
-  command: string | null,
-  platform: NodeJS.Platform,
-): ShellCandidate | null {
+function shellCandidateFromCommand(command: string | null): ShellCandidate | null {
   if (!command || command.length === 0) return null;
-  const shellName = basenameForPlatform(command, platform).toLowerCase();
-  if (platform === "win32" && (shellName === "pwsh.exe" || shellName === "powershell.exe")) {
-    return { shell: command, args: ["-NoLogo", "-NoExit", "-Command", POWERSHELL_UTF8_SETUP] };
-  }
-  if (platform === "win32" && (shellName === "bash.exe" || shellName === "bash")) {
-    return { shell: command, args: ["--login", "-i"] };
-  }
-  // macOS terminals start login shells so ~/.zprofile and ~/.bash_profile load.
-  if (platform === "darwin" && shellName === "zsh") {
-    return { shell: command, args: ["-l", "-o", "nopromptsp"] };
-  }
-  if (platform !== "win32" && shellName === "zsh") {
+  const shellName = shellBasename(command).toLowerCase();
+  if (shellName === "zsh") {
     return { shell: command, args: ["-o", "nopromptsp"] };
   }
-  if (platform === "darwin" && shellName === "bash") {
-    return { shell: command, args: ["-l"] };
-  }
   return { shell: command };
-}
-
-function windowsSystemRoot(env: NodeJS.ProcessEnv): string {
-  return env.SystemRoot?.trim() || env.windir?.trim() || "C:\\Windows";
-}
-
-function windowsPowerShellPath(env: NodeJS.ProcessEnv): string {
-  return joinWindowsPath(
-    windowsSystemRoot(env),
-    "System32",
-    "WindowsPowerShell",
-    "v1.0",
-    "powershell.exe",
-  );
-}
-
-function windowsCmdPath(env: NodeJS.ProcessEnv): string {
-  return joinWindowsPath(windowsSystemRoot(env), "System32", "cmd.exe");
 }
 
 function formatShellCandidate(candidate: ShellCandidate): string {
@@ -889,45 +824,23 @@ const probeShellExecutable = (paths: ReadonlyArray<string>) =>
 
 const resolveShellCandidates = Effect.fn("terminal.resolveShellCandidates")(function* (
   shellResolver: () => string,
-  platform: NodeJS.Platform,
   env: NodeJS.ProcessEnv,
   terminalShell: string | undefined,
 ) {
   // This is an executable path, not a command line; spaces belong to the path.
-  const name = terminalShell?.trim();
-  // Windows node-pty checks the exact file name on PATH without appending .exe.
-  const configured = shellCandidateFromCommand(
-    platform === "win32" && name && !/[:.\\/]/.test(name) ? `${name}.exe` : name || null,
-    platform,
-  );
-  const requested = shellCandidateFromCommand(
-    yield* normalizeShellCommand(shellResolver(), platform),
-    platform,
-  );
-
-  if (platform === "win32") {
-    return uniqueShellCandidates([
-      configured,
-      requested,
-      shellCandidateFromCommand("pwsh.exe", platform),
-      shellCandidateFromCommand(windowsPowerShellPath(env), platform),
-      shellCandidateFromCommand("powershell.exe", platform),
-      shellCandidateFromCommand(env.ComSpec ?? null, platform),
-      shellCandidateFromCommand(windowsCmdPath(env), platform),
-      shellCandidateFromCommand("cmd.exe", platform),
-    ]);
-  }
+  const configured = shellCandidateFromCommand(terminalShell?.trim() || null);
+  const requested = shellCandidateFromCommand(yield* normalizeShellCommand(shellResolver()));
 
   return uniqueShellCandidates([
     configured,
     requested,
-    shellCandidateFromCommand(yield* normalizeShellCommand(env.SHELL, platform), platform),
-    shellCandidateFromCommand("/bin/zsh", platform),
-    shellCandidateFromCommand("/bin/bash", platform),
-    shellCandidateFromCommand("/bin/sh", platform),
-    shellCandidateFromCommand("zsh", platform),
-    shellCandidateFromCommand("bash", platform),
-    shellCandidateFromCommand("sh", platform),
+    shellCandidateFromCommand(yield* normalizeShellCommand(env.SHELL)),
+    shellCandidateFromCommand("/bin/zsh"),
+    shellCandidateFromCommand("/bin/bash"),
+    shellCandidateFromCommand("/bin/sh"),
+    shellCandidateFromCommand("zsh"),
+    shellCandidateFromCommand("bash"),
+    shellCandidateFromCommand("sh"),
   ]);
 });
 
@@ -1047,27 +960,23 @@ function deriveSubprocessInspectResult(
   snapshot: TerminalProcessTableSnapshot,
   terminalPid: number,
   shell: string | null,
-  platform: NodeJS.Platform,
   foregroundProcessGroup?: number | null,
 ): TerminalSubprocessInspectResult {
   const commandName = (pid: number) =>
-    normalizeChildCommandName(snapshot.commandById.get(pid) ?? "", platform);
+    normalizeChildCommandName(snapshot.commandById.get(pid) ?? "");
   const shellName = commandName(terminalPid);
   // `exec <command>` replaces the shell, leaving the command itself as the root.
   const rootIsCommand =
-    platform !== "win32" &&
     shell !== null &&
     shellName !== null &&
-    shellName !== normalizeChildCommandName(shell, platform) &&
+    shellName !== normalizeChildCommandName(shell) &&
     !INTERACTIVE_SHELL_NAMES.has(shellName.replace(/^-/, ""));
   // Async prompt themes fork childless shell helpers that are not user commands;
   // a foreground job owns the terminal's process group, and an unknown one counts as foreground.
-  // Windows never forks, so a shell-named child there is a nested shell.
   const childPid = rootIsCommand
     ? terminalPid
     : (snapshot.childrenByParent.get(terminalPid) ?? []).find(
         (pid) =>
-          platform === "win32" ||
           shellName === null ||
           commandName(pid) !== shellName ||
           (snapshot.childrenByParent.get(pid)?.length ?? 0) > 0 ||
@@ -1152,52 +1061,6 @@ const posixProcessTableSnapshot = Effect.fn("terminal.posixProcessTableSnapshot"
     });
   }
   return parsePosixProcessTable(result.stdout);
-});
-
-const windowsProcessTableSnapshot = Effect.fn("terminal.windowsProcessTableSnapshot")(function* (
-  timeout: Duration.Input,
-): Effect.fn.Return<
-  TerminalProcessTableSnapshot,
-  TerminalSubprocessCheckError,
-  ProcessRunner.ProcessRunner
-> {
-  const native = yield* WindowsProcessTable.readWindowsProcessTableNative();
-  if (native !== null) {
-    return processTableSnapshotFromProcesses(native);
-  }
-  const processRunner = yield* ProcessRunner.ProcessRunner;
-  const powershell = windowsPowerShellPath(yield* HostProcess.Environment);
-  const command =
-    '[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId,Name -ErrorAction Stop | ForEach-Object { Write-Output "$($_.ProcessId)|$($_.ParentProcessId)|$($_.Name)" }';
-  const result = yield* processRunner
-    .run({
-      command: powershell,
-      args: ["-NoProfile", "-NonInteractive", "-Command", command],
-      timeout,
-      maxOutputBytes: 262_144,
-      outputMode: "truncate",
-      timeoutBehavior: "timedOutResult",
-    })
-    .pipe(
-      Effect.mapError(
-        (cause) => new TerminalSubprocessCheckError({ cause, command: "powershell" }),
-      ),
-    );
-  if (result.code !== 0 || result.timedOut || result.stdoutTruncated) {
-    return yield* new TerminalSubprocessCheckError({
-      command: "powershell",
-      exitCode: result.code,
-      timedOut: result.timedOut,
-      stdoutTruncated: result.stdoutTruncated,
-    });
-  }
-  const processes = result.stdout.split(/\r?\n/g).flatMap((line) => {
-    const [pidRaw, ppidRaw, name = ""] = line.trim().split("|", 3);
-    const pid = Number(pidRaw);
-    const ppid = Number(ppidRaw);
-    return Number.isInteger(pid) && pid > 0 && Number.isInteger(ppid) ? [{ pid, ppid, name }] : [];
-  });
-  return processTableSnapshotFromProcesses(processes);
 });
 
 interface TerminalHistoryChunk {
@@ -2044,54 +1907,36 @@ function shouldExcludeTerminalEnvKey(key: string): boolean {
   return TERMINAL_ENV_BLOCKLIST.has(normalizedKey);
 }
 
-// Unset names are applied as a set (case-insensitively on Windows), so order and duplicates
+// Unset names are applied as a set, so order and duplicates
 // must not count as a change to the shell environment.
 function normalizedRuntimeUnsetEnv(
   unsetEnv: ReadonlyArray<string> | undefined,
-  platform: NodeJS.Platform,
 ): ReadonlyArray<string> {
   if (!unsetEnv || unsetEnv.length === 0) return [];
-  const names = unsetEnv.map((name) => (platform === "win32" ? name.toUpperCase() : name));
-  return [...new Set(names)].toSorted();
+  return [...new Set(unsetEnv)].toSorted();
 }
 
 function createTerminalSpawnEnv(
   baseEnv: NodeJS.ProcessEnv,
   runtimeEnv: Record<string, string> | null | undefined,
   runtimeUnsetEnv: ReadonlyArray<string>,
-  platform: NodeJS.Platform,
   home: string,
   threadId: string,
   browserCommand: string | undefined,
 ): NodeJS.ProcessEnv {
-  const envName = (key: string) => (platform === "win32" ? key.toUpperCase() : key);
-  const unset = new Set(runtimeUnsetEnv.map(envName));
+  const unset = new Set(runtimeUnsetEnv);
   const spawnEnv: NodeJS.ProcessEnv = {};
   for (const [key, value] of Object.entries(baseEnv)) {
     if (value === undefined) continue;
     if (shouldExcludeTerminalEnvKey(key)) continue;
-    if (unset.has(envName(key))) continue;
-    if (platform === "win32") {
-      const normalizedKey = key.toUpperCase();
-      if (normalizedKey === "TERM_PROGRAM" || normalizedKey === "TERM_PROGRAM_VERSION") continue;
-    }
+    if (unset.has(key)) continue;
     spawnEnv[key] = value;
   }
-  // The server inherits its launcher's identity (e.g. Apple_Terminal); shells
-  // and tools inside the integrated terminal should see T3 Code instead.
   spawnEnv.TERM_PROGRAM = "t3code";
   spawnEnv.TERM_PROGRAM_VERSION = packageJson.version;
   if (runtimeEnv) {
     for (const [key, value] of Object.entries(runtimeEnv)) {
-      const existingKey =
-        platform === "win32"
-          ? Object.keys(spawnEnv).find((candidate) => candidate.toLowerCase() === key.toLowerCase())
-          : undefined;
-      spawnEnv[existingKey ?? key] = expandHomeVariable(
-        platform === "win32" ? key.toUpperCase() : key,
-        value,
-        home,
-      );
+      spawnEnv[key] = expandHomeVariable(key, value, home);
     }
   }
   spawnEnv[PortScanner.AGENT_THREAD_ENV] = threadId;
@@ -2104,20 +1949,15 @@ function createTerminalSpawnEnv(
   ) {
     spawnEnv.BROWSER = browserCommand;
   }
-  // launchd starts the background service with no locale; shells in the C locale mismeasure non-ASCII prompts.
-  if (platform === "darwin" && !spawnEnv.LC_ALL && !spawnEnv.LC_CTYPE && !spawnEnv.LANG) {
-    spawnEnv.LC_CTYPE = "en_US.UTF-8";
+  if (!spawnEnv.LC_ALL && !spawnEnv.LC_CTYPE && !spawnEnv.LANG) {
+    spawnEnv.LC_CTYPE = "C.UTF-8";
   }
   if (!spawnEnv.COLORTERM && runtimeEnv?.COLORTERM === undefined) {
     spawnEnv.COLORTERM = "truecolor";
   }
   // fish 4.1+ can wait 10s at startup for a DA1 reply before a renderer can answer.
   // Skip the query unless the user or provider already chose `query-term` or `no-query-term`.
-  const fishFeaturesKey =
-    platform === "win32"
-      ? (Object.keys(spawnEnv).find((candidate) => candidate.toLowerCase() === "fish_features") ??
-        "fish_features")
-      : "fish_features";
+  const fishFeaturesKey = "fish_features";
   const fishFeatures = spawnEnv[fishFeaturesKey];
   if (!fishFeatures?.includes("query-term")) {
     spawnEnv[fishFeaturesKey] = fishFeatures ? `${fishFeatures},no-query-term` : "no-query-term";
@@ -2245,8 +2085,7 @@ export const resolveProviderInstanceTerminalEnvironment = Effect.fn(
   if (vendorCli) {
     // A sign-in terminal must find a CLI Set up just installed; Anthropic's installer leaves PATH
     // alone. The terminal overlays this env on the host's, so start from the host PATH.
-    const windows = (yield* HostProcess.Platform) === "win32";
-    const isPath = (name: string) => (windows ? name.toUpperCase() === "PATH" : name === "PATH");
+    const isPath = (name: string) => name === "PATH";
     const hostEnvironment = yield* HostProcess.Environment;
     const hostPath = Object.entries(hostEnvironment).filter(([name]) => isPath(name));
     const hasPath = Object.keys(resolved).some(isPath);
@@ -2330,7 +2169,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
   const resolveExecutable = yield* SpawnExecutableResolution;
   // Inherit the full environment minus createTerminalSpawnEnv's blocklist; allowlists silently drop user tooling variables.
   const baseEnv = options.env ?? process.env;
-  const shellResolver = options.shellResolver ?? (() => defaultShellResolver(platform, baseEnv));
+  const shellResolver = options.shellResolver ?? (() => defaultShellResolver(baseEnv));
   const processRunner = yield* ProcessRunner.ProcessRunner;
   const resolveLaunchInputEnvironment = Effect.fn("terminal.resolveLaunchInputEnvironment")(
     function* <Input extends TerminalOpenInput | TerminalAttachInput>(
@@ -2353,13 +2192,10 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
   );
   // Share one process table per poll; per-terminal scans can exhaust PIDs on busy hosts.
   // Timed on success and failure so the poll loop can pace the next query.
-  const posixPsCommand = platform === "win32" ? undefined : yield* resolvePosixPsCommand();
+  const posixPsCommand = yield* resolvePosixPsCommand();
   const psSemaphore = yield* Semaphore.make(1);
   const fallbackProcessTableSnapshot = (timeout: Duration.Input) =>
-    (posixPsCommand === undefined
-      ? windowsProcessTableSnapshot(timeout)
-      : posixProcessTableSnapshot(posixPsCommand, timeout, psSemaphore)
-    ).pipe(
+    posixProcessTableSnapshot(posixPsCommand, timeout, psSemaphore).pipe(
       Effect.provideService(ProcessRunner.ProcessRunner, processRunner),
       Effect.result,
       Effect.timed,
@@ -2368,7 +2204,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
         queryElapsedMs: Duration.toMillis(elapsed),
       })),
     );
-  // `fallbackTimeout` only bounds the ps/WMI fallback; a native process table
+  // `fallbackTimeout` only bounds the ps fallback; a native process table
   // or custom inspector is unaffected.
   const fetchProcessTableSnapshot = (
     fallbackTimeout: Duration.Input,
@@ -2399,27 +2235,10 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
   const foregroundProcessGroup =
     options.foregroundProcessGroup ??
     ((terminalPid: number) =>
-      platform === "linux"
-        ? fileSystem.readFileString(`/proc/${terminalPid}/stat`).pipe(
-            Effect.map(parseProcStatForegroundProcessGroup),
-            Effect.orElseSucceed(() => null),
-          )
-        : processRunner
-            .run({
-              command: posixPsCommand ?? "ps",
-              args: ["-o", "tpgid=", "-p", String(terminalPid)],
-              timeout: CLOSE_IDLE_QUERY_TIMEOUT.posix,
-              timeoutBehavior: "timedOutResult",
-            })
-            .pipe(
-              Effect.map((result) => {
-                const tpgid = Number(result.stdout.trim());
-                return result.code === 0 && !result.timedOut && Number.isInteger(tpgid) && tpgid > 0
-                  ? tpgid
-                  : null;
-              }),
-              Effect.orElseSucceed(() => null),
-            ));
+      fileSystem.readFileString(`/proc/${terminalPid}/stat`).pipe(
+        Effect.map(parseProcStatForegroundProcessGroup),
+        Effect.orElseSucceed(() => null),
+      ));
   // Whether the kernel still line-buffers the terminal's input, which no PTY library reports.
   const canonicalInput =
     options.canonicalInput ??
@@ -2429,8 +2248,8 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
         : processRunner
             .run({
               command: "stty",
-              args: [platform === "linux" ? "-F" : "-f", process.device, "-a"],
-              timeout: CLOSE_IDLE_QUERY_TIMEOUT.posix,
+              args: ["-F", process.device, "-a"],
+              timeout: CLOSE_IDLE_QUERY_TIMEOUT,
               timeoutBehavior: "timedOutResult",
             })
             .pipe(
@@ -2466,17 +2285,16 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
               snapshot,
               (table): TerminalSubprocessInspector =>
                 (terminalPid, shell) => {
-                  const result = deriveSubprocessInspectResult(table, terminalPid, shell, platform);
+                  const result = deriveSubprocessInspectResult(table, terminalPid, shell);
                   // Only shell-named childless children are ambiguous; read the foreground group for those alone.
                   if (
                     result.hasRunningSubprocess ||
-                    platform === "win32" ||
                     (table.childrenByParent.get(terminalPid)?.length ?? 0) === 0
                   ) {
                     return Effect.succeed(result);
                   }
                   return Effect.map(foregroundProcessGroup(terminalPid), (group) =>
-                    deriveSubprocessInspectResult(table, terminalPid, shell, platform, group),
+                    deriveSubprocessInspectResult(table, terminalPid, shell, group),
                   );
                 },
             ),
@@ -2595,10 +2413,9 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
   };
 
   // A terminal nobody reads raw yet keeps this many bytes of an input line and drops the rest
-  // (Linux N_TTY, MAX_CANON elsewhere), so a longer command typed into a starting shell is cut.
-  const canonicalLineBytes = platform === "win32" ? undefined : platform === "linux" ? 4095 : 1023;
+  // in Linux N_TTY, so a longer command typed into a starting shell is cut.
+  const canonicalLineBytes = 4095;
   const exceedsCanonicalLine = (data: string) =>
-    canonicalLineBytes !== undefined &&
     // A UTF-16 code unit is at most three UTF-8 bytes, so keystrokes skip the scan.
     data.length * 3 > canonicalLineBytes &&
     data.split(/[\r\n]/).some((line) => Buffer.byteLength(line) > canonicalLineBytes);
@@ -2897,16 +2714,13 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
     });
     yield* Effect.gen(function* () {
       // Interactive shells ignore SIGTERM but pass SIGHUP to their background jobs, skipping nohup'd and disowned ones.
-      // Windows ignores the signal and node-pty kills the whole tree there.
-      if (platform !== "win32") {
-        yield* Effect.sync(() => {
-          try {
-            process.kill("SIGHUP");
-          } catch {
-            // The SIGTERM below reports a shell that can no longer be signalled.
-          }
-        });
-      }
+      yield* Effect.sync(() => {
+        try {
+          process.kill("SIGHUP");
+        } catch {
+          // The SIGTERM below reports a shell that can no longer be signalled.
+        }
+      });
       const terminated = yield* Effect.try({
         try: () => process.kill("SIGTERM"),
         catch: (cause) =>
@@ -3532,25 +3346,22 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
       ? path.resolve(session.cwd, candidate.shell)
       : candidate.shell;
     const explicitPath = shellCommand.includes("/") || shellCommand.includes("\\");
-    const lookup =
-      platform === "win32"
-        ? Result.succeed(candidate.shell)
-        : yield* withShellPreparationTimeout(
-            // The default resolver's fs promises cannot be aborted; an injected resolver is kept as given.
-            resolveExecutable === SpawnExecutableResolution.defaultValue()
-              ? probeShellExecutable(
-                  explicitPath
-                    ? [shellCommand]
-                    : searchDirectories.map((directory) => path.join(directory, shellCommand)),
-                )
-              : Effect.promise(async () =>
-                  resolveExecutable(shellCommand, platform, {
-                    ...spawnEnv,
-                    PATH: searchDirectories.join(":"),
-                  }),
-                ),
-            SHELL_LOOKUP_TIMEOUT,
-          ).pipe(Effect.result);
+    const lookup = yield* withShellPreparationTimeout(
+      // The default resolver's fs promises cannot be aborted; an injected resolver is kept as given.
+      resolveExecutable === SpawnExecutableResolution.defaultValue()
+        ? probeShellExecutable(
+            explicitPath
+              ? [shellCommand]
+              : searchDirectories.map((directory) => path.join(directory, shellCommand)),
+          )
+        : Effect.promise(async () =>
+            resolveExecutable(shellCommand, platform, {
+              ...spawnEnv,
+              PATH: searchDirectories.join(":"),
+            }),
+          ),
+      SHELL_LOOKUP_TIMEOUT,
+    ).pipe(Effect.result);
     if (Result.isFailure(lookup) || lookup.success === undefined) {
       return yield* trySpawn(
         shellCandidates,
@@ -3572,6 +3383,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
         command: lookup.success,
         args: candidate.args ?? [],
         name: "terminal",
+        terminalThreadId: session.threadId,
         env: spawnEnv,
         survivesRestart: true,
       })
@@ -3652,7 +3464,6 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
           Effect.gen(function* () {
             const shellCandidates = yield* resolveShellCandidates(
               shellResolver,
-              platform,
               baseEnv,
               session.runtimeEnv?.T3CODE_TERMINAL_SHELL ?? baseEnv.T3CODE_TERMINAL_SHELL,
             ).pipe(
@@ -3663,7 +3474,6 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
               baseEnv,
               session.runtimeEnv,
               session.runtimeUnsetEnv,
-              platform,
               yield* HostProcess.HomeDirectory,
               session.threadId,
               options.browserCommand,
@@ -3685,13 +3495,8 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
                 Effect.catchTags({ TimeoutError: () => Effect.succeed([]) }),
               );
               if (managedDirectories.length > 0) {
-                const delimiter = platform === "win32" ? ";" : ":";
-                const pathKey =
-                  platform === "win32"
-                    ? (Object.keys(terminalEnv).find(
-                        (candidate) => candidate.toLowerCase() === "path",
-                      ) ?? "PATH")
-                    : "PATH";
+                const delimiter = ":";
+                const pathKey = "PATH";
                 const merged = mergePathEntries(
                   terminalEnv[pathKey],
                   managedDirectories.join(delimiter),
@@ -4142,7 +3947,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
         hasRunningSubprocess: false,
         childCommandLabel: null,
         runtimeEnv: normalizedRuntimeEnv(input.env),
-        runtimeUnsetEnv: normalizedRuntimeUnsetEnv(input.unsetEnv, platform),
+        runtimeUnsetEnv: normalizedRuntimeUnsetEnv(input.unsetEnv),
         stopOnSettle: input.stopOnSettle ?? false,
         startupError: null,
       };
@@ -4175,7 +3980,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
     const liveSession = existing;
     if (input.stopOnSettle !== undefined) liveSession.stopOnSettle = input.stopOnSettle;
     const nextRuntimeEnv = normalizedRuntimeEnv(input.env);
-    const nextRuntimeUnsetEnv = normalizedRuntimeUnsetEnv(input.unsetEnv, platform);
+    const nextRuntimeUnsetEnv = normalizedRuntimeUnsetEnv(input.unsetEnv);
     const currentRuntimeEnv = liveSession.runtimeEnv;
     const targetCols = input.cols ?? liveSession.cols;
     const targetRows = input.rows ?? liveSession.rows;
@@ -5099,9 +4904,8 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
           running.map((session) => [session.terminalId, terminalActivityMark(session)]),
         );
         // Inspect now so commands started after the last poll still protect their terminals.
-        const { inspector: inspectorResult } = yield* acquireSubprocessInspector(
-          platform === "win32" ? CLOSE_IDLE_QUERY_TIMEOUT.win32 : CLOSE_IDLE_QUERY_TIMEOUT.posix,
-        );
+        const { inspector: inspectorResult } =
+          yield* acquireSubprocessInspector(CLOSE_IDLE_QUERY_TIMEOUT);
         const inspector = yield* Effect.fromResult(inspectorResult);
         yield* Effect.forEach(
           running,
@@ -5152,9 +4956,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
         session.status === "running" && Number.isInteger(session.pid) && !session.stopOnSettle,
     );
     if (running.length === 0) return false;
-    const { inspector } = yield* acquireSubprocessInspector(
-      platform === "win32" ? CLOSE_IDLE_QUERY_TIMEOUT.win32 : CLOSE_IDLE_QUERY_TIMEOUT.posix,
-    );
+    const { inspector } = yield* acquireSubprocessInspector(CLOSE_IDLE_QUERY_TIMEOUT);
     // A failed process query falls back to the last poll's answer.
     const isActive = (session: (typeof running)[number]) =>
       Result.isFailure(inspector)

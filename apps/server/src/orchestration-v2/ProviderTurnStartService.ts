@@ -1,3 +1,4 @@
+import { hostPrompt } from "../process/hostBridge.ts";
 import {
   CommandId,
   RunId,
@@ -3730,7 +3731,10 @@ export const layer: Layer.Layer<
         loadUnsettledWork: runControls.loadUnsettledWork,
         message: {
           messageId: message.id,
-          text: userText,
+          text:
+            goalCommand || isProviderCommand(providerMessage)
+              ? userText
+              : hostPrompt(projection.thread.id, userText),
           attachments: promptAttachments,
           ...(carriedSteerMessageIds.length === 0 ? {} : { carriedSteerMessageIds }),
           createdBy: message.createdBy,

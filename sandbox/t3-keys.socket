@@ -1,0 +1,13 @@
+[Unit]
+Description=T3 signing key socket
+
+[Socket]
+ListenStream=/run/t3-keys.sock
+SocketUser=jakub
+SocketMode=0600
+Accept=yes
+MaxConnections=8
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

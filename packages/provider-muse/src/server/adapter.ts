@@ -21,7 +21,7 @@ import type { ProviderApprovalDecision } from "@t3tools/contracts/providerPolicy
 import type { ServerProviderModel } from "@t3tools/contracts/server";
 import type { MuseSettings } from "../settings.ts";
 import { imageMimeTypeFromBytes } from "@t3tools/shared/image";
-import { trackAgentProcess, AgentScope, createScopeStopper } from "@t3tools/shared/AgentScope";
+import { AgentScope, createScopeStopper } from "@t3tools/shared/AgentScope";
 import { getModelSelectionStringOptionValue } from "@t3tools/shared/model";
 import { formatDuration } from "@t3tools/shared/orchestrationTiming";
 import * as Cause from "effect/Cause";
@@ -1759,11 +1759,7 @@ export const makeMuseAdapter = Effect.fn("makeMuseAdapter")(function* (
                 Deferred.doneUnsafe(processExited, Effect.succeed(exit));
               },
               onProcessSpawn: (pid) =>
-                runSync(
-                  scopeUnit === undefined
-                    ? trackAgentProcess(agentScope, scope, pid, "muse", input.threadId)
-                    : agentScope.hold(scopeUnit, pid),
-                ),
+                runSync(scopeUnit === undefined ? Effect.void : agentScope.hold(scopeUnit, pid)),
             },
             options.createHost,
           ).pipe(

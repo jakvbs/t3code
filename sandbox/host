@@ -1,0 +1,46 @@
+#!/usr/bin/python3 -I
+"""Run inside a T3-owned cgroup. The peer's kernel identity determines the session."""
+import base64
+import json
+import os
+import socket
+import sys
+
+
+def main():
+    args = sys.argv[1:]
+    if args == ["status"]:
+        data = {"op": "status"}
+    elif args[:2] == ["exec", "--"] and len(args) > 2:
+        content = b""
+        if not os.isatty(0):
+            content = sys.stdin.buffer.read(8388609)
+            if len(content) > 8388608:
+                sys.exit("host: stdin exceeds 8 MiB")
+        data = {"op": "exec", "args": args[2:], "input": base64.b64encode(content).decode()}
+    else:
+        sys.exit("Usage: host status | host exec -- PROGRAM [ARG ...]")
+    with socket.socket(socket.AF_UNIX) as sock:
+        sock.settimeout(8)
+        sock.connect("/run/t3-bridge/bridge.sock")
+        sock.sendall(json.dumps(data).encode() + b"\n")
+        with sock.makefile("rb") as stream:
+            for line in stream:
+                msg = json.loads(line)
+                sock.settimeout(None)
+                if "error" in msg:
+                    print(msg["error"], file=sys.stderr)
+                if "out" in msg:
+                    buf = sys.stderr.buffer if msg.get("stderr") else sys.stdout.buffer
+                    buf.write(base64.b64decode(msg["out"]))
+                    buf.flush()
+                if "code" in msg:
+                    return msg["code"]
+    raise ConnectionError()
+
+
+try:
+    sys.exit(main())
+except (OSError, ValueError):
+    print("Host access unavailable. No authenticated T3 session or bridge.", file=sys.stderr)
+    sys.exit(126)

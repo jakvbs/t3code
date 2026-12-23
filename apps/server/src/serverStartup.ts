@@ -1,3 +1,4 @@
+import { assertSandbox } from "./process/outerSandbox.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { PosixProbeTimeoutStart } from "@t3tools/shared/shell";
 import * as Deferred from "effect/Deferred";
@@ -15,6 +16,7 @@ import * as ServerOwnership from "./serverOwnership.ts";
 
 const layerServer = Layer.unwrap(
   Effect.gen(function* () {
+    assertSandbox(yield* HostProcess.Platform, yield* HostProcess.Environment);
     const config = yield* ServerConfig.ServerConfig;
     // Before anything opens the database: one server per T3 home.
     const ownership = yield* ServerOwnership.acquireServerOwnership(config.serverRuntimeStatePath);

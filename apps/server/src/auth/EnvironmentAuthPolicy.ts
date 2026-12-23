@@ -9,7 +9,7 @@ import * as Layer from "effect/Layer";
 
 import * as ServerConfig from "../config.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
-import { isRemoteReachableHost, resolveSessionCookieName } from "./utils.ts";
+import { isRemoteReachableHost, resolveSessionCookieName, sessionCookiePort } from "./utils.ts";
 
 export class EnvironmentAuthPolicy extends Context.Service<
   EnvironmentAuthPolicy,
@@ -46,7 +46,7 @@ export const make = Effect.gen(function* () {
     serverUpdateScope: AuthEnvironmentMaintainScope,
     sessionCookieName: resolveSessionCookieName({
       mode: config.mode,
-      port: config.port,
+      port: yield* sessionCookiePort(config.port),
       host: config.host,
       instanceKey: config.stateDir,
       environmentId: yield* serverEnvironment.getEnvironmentId,

@@ -1,0 +1,22 @@
+{
+  "name": "t3-work",
+  "image": "ubuntu:24.04",
+  "arch": "arm64",
+  "bundleSha256": "a738fa21f4e5f57e58d725a9583e7390744cf074706cf04ac7c2340bdfaa1a1f",
+  "resources": { "cores": 12, "memoryMiB": 81920, "diskGiB": 500 },
+  "runtime": {
+    "node": "26.15.1",
+    "bun": "1.5.0",
+    "npm": "11.19.1",
+    "pnpm": "12.26.0",
+    "rust": "1.100.1"
+  },
+  "providers": {
+    "codex": "0.180.0",
+    "claude": "2.1.357",
+    "agy": "1.6.3",
+    "pi": "1.10.0",
+    "opencode": "1.19.6",
+    "fx": "0.0.21"
+  }
+}

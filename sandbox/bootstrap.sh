@@ -1,0 +1,25 @@
+#!/bin/bash
+# Called as root once inside an isolated Ubuntu machine.
+set -euo pipefail
+test ! -e /mnt/mac && test ! -e /var/run/docker.sock || exit 1
+test -e /sys/fs/cgroup/cgroup.controllers
+if ! id jakub >/dev/null 2>&1; then
+  useradd -m -d /Users/jakub -s /bin/bash -u 1000 jakub
+fi
+test "$(id -u jakub)" = 1000
+test "$(id -G jakub)" = 1000
+sed -i 's|http://ports.ubuntu.com|https://ports.ubuntu.com|g' /etc/apt/sources.list
+apt-get update -qq
+DEBIAN_FRONTEND=noninteractive xargs apt-get install -y --no-install-recommends < /opt/t3/packages.txt
+ln -sfn /usr/bin/fdfind /usr/local/bin/fd
+loginctl enable-linger jakub
+test "$(getent passwd jakub | cut -d: -f6)" = /Users/jakub
+install -m 755 /opt/t3/host /usr/local/bin/host
+chmod 755 /opt/t3/jobs/bash /opt/t3/jobs/scope.sh
+install -m 644 /opt/t3/t3-work.nft /etc/nftables.conf
+install -Dm644 /opt/t3/user-service.conf /etc/systemd/system/user@1000.service.d/t3.conf
+install -Dm644 /opt/t3/user-manager.conf /etc/systemd/user.conf.d/t3.conf
+install -Dm644 /opt/t3/t3-work.service /etc/systemd/user/t3-work.service
+install -m 644 /opt/t3/t3-keys.socket /opt/t3/t3-keys@.service /etc/systemd/system/
+install -d -m 700 /etc/t3-keys /etc/t3-keys/live
+install -m 644 /dev/null /etc/t3-work

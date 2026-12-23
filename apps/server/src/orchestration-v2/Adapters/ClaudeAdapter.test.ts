@@ -89,6 +89,7 @@ import * as TestClock from "effect/testing/TestClock";
 import { attachmentRelativePath } from "../../attachmentStore.ts";
 import { agentTools } from "../../mcp/resolveAgentTools.ts";
 import { StdioRoutes } from "../../mcp/StdioMcp.ts";
+import { spawnNative } from "../../process/launchedChild.ts";
 import { prepareClaudeStdio } from "./ClaudeStdio.ts";
 import { EnvironmentToolkit } from "../../mcp/toolkits/environment/tools.ts";
 import { HtmlToolkit } from "../../mcp/toolkits/html/tools.ts";
@@ -536,9 +537,14 @@ it.effect("keeps the newer MCP catalog across sessions and excludes echoed crede
         },
         directory,
         routes,
-        unit: undefined,
-        spawn: undefined,
-        pid: () => undefined,
+        unit: "claude-test.scope",
+        spawn: (shell, launchArgs, options) => {
+          assert.strictEqual(shell, "/bin/sh");
+          assert.deepStrictEqual(launchArgs.slice(2, 5), ["t3-mcp", "99", "claude-test.scope"]);
+          assert.include(launchArgs[1]!, "exit 126");
+          return spawnNative(launchArgs[5]!, launchArgs.slice(6), options);
+        },
+        pid: () => 99,
       });
       assert.isDefined(prepared);
       yield* Effect.addFinalizer(() => Effect.sync(prepared.close));

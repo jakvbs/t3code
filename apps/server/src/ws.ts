@@ -1,3 +1,4 @@
+import { revokeHost } from "./process/hostBridge.ts";
 import {
   AcpRegistryOperationError,
   type AcpRegistryDisableProviderInput,
@@ -15,6 +16,8 @@ import {
   authScopeResponse,
   AuthAccessStreamError,
   AuthOrchestrationOperateScope,
+  AuthDiagnosticsReadScope,
+  AuthOrchestrationReadScope,
   AuthTerminalOperateScope,
   AuthProvidersManageScope,
   AuthSettingsWriteScope,
@@ -329,6 +332,7 @@ import * as RpcInstrumentation from "./observability/RpcInstrumentation.ts";
 import * as ProcessDiagnostics from "./diagnostics/ProcessDiagnostics.ts";
 import * as ProcessResourceMonitor from "./diagnostics/ProcessResourceMonitor.ts";
 import * as ResourceTelemetry from "./resourceTelemetry/ResourceTelemetry.ts";
+import { readJobOutput } from "./resourceTelemetry/SandboxJobOutput.ts";
 import * as HostResources from "./resourceTelemetry/HostResources.ts";
 import * as AnalyticsService from "./telemetry/AnalyticsService.ts";
 import { commandFeatureUsage, featureUsage } from "./telemetry/FeatureUsage.ts";
@@ -4481,7 +4485,46 @@ const layerWsRpc = (
               maxFiles: config.traceMaxFiles,
             }),
           [WS_METHODS.serverGetProcessDiagnostics]: (_input) => processDiagnostics.read,
-          [WS_METHODS.serverGetHostResources]: (_input) => hostResources.read,
+          [WS_METHODS.serverGetHostResources]: ({ threadId }) => {
+            const sandbox = hostResources.sandbox;
+            if (!threadId || !sandbox || !currentSession.scopes.includes(AuthDiagnosticsReadScope))
+              return hostResources.read;
+            return Effect.gen(function* () {
+              const snapshot = yield* hostResources.read;
+              const sandboxResources = yield* sandbox.read(threadId);
+              return sandboxResources ? { ...snapshot, sandboxResources } : snapshot;
+            });
+          },
+          [WS_METHODS.serverGetSessionJobOutput]: ({ threadId, jobId, after }) =>
+            authorizeEffect(
+              AuthDiagnosticsReadScope,
+              authorizeEffect(
+                AuthOrchestrationReadScope,
+                readJobOutput(config.stateDir, threadId, jobId, after),
+              ),
+            ),
+          [WS_METHODS.serverStopSessionJob]: ({ threadId, jobId }) =>
+            authorizeEffect(
+              AuthTerminalOperateScope,
+              authorizeEffect(
+                AuthOrchestrationOperateScope,
+                hostResources.sandbox?.stopJob(threadId, jobId) ?? Effect.succeed(false),
+              ),
+            ),
+          [WS_METHODS.serverStopSessionProcesses]: ({ threadId, groups }) =>
+            authorizeEffect(
+              AuthTerminalOperateScope,
+              authorizeEffect(
+                AuthOrchestrationOperateScope,
+                (hostResources.sandbox?.stop(threadId, groups) ?? Effect.succeed(false)).pipe(
+                  Effect.tap((stopped) =>
+                    Effect.sync(() => {
+                      if (stopped) revokeHost(threadId);
+                    }),
+                  ),
+                ),
+              ),
+            ),
           [WS_METHODS.serverGetProcessResourceHistory]: (input) =>
             processResourceMonitor.readHistory(input),
           [WS_METHODS.serverGetUsageSummary]: (input) => usage.readSummary(input),

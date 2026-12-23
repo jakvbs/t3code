@@ -12,7 +12,7 @@ async function loadCliMain(): Promise<typeof import("./binMain.ts")> {
 
   // Keep the executable's module URL so the CLI finds the web client and native packages beside it.
   const require = NodeModule.createRequire(import.meta.url);
-  // require() resolves links in the executable path, such as a Windows junction.
+  // require() resolves links in the executable path.
   const cliUrl = NodeURL.pathToFileURL(require.resolve(process.execPath)).href;
   // The CLI's chunks are assets that appear to sit beside the executable. The hooks stay
   // registered because the CLI imports most of its chunks lazily.
@@ -53,7 +53,9 @@ if (
   })
 ) {
   // oxlint-disable-next-line t3code/no-global-process-runtime -- The bootstrap runs before the CLI runtime.
-  if (process.platform === "linux") {
+  if (process.platform !== "linux")
+    throw new Error("T3 runs only inside the Linux sandbox. Start t3-work.");
+  {
     // Write /proc/self/comm instead of setting process.title so /proc/self/cmdline and
     // `ps -ww -o args=` keep the full command line for SSH tunnel checks and monitors.
     try {
@@ -68,8 +70,6 @@ if (
   process.stderr.on("error", ignoreOutputError);
 
   // The launcher owns shutdown until its child exits, so it bypasses the Effect CLI runtime.
-  // A service unit passes nothing, or on Windows the launcher's own flags; help and anything
-  // else go through the full CLI.
   const launcher =
     process.argv[2] === "__service-launcher" ? await import("./cli/serviceLauncher.ts") : undefined;
   const launcherOptions = launcher?.parseServiceLauncherArgs(process.argv.slice(3));

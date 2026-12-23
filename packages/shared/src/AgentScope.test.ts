@@ -20,26 +20,39 @@ import * as HostProcess from "./HostProcess.ts";
 
 describe.skipIf(HostProcess.Platform.defaultValue() !== "linux")("agentScopeCommand", () => {
   it("raises the OOM score and execs the command with its arguments in the same process", () => {
-    const launch = agentScopeCommand({
-      command: "/bin/sh",
-      args: [
-        "-c",
-        'printf "%s\\n" "$$" "$(cat /proc/self/oom_score_adj)" "$@"',
-        "agent",
-        "a b",
-        "$HOME",
-      ],
-    });
-    const child = NodeChildProcess.spawnSync(launch.command, [...launch.args], {
-      encoding: "utf8",
-    });
-    const [pid, score, ...args] = child.stdout.trimEnd().split("\n");
-    expect(Number(pid)).toBe(child.pid);
-    expect(Number(score)).toBe(AGENT_OOM_SCORE_ADJ);
-    expect(args).toEqual(["a b", "$HOME"]);
-
     const directory = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-agent-launcher-"));
     try {
+      const systemdRun = NodePath.join(directory, "systemd-run");
+      NodeFS.writeFileSync(
+        systemdRun,
+        '#!/bin/sh\n[ "$1" = --user ] && [ "$2" = --scope ] || exit 126\nwhile [ "$1" != -- ]; do shift; done\nshift\nexec "$@"\n',
+        { mode: 0o700 },
+      );
+      const launch = agentScopeCommand({
+        scope: {
+          systemdRun,
+          slice: "agents.slice",
+          unit: "test.scope",
+          runtimeDir: directory,
+          options: [],
+        },
+        command: "/bin/sh",
+        args: [
+          "-c",
+          'printf "%s\\n" "$$" "$(cat /proc/self/oom_score_adj)" "$@"',
+          "agent",
+          "a b",
+          "$HOME",
+        ],
+      });
+      const child = NodeChildProcess.spawnSync(launch.command, [...launch.args], {
+        encoding: "utf8",
+      });
+      const [pid, score, ...args] = child.stdout.trimEnd().split("\n");
+      expect(Number(pid)).toBe(child.pid);
+      expect(Number(score)).toBe(AGENT_OOM_SCORE_ADJ);
+      expect(args).toEqual(["a b", "$HOME"]);
+
       const launcher = NodePath.join(directory, "launch's");
       NodeFS.writeFileSync(launcher, agentScopeLauncherScript(launch), { mode: 0o700 });
       const launched = NodeChildProcess.spawnSync(launcher, ["--flag", "it's"], {

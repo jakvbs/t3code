@@ -438,6 +438,7 @@ import {
 } from "./server.ts";
 import {
   HostResourcesSnapshot,
+  SandboxJobOutput,
   ResourceTelemetryHistory,
   ResourceTelemetryHistoryInput,
   ResourceTelemetryRetryResult,
@@ -695,6 +696,9 @@ export const WS_METHODS = {
   serverLogoutAcpRegistry: "server.logoutAcpRegistry",
   serverGetTraceDiagnostics: "server.getTraceDiagnostics",
   serverGetProcessDiagnostics: "server.getProcessDiagnostics",
+  serverGetSessionJobOutput: "server.getSessionJobOutput",
+  serverStopSessionJob: "server.stopSessionJob",
+  serverStopSessionProcesses: "server.stopSessionProcesses",
   serverGetHostResources: "server.getHostResources",
   serverGetProcessResourceHistory: "server.getProcessResourceHistory",
   serverGetResourceTelemetryHistory: "server.getResourceTelemetryHistory",
@@ -1306,8 +1310,30 @@ const WsServerGetProcessDiagnosticsRpc = Rpc.make(WS_METHODS.serverGetProcessDia
   error: EnvironmentAuthorizationError,
 });
 
+const WsServerGetSessionJobOutputRpc = Rpc.make(WS_METHODS.serverGetSessionJobOutput, {
+  payload: Schema.Struct({
+    threadId: ThreadId,
+    jobId: Schema.optionalKey(Schema.String),
+    after: Schema.optionalKey(
+      Schema.Number.check(Schema.isInt(), Schema.isGreaterThanOrEqualTo(0)),
+    ),
+  }),
+  success: SandboxJobOutput,
+  error: EnvironmentAuthorizationError,
+});
+const WsServerStopSessionJobRpc = Rpc.make(WS_METHODS.serverStopSessionJob, {
+  payload: Schema.Struct({ threadId: ThreadId, jobId: Schema.String }),
+  success: Schema.Boolean,
+  error: EnvironmentAuthorizationError,
+});
+const WsServerStopSessionProcessesRpc = Rpc.make(WS_METHODS.serverStopSessionProcesses, {
+  payload: Schema.Struct({ threadId: ThreadId, groups: Schema.Array(Schema.String) }),
+  success: Schema.Boolean,
+  error: EnvironmentAuthorizationError,
+});
+
 const WsServerGetHostResourcesRpc = Rpc.make(WS_METHODS.serverGetHostResources, {
-  payload: Schema.Struct({}),
+  payload: Schema.Struct({ threadId: Schema.optionalKey(ThreadId) }),
   success: HostResourcesSnapshot,
   error: EnvironmentAuthorizationError,
 });
@@ -2877,6 +2903,9 @@ export const WsRpcGroup = RpcGroup.make(
   WsServerLogoutAcpRegistryRpc,
   WsServerGetTraceDiagnosticsRpc,
   WsServerGetProcessDiagnosticsRpc,
+  WsServerGetSessionJobOutputRpc,
+  WsServerStopSessionJobRpc,
+  WsServerStopSessionProcessesRpc,
   WsServerGetHostResourcesRpc,
   WsServerGetProcessResourceHistoryRpc,
   WsServerGetResourceTelemetryHistoryRpc,

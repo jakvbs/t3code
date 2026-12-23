@@ -38,7 +38,7 @@ export const codexViewedIdlePolicy = (invalidated: Effect.Effect<void> = Effect.
 
 export const CodexProviderCapabilities = {
   sessions: {
-    supportsMultipleProviderThreadsPerSession: true,
+    supportsMultipleProviderThreadsPerSession: false,
     supportsModelSwitchInSession: true,
     supportsProviderSwitchingViaHandoff: true,
     supportsRuntimeModeSwitchInSession: true,
@@ -145,7 +145,6 @@ export interface CodexAppServerClientOpenInput {
 export interface CodexAppServerClientFactoryShape {
   readonly open: (input: CodexAppServerClientOpenInput) => Effect.Effect<
     CodexClient.CodexAppServerClient["Service"] & {
-      readonly windowsShellThreads?: Effect.Effect<ReadonlyArray<string>>;
       /** Remembers the running program's file. The inner effect tells whether it is gone since. */
       readonly watchProgram?: Effect.Effect<Effect.Effect<boolean>>;
     },

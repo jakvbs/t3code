@@ -1,3 +1,5 @@
+import * as Config from "effect/Config";
+import * as Effect from "effect/Effect";
 import type {
   AuthClientMetadata,
   AuthClientMetadataDeviceType,
@@ -16,6 +18,10 @@ import {
 import * as Mac from "effect/crypto/Mac";
 import * as Base64Url from "effect/encoding/Base64Url";
 import * as Result from "effect/Result";
+
+// A reverse proxy can change its upstream port without signing every browser out.
+export const sessionCookiePort = (port: number) =>
+  Config.Int("T3CODE_COOKIE_PORT").pipe(Config.withDefault(port), Effect.orDie);
 
 const SESSION_COOKIE_NAME = "t3_session";
 

@@ -107,14 +107,9 @@ vi.mock(import("../../localApi"), async (importOriginal) => ({
   ...(await importOriginal()),
   readLocalApi: (() => ({ shell: mocks.shell })) as never,
 }));
-vi.mock(import("../../portDiscoveryState"), async (importOriginal) => ({
-  ...(await importOriginal()),
-  useThreadDiscoveredPorts: () => servers,
-}));
-
 import { appAtomRegistry } from "../../rpc/atomRegistry";
 import { act, render } from "../../../test/render";
-import { ThreadServersPanel } from "./ThreadServersPanel";
+import { JobPorts } from "./JobPorts";
 
 function setup() {
   appAtomRegistry.set(mocks.presentationAtom!, makePresentation());
@@ -123,7 +118,7 @@ function setup() {
 
 const panel = (threadId: string) => (
   <RegistryContext.Provider value={appAtomRegistry}>
-    <ThreadServersPanel environmentId={ENV_ID} threadId={ThreadId.make(threadId)} />
+    <JobPorts servers={servers} environmentId={ENV_ID} threadId={ThreadId.make(threadId)} />
   </RegistryContext.Provider>
 );
 
@@ -142,7 +137,7 @@ it("skips re-renders on unrelated environment config updates when servers are li
   let updateCommits = 0;
   await using _screen = await render(
     <Profiler
-      id="ThreadServersPanel-with-servers"
+      id="JobPorts-with-servers"
       onRender={(_id, phase) => {
         if (phase === "update") updateCommits += 1;
       }}

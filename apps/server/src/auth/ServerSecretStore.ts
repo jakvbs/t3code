@@ -10,6 +10,7 @@ import * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 
+import { readSandboxKey, isSandboxKey } from "./SandboxKey.ts";
 import * as ServerConfig from "../config.ts";
 import { routineSpan } from "@t3tools/shared/observability";
 
@@ -285,60 +286,67 @@ export const make = Effect.gen(function* () {
       }),
     );
 
+  // The signing keys of a provisioned server are never written to the workspace user's home.
+  const sandbox = yield* fileSystem.exists("/etc/t3-work").pipe(Effect.orDie);
   const getOrCreateRandom: ServerSecretStore["Service"]["getOrCreateRandom"] = (name, bytes) =>
-    get(name).pipe(
-      // Older builds could persist a 0-byte secret, which is never a usable key. Re-read under
-      // the permit, and keep it until an interrupted removal settles, so a caller that saw the
-      // empty file cannot remove a key another caller created.
-      Effect.filterOrElse(isMissingOrNonEmpty, () =>
-        emptySecretRepair.withPermits(1)(
-          get(name).pipe(
-            Effect.filterOrElse(isMissingOrNonEmpty, () =>
-              remove(name).pipe(Effect.as(Option.none<Uint8Array>())),
-            ),
-            Effect.uninterruptible,
-          ),
-        ),
-      ),
-      Effect.flatMap(
-        Option.match({
-          onSome: Effect.succeed,
-          onNone: () =>
-            crypto.randomBytes(bytes).pipe(
-              Effect.mapError(
-                (cause) =>
-                  new SecretStoreRandomGenerationError({
-                    resource: `secret ${name}`,
-                    cause,
-                  }),
+    sandbox && isSandboxKey(name)
+      ? Effect.tryPromise({
+          try: (signal) => readSandboxKey(name, signal),
+          catch: (cause) => new SecretStoreReadError({ resource: "sandbox signing key", cause }),
+        })
+      : get(name).pipe(
+          // Older builds could persist a 0-byte secret, which is never a usable key. Re-read under
+          // the permit, and keep it until an interrupted removal settles, so a caller that saw the
+          // empty file cannot remove a key another caller created.
+          Effect.filterOrElse(isMissingOrNonEmpty, () =>
+            emptySecretRepair.withPermits(1)(
+              get(name).pipe(
+                Effect.filterOrElse(isMissingOrNonEmpty, () =>
+                  remove(name).pipe(Effect.as(Option.none<Uint8Array>())),
+                ),
+                Effect.uninterruptible,
               ),
-              Effect.flatMap((generated) =>
-                create(name, generated).pipe(
-                  Effect.as(Uint8Array.from(generated)),
-                  Effect.catchIf(isSecretStoreError, (error) =>
-                    isSecretAlreadyExistsError(error)
-                      ? get(name).pipe(
-                          Effect.flatMap(
-                            Option.match({
-                              onSome: Effect.succeed,
-                              onNone: () =>
-                                Effect.fail(
-                                  new SecretStoreConcurrentReadError({
-                                    resource: `secret ${name}`,
-                                  }),
-                                ),
-                            }),
-                          ),
-                        )
-                      : Effect.fail(error),
+            ),
+          ),
+          Effect.flatMap(
+            Option.match({
+              onSome: Effect.succeed,
+              onNone: () =>
+                crypto.randomBytes(bytes).pipe(
+                  Effect.mapError(
+                    (cause) =>
+                      new SecretStoreRandomGenerationError({
+                        resource: `secret ${name}`,
+                        cause,
+                      }),
+                  ),
+                  Effect.flatMap((generated) =>
+                    create(name, generated).pipe(
+                      Effect.as(Uint8Array.from(generated)),
+                      Effect.catchIf(isSecretStoreError, (error) =>
+                        isSecretAlreadyExistsError(error)
+                          ? get(name).pipe(
+                              Effect.flatMap(
+                                Option.match({
+                                  onSome: Effect.succeed,
+                                  onNone: () =>
+                                    Effect.fail(
+                                      new SecretStoreConcurrentReadError({
+                                        resource: `secret ${name}`,
+                                      }),
+                                    ),
+                                }),
+                              ),
+                            )
+                          : Effect.fail(error),
+                      ),
+                    ),
                   ),
                 ),
-              ),
-            ),
-        }),
-      ),
-      Effect.withSpan("ServerSecretStore.getOrCreateRandom"),
-    );
+            }),
+          ),
+          Effect.withSpan("ServerSecretStore.getOrCreateRandom"),
+        );
 
   const remove: ServerSecretStore["Service"]["remove"] = (name) =>
     resolveSecretPath(name).pipe(

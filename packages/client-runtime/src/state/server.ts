@@ -1708,6 +1708,55 @@ export function createServerEnvironmentAtoms<R, E>(
       execute: (input: EnvironmentRpcInput<typeof WS_METHODS.serverGetHostResources>) =>
         request(WS_METHODS.serverGetHostResources, input).pipe(Effect.timeout("5 seconds")),
     }),
+    sessionJobHistory: createEnvironmentRpcQueryAtomFamily(runtime, {
+      label: "environment-data:server:job-history",
+      tag: WS_METHODS.serverGetSessionJobOutput,
+      staleTimeMs: 2000,
+      refreshIntervalMs: 3000,
+      idleTtlMs: 0,
+    }),
+    sessionJobOutput: createEnvironmentRpcQueryAtomFamily(runtime, {
+      label: "environment-data:server:job-output",
+      tag: WS_METHODS.serverGetSessionJobOutput,
+      staleTimeMs: 800,
+      refreshIntervalMs: 1000,
+      idleTtlMs: 0,
+      execute: (input, _emit, previousValue) => {
+        const previous = Option.getOrUndefined(previousValue);
+        const after = previous?.cursor ?? 0;
+        return request(WS_METHODS.serverGetSessionJobOutput, {
+          ...input,
+          after,
+        }).pipe(
+          Effect.map((next) => {
+            if (!previous || !next.found || !after) return next;
+            if (!next.chunks.length) return previous;
+            const chunks = [...previous.chunks, ...next.chunks];
+            let length = 0;
+            let start = chunks.length;
+            while (
+              start &&
+              chunks.length - start < 256 &&
+              (length += chunks[start - 1]!.text.length) <= 131072
+            )
+              start--;
+            return {
+              ...next,
+              chunks: chunks.slice(start),
+              truncated: previous.truncated || next.truncated || start > 0,
+            };
+          }),
+        );
+      },
+    }),
+    liveSessionResources: createEnvironmentQueryAtomFamily(runtime, {
+      label: "environment-data:server:live-session-resources",
+      idleTtlMs: 0,
+      staleTimeMs: 3_000,
+      refreshIntervalMs: 3_000,
+      execute: (input: EnvironmentRpcInput<typeof WS_METHODS.serverGetHostResources>) =>
+        request(WS_METHODS.serverGetHostResources, input).pipe(Effect.timeout("5 seconds")),
+    }),
     /** The same snapshot, refreshed while a thread's details card shows machine load. */
     liveHostResources: createEnvironmentQueryAtomFamily(runtime, {
       label: "environment-data:server:live-host-resources",
@@ -2119,6 +2168,18 @@ export function createServerEnvironmentAtoms<R, E>(
         mode: "singleFlight",
         key: ({ environmentId, input }) => `${environmentId}:${input.instanceId}`,
       },
+    }),
+    readSessionResources: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:read-session-resources",
+      tag: WS_METHODS.serverGetHostResources,
+    }),
+    stopSessionJob: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:stop-session-job",
+      tag: WS_METHODS.serverStopSessionJob,
+    }),
+    stopSessionProcesses: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:stop-session-processes",
+      tag: WS_METHODS.serverStopSessionProcesses,
     }),
     signalProcess: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:server:signal-process",

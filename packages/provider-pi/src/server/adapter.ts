@@ -1,12 +1,7 @@
 import { imageMimeTypeFromBytes } from "@t3tools/shared/image";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NodeUtil from "node:util";
-import {
-  trackAgentProcess,
-  AgentScope,
-  createScopeStopper,
-  exitSignalFromCause,
-} from "@t3tools/shared/AgentScope";
+import { AgentScope, createScopeStopper, exitSignalFromCause } from "@t3tools/shared/AgentScope";
 import { getModelSelectionStringOptionValue } from "@t3tools/shared/model";
 import { commandDescription } from "@t3tools/shared/toolActivity";
 import { readToolOutputImage } from "@t3tools/shared/toolOutput";
@@ -544,9 +539,7 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (options: PiAd
             cwd,
             env: launch.env,
             hold: (pid) =>
-              scopeUnit === undefined
-                ? trackAgentProcess(agentScope, connectionScope, pid, "pi", input.threadId)
-                : agentScope.hold(scopeUnit, pid),
+              scopeUnit === undefined ? Effect.void : agentScope.hold(scopeUnit, pid),
           });
           // Finalizers run in reverse order: this precedes the connection's own kill.
           yield* Effect.addFinalizer(() => Effect.sync(stopper.beginTeardown));
