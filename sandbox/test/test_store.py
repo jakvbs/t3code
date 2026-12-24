@@ -275,6 +275,7 @@ class Workspaces(unittest.TestCase):
             service = self.service()
             control = service.control
             started = asyncio.Queue()
+            return_handle = asyncio.Event()
 
             async def command(*args, **kwargs):
                 self.assertEqual(list(args[:len(store.USER)]), store.USER)
@@ -284,12 +285,13 @@ class Workspaces(unittest.TestCase):
                                       "import sys; sys.exit(int(sys.stdin.read(1)))",
                                       stdin=asyncio.subprocess.PIPE, **kwargs)
                 started.put_nowait(process)
+                await return_handle.wait()
                 return process
 
             seeds = {"project": {"commit": "1" * 40}}
             with patch.object(manager.catalog, "primary", return_value=seeds), patch.object(
                     asyncio, "create_subprocess_exec", side_effect=command) as launch:
-                for outcome in ("cancel", "failure", "success"):
+                for outcome in ("cancel-spawn", "cancel", "failure", "success"):
                     task = asyncio.create_task(control(None, request))
                     process = await started.get()
                     self.assertFalse(service.lock.locked())
@@ -298,10 +300,17 @@ class Workspaces(unittest.TestCase):
                     self.assertEqual(await control(None, dict(op="ports", owner=child)), {"ports": []})
                     if outcome == "success":
                         break
-                    if outcome == "cancel":
+                    if outcome.startswith("cancel"):
                         task.cancel()
-                        with self.assertRaises(asyncio.CancelledError):
-                            await task
+                        return_handle.set()
+                        try:
+                            with self.assertRaises(asyncio.CancelledError):
+                                await task
+                            self.assertIsNotNone(process.returncode)
+                        finally:
+                            if process.returncode is None:
+                                process.kill()
+                                await process.wait()
                     else:
                         process.stdin.write(b"1")
                         with self.assertRaises(RuntimeError):
@@ -325,7 +334,7 @@ class Workspaces(unittest.TestCase):
                 self.assertEqual(code.read_text(), "pending")
                 with self.assertRaisesRegex(ValueError, "transferred"):
                     await control(None, dict(op="prepare", owner=child))
-                self.assertEqual(launch.await_count, 3)
+                self.assertEqual(launch.await_count, 4)
 
         asyncio.run(exercise())
 

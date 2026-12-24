@@ -233,7 +233,7 @@ class Manager:
                     seeds = None if source or self.store.trial else await catalog.primary(self.store.lower)
                     staged = await stack.enter_async_context(self.store.volume(owner, source, check_client))
                     if seeds:
-                        await self.store.seed(staged.base, seeds)
+                        await catalog.seed(staged.base / "home", seeds)
                     if repository:
                         check_client()
                         await catalog.bring(staged.base / "home", repository)

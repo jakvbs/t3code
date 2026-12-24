@@ -278,6 +278,12 @@ async def _run_helper(*args, **kwargs):
         raise
 
 
+async def seed(home, seeds):
+    async with asyncio.timeout(60):
+        if await _run_helper(sys.executable, "-I", "-B", __file__, "seed", home, json.dumps(seeds)):
+            raise RuntimeError("Cannot initialize workspace repositories")
+
+
 async def transfer(fd, name):
     if name not in repositories():
         raise ValueError("Unknown Linux repository")
@@ -303,7 +309,13 @@ async def transfer(fd, name):
             raise FileExistsError("Local path changed during import. Kept private staging directory " + stage)
         return {"name": name, "created": True, **info}
     finally:
-        shutil.rmtree(private)
+        # Removing a large import should not stall control requests from other sessions.
+        cleanup = asyncio.create_task(asyncio.to_thread(shutil.rmtree, private))
+        try:
+            await asyncio.shield(cleanup)
+        except asyncio.CancelledError:
+            await _drain(cleanup)
+            raise
 
 
 if __name__ == "__main__":

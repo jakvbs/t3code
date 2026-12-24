@@ -7,7 +7,6 @@ from pathlib import Path
 import re
 import secrets
 import shutil
-import signal
 import sqlite3
 import stat
 import subprocess as sp
@@ -427,23 +426,6 @@ class Store:
             # Even an interruption immediately after commit must leave the registered volume intact.
             if not self.registered(base):
                 await background(discard, base)
-
-    async def seed(self, base, seeds):
-        process = await asyncio.create_subprocess_exec(
-            *USER, sys.executable, "-I", "-B", Path(__file__).with_name("catalog.py"),
-            "seed", base / "home", json.dumps(seeds), start_new_session=True)
-        try:
-            async with asyncio.timeout(60):
-                if await process.wait():
-                    raise RuntimeError("Cannot initialize workspace repositories")
-        finally:
-            # Stop the helper and its Git children before discarding the unpublished overlay.
-            if process.returncode is None:
-                try:
-                    os.killpg(process.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                await process.wait()
 
     def mount_home(self, base):
         if not os.path.ismount(base / "home"):
