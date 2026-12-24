@@ -55,6 +55,7 @@ const state = vi.hoisted(() => ({
   commits: null as unknown as ResultAtom<ReviewBranchCommitsResult>,
   checkpoints: [] as unknown[],
   checkpointDiff: null as Partial<OrchestrationGetTurnDiffResult> | null,
+  checkpointError: null as string | null,
   checkpointDiffReads: 0,
   turnItemDetailReads: 0,
   editorOpens: [] as string[],
@@ -110,7 +111,7 @@ vi.mock("~/hooks/useTheme", () => ({
 vi.mock("~/state/queries", () => ({
   useCheckpointDiff: (_input: unknown, options?: { readonly enabled?: boolean }) => {
     if (options?.enabled) state.checkpointDiffReads += 1;
-    return { data: state.checkpointDiff, error: null, isPending: false };
+    return { data: state.checkpointDiff, error: state.checkpointError, isPending: false };
   },
   useTurnItemDetail: (target: unknown) => {
     if (target !== null) state.turnItemDetailReads += 1;
@@ -233,6 +234,7 @@ function setup(failedBaseRef: string | null) {
   state.toolCallItem = null;
   state.checkpoints = [];
   state.checkpointDiff = null;
+  state.checkpointError = null;
   state.checkpointDiffReads = 0;
   state.turnItemDetailReads = 0;
   state.editorOpens = [];
@@ -635,6 +637,55 @@ it("starts a private multi-repository turn together and keeps commit reads in th
   await userEvent.hover(page.getByText("Commits", { exact: true }));
   await userEvent.click(page.getByText("Update web", { exact: true }));
   await vi.waitFor(() => expect(new Set(state.previewCwds)).toEqual(new Set([root + "/web"])));
+});
+
+it("keeps unavailable, partial and genuinely empty turn diffs distinct on refresh", async () => {
+  using context = setup("origin/orphan");
+  state.checkpoints = [
+    {
+      runId: "run",
+      checkpointTurnCount: 1,
+      checkpointRef: "ref",
+      status: "ready",
+      files: [],
+      completedAt: "2026-01-01T00:00:00Z",
+    },
+  ];
+  useDiffPanelStore.getState().selectTurn(context.threadRef, RunId.make("run"));
+  const panel = () => (
+    <RegistryContext.Provider value={context.registry}>
+      <div style={{ height: 600, display: "flex", flexDirection: "column" }}>
+        <DiffPanel
+          threadRef={context.threadRef}
+          composerDraftTarget={context.threadRef}
+          workspaceMutationId={null}
+          visible
+        />
+      </div>
+    </RegistryContext.Provider>
+  );
+  state.checkpointError = "Workspace unavailable";
+  await using screen = await render(panel());
+  await expect.element(screen.getByRole("alert")).toHaveTextContent("Workspace unavailable");
+  await expect
+    .element(screen.getByText("No patch available for this selection."))
+    .not.toBeInTheDocument();
+
+  state.checkpointError = null;
+  state.checkpointDiff = {
+    diff: "",
+    unavailableRepositories: [{ name: "api", reason: "baseline-missing" }],
+  };
+  await screen.rerender(panel());
+  await expect.element(screen.getByText("api (missing baseline)")).toBeVisible();
+  await expect
+    .element(screen.getByText("No net changes in this selection."))
+    .not.toBeInTheDocument();
+
+  state.checkpointDiff = { diff: "" };
+  await screen.rerender(panel());
+  await expect.element(screen.getByText("No net changes in this selection.")).toBeVisible();
+  await expect.element(screen.getByText("Partial diff")).not.toBeInTheDocument();
 });
 
 it("says a turn diff cut off at the server's size limit is incomplete", async () => {
