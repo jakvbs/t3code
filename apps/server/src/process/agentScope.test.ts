@@ -21,6 +21,7 @@ import { makeCodexAppServerSpawnCommand } from "../orchestration-v2/Adapters/Cod
 import * as ProcessRunner from "../processRunner.ts";
 import * as ProviderProcesses from "./providerProcesses.ts";
 import { make, ownedAgentSlice } from "./agentScope.ts";
+import { scopeOwner } from "./outerSandbox.ts";
 
 const GiB = 1024 ** 3;
 
@@ -266,7 +267,7 @@ describe("AgentScope service", () => {
             name: "terminal",
             command: "agent",
             args: [],
-            terminalThreadId: "a",
+            workspaceThreadId: "a",
           });
           expect(terminal.args).not.toContain("/opt/t3/job-lab/scope.sh");
           expect(terminal.args).toContain("/opt/t3/workspaces/enter.py");
@@ -285,7 +286,7 @@ describe("AgentScope service", () => {
               command: "agent",
               args: [],
               name: "terminal",
-              terminalThreadId: "a",
+              workspaceThreadId: "a",
               survivesRestart: true,
             });
             expect(launch.args).toContain("--property=BindsTo=rehearsal.service");
@@ -364,6 +365,10 @@ describe("AgentScope service", () => {
         units.set(unitOf(second), { activeState: "active", result: "success" });
         expect(yield* scope.oomKilled("a")).toBe(false);
 
+        const mcp = { command: "agent", args: [], name: "mcp", workspaceThreadId: "a" };
+        const client = yield* scope.wrap(mcp);
+        expect(unitOf(client)).toContain(`-owner${scopeOwner("a")}-`);
+        expect(unitOf(yield* scope.wrap(mcp))).not.toBe(unitOf(client));
         units.set(unitOf(second), { activeState: "failed", result: "oom-kill" });
         expect(yield* scope.oomKilled("a")).toBe(true);
         units.delete(unitOf(second));

@@ -10,8 +10,8 @@ export interface AgentScopeShape {
     readonly name: string;
     readonly threadId?: string | undefined;
     readonly env?: NodeJS.ProcessEnv | undefined;
-    /** A terminal belongs to a thread but must not replace its provider in the OOM tracker. */
-    readonly terminalThreadId?: string | undefined;
+    /** Run in the thread's workspace without replacing its provider in the OOM tracker. */
+    readonly workspaceThreadId?: string | undefined;
     /** Terminals may survive restarts; agents must remain eligible for orphan cleanup. */
     readonly survivesRestart?: boolean | undefined;
     /** Serves several threads, so none of them can force-stop it or be charged its memory. */

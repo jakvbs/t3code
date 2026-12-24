@@ -668,7 +668,7 @@ export const make = Effect.gen(function* () {
       threadId,
       env,
       survivesRestart,
-      terminalThreadId,
+      workspaceThreadId,
       shared,
     }) {
       const resolved = yield* resolve(command, env ?? hostEnvironment);
@@ -686,7 +686,7 @@ export const make = Effect.gen(function* () {
         };
       }
       yield* scope.applyMemoryLimits;
-      const owner = !shared ? (terminalThreadId ?? threadId) : undefined;
+      const owner = !shared ? (workspaceThreadId ?? threadId) : undefined;
       // Inventory and capability probes also need private roots, without a
       // thread's host access. The shared Chromium service has its own broker.
       const workspace =

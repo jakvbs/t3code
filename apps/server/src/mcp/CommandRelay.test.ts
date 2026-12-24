@@ -5,6 +5,7 @@ import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts/settings";
 import type { McpProviderSessionConfig } from "@t3tools/provider-core/server/mcpSession";
+import { AgentScope } from "@t3tools/shared/AgentScope";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
@@ -36,7 +37,7 @@ it.live("starts a server on each client's first call, once a thread has saved it
     const cwd = yield* fs.makeTempDirectoryScoped();
     const log = path.join(cwd, "starts");
     const script = `
-      require("node:fs").appendFileSync("starts", process.env.T3CODE_THREAD_ID + " ");
+      require("node:fs").appendFileSync("starts", process.env.T3CODE_THREAD_ID + "/" + process.argv[1] + " ");
       let calls = 0;
       require("node:readline").createInterface({input:process.stdin}).on("line",line=>{
         const {method,id}=JSON.parse(line);
@@ -110,16 +111,16 @@ it.live("starts a server on each client's first call, once a thread has saved it
       });
       // Nothing is saved yet, so the first thread has to start it.
       yield* connect(yield* relayFor("first"));
-      assert.deepEqual(yield* starts, ["first"]);
+      assert.deepEqual(yield* starts, ["first/first"]);
 
       const second = yield* relayFor("second");
       const parent = yield* connect(second);
       const subagent = yield* connect(second);
-      assert.deepEqual(yield* starts, ["first"]);
+      assert.deepEqual(yield* starts, ["first/first"]);
       assert.include(yield* parent.call, "call 1");
       assert.include(yield* parent.call, "call 2");
       assert.include(yield* subagent.call, "call 1");
-      assert.deepEqual(yield* starts, ["first", "second", "second"]);
+      assert.deepEqual(yield* starts, ["first/first", "second/second", "second/second"]);
       // One client leaving does not take the other's server.
       yield* second.handle("DELETE", subagent.id, undefined);
       assert.include(yield* parent.call, "call 3");
@@ -131,6 +132,16 @@ it.live("starts a server on each client's first call, once a thread has saved it
     }).pipe(
       Effect.provide(
         CommandRelay.layer.pipe(
+          Layer.provide(
+            Layer.succeed(AgentScope, {
+              ...AgentScope.defaultValue(),
+              wrap: ({ command, args, workspaceThreadId, shared, threadId }) => {
+                assert.isUndefined(threadId);
+                const workspace = shared ? "shared" : (workspaceThreadId ?? "missing");
+                return Effect.succeed({ command, args: [...args, workspace] });
+              },
+            }),
+          ),
           Layer.provideMerge(McpGateway.layer),
           Layer.provideMerge(
             ProjectionStore.layer.pipe(Layer.provide(SqlitePersistence.layerMemory)),

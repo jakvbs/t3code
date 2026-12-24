@@ -49,7 +49,7 @@ const make = Effect.gen(function* () {
   const start = Effect.fn("CommandRelay.start")(function* (
     session: McpProviderSessionConfig,
     { transport }: StdioServer,
-    { agent, cwd }: McpCommandHost,
+    { cwd }: McpCommandHost,
     env: NodeJS.ProcessEnv,
     push: Parameters<Connect>[0],
   ) {
@@ -58,7 +58,12 @@ const make = Effect.gen(function* () {
     const scoped =
       platform === "win32"
         ? undefined
-        : yield* agentScope.wrap({ ...command, name: "mcp", shared: true, env });
+        : yield* agentScope.wrap({
+            ...command,
+            name: "mcp",
+            workspaceThreadId: session.threadId,
+            env,
+          });
     const child = scoped
       ? launch(scoped.command, scoped.args, {
           cwd,
@@ -73,11 +78,6 @@ const make = Effect.gen(function* () {
           windowsHide: true,
         });
     child.stderr?.resume();
-    child.once("spawn", () => {
-      const unregister =
-        child.pid && agentScope.processes?.register(child.pid, agent, session.threadId);
-      if (unregister) child.once("exit", unregister);
-    });
     const { unit } = scoped ?? {};
     // As long as `connectStdio` gives the group to clean up after itself.
     if (unit) {
