@@ -64,6 +64,28 @@ class Workspaces(unittest.TestCase):
         self.store.db.close()
         self.store = store.Store()
 
+    def test_only_unpublished_independent_volumes_get_catalog_commits(self):
+        owner = "a" * 32
+        run = store.run
+
+        def command(*args, **kwargs):
+            if "seed" not in args:
+                return run(*args, **kwargs)
+            self.assertEqual(list(args[:len(store.USER)]), store.USER)
+            self.assertIsNone(self.store.get(owner))
+            self.assertFalse((self.root / "run" / owner / "home").is_symlink())
+            write(args[-2].parent / "upper", ".repos/project/code")
+
+        with patch.object(store, "run", command):
+            seeds = {"project": {"commit": "1" * 40}}
+            parent = self.store.prepare(owner, seeds=seeds)
+            code = self.upper(parent) / ".repos/project/code"
+            code.write_text("pending")
+            self.store.prepare(owner, seeds=seeds)
+            child = self.store.prepare("b" * 32, owner, seeds=seeds)
+            self.assertEqual((self.upper(child) / ".repos/project/code").read_text(), "pending")
+            self.assertEqual(code.read_text(), "pending")
+
     def test_child_gets_only_the_non_private_delta(self):
         parent = self.store.prepare("a" * 32)
         source = self.root / "work" / parent["id"] / "upper"

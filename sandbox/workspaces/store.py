@@ -225,10 +225,10 @@ class Store:
         row = self.db.execute("SELECT revision FROM revisions WHERE owner=?", (owner,)).fetchone()
         return row[0] if row else owner
 
-    def assign(self, owner, parent, predecessor, revision):
+    def assign(self, owner, parent, predecessor, revision, seeds=None):
         if revision is not None:
             identifier(revision)
-        row = self.prepare(owner, parent, predecessor)
+        row = self.prepare(owner, parent, predecessor, seeds)
         if revision and revision != self.revision(owner):
             with self.db:
                 self.db.execute("INSERT OR REPLACE INTO revisions VALUES(?, ?)", (owner, revision))
@@ -249,7 +249,7 @@ class Store:
             self.require_current(row)
         return row
 
-    def prepare(self, owner, parent=None, predecessor=None):
+    def prepare(self, owner, parent=None, predecessor=None, seeds=None):
         current = self.get(owner)
         if current:
             if predecessor and not self.db.execute(
@@ -288,23 +288,33 @@ class Store:
                     run(*USER, sys.executable, "-I", "-B", __file__, HOME, base / "upper", stderr=sp.PIPE)
                 except sp.CalledProcessError:
                     raise ValueError("Cannot initialize private provider logins from the Linux home") from None
+                if seeds and not inherited:
+                    # No owner alias, registration or agent processes until seeding succeeds.
+                    self.mount_home(base)
+                    run(*USER, sys.executable, "-I", "-B", Path(__file__).with_name("catalog.py"),
+                        "seed", base / "home", json.dumps(seeds))
             with self.db:
                 self.db.execute("INSERT INTO workspaces VALUES(?,?,?,?,?)",
                                 (key, self.image, owner, parent, int(time.time())))
         except BaseException:
             # Even an interruption immediately after commit must leave the registered volume intact.
             if not self.db.execute("SELECT 1 FROM workspaces WHERE id=?", (key,)).fetchone():
+                if os.path.ismount(base / "home"):
+                    run("umount", base / "home")
                 shutil.rmtree(base)
             raise
         return self.mount(self.get(owner))
 
-    def mount(self, row):
-        self.require_current(row)
-        base = ROOT / "work" / identifier(row["id"])
+    def mount_home(self, base):
         if not os.path.ismount(base / "home"):
             run("mount", "-t", "overlay", "overlay", "-o",
                 f"lowerdir={self.lower},upperdir={base}/upper,workdir={base}/overlay,"
                 "userxattr,nodev,nosuid", base / "home")
+
+    def mount(self, row):
+        self.require_current(row)
+        base = ROOT / "work" / identifier(row["id"])
+        self.mount_home(base)
         # Server file watchers may resolve the alias to this volume. Give
         # operations on that path a trusted way back to its sole owner.
         if not (base / "owner").is_file() or (base / "owner").read_text() != row["owner"]:

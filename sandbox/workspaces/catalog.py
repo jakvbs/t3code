@@ -1,6 +1,8 @@
 """Discover checkouts on the Linux workstation and import a private copy once."""
 import asyncio
 import ctypes
+from fnmatch import translate
+import json
 import os
 from pathlib import Path
 import re
@@ -9,6 +11,7 @@ import shutil
 import stat
 import subprocess as sp
 import sys
+import time
 import weakref
 
 REPOS = Path("/Users/jakub/.repos")
@@ -44,18 +47,10 @@ EXCLUDE = (
     "secrets.json",
     "*.tfstate*",
     "*.sock",
-    ".git/config",
-    ".git/config.worktree",
-    ".git/credentials",
-    ".git/objects/info/alternates",
-    ".git/hooks",
-    ".git/logs",
-    ".git/worktrees",
-    ".git/modules",
-    ".git/FETCH_HEAD",
-    ".git/*.lock",
-    ".git/fsmonitor--daemon.ipc",
 )
+EXCLUDED = re.compile("|".join(map(translate, EXCLUDE)))
+PRIMARY = ("legible", "t3code", "dotfiles")
+LOCAL_FORKS = ("t3code", "dotfiles")
 
 
 def valid(name):
@@ -78,30 +73,160 @@ def repositories():
     return sorted(p.name for p in REPOS.iterdir() if valid(p.name) and checkout(p))
 
 
-def snapshot(name, destination):
-    # Runs as the workstation user, outside every session. Never execute hooks
-    # or transfer local Git settings, host paths or authentication material.
+def git(repo, *args, optional=False, network=False, data=None):
+    if os.getuid() != 1000:
+        raise PermissionError("Git requires the Linux owner")
+    env = dict(PATH="/usr/local/bin:/usr/bin:/bin", HOME=str(REPOS.parent), USER="jakub",
+               GIT_TERMINAL_PROMPT="0", GIT_ALLOW_PROTOCOL="https" if network else "file",
+               GIT_NO_REPLACE_OBJECTS="1", LC_ALL="C")
+    if not network:
+        env.update(GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1")
+    result = sp.run(["/usr/bin/git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
+                     "-c", "core.askPass=/bin/false", *args], cwd=repo, env=env, input=data,
+                    capture_output=True, timeout=8 if network else 110, check=not optional)
+    if result.returncode == 0:
+        return os.fsdecode(result.stdout).rstrip("\n")
+
+
+def origin(repo):
+    raw = git(repo, "config", "--local", "--no-includes", "--get", "remote.origin.url", optional=True)
+    match = re.fullmatch(r"(?:https://github\.com/|git@github\.com:)([\w.-]+/[\w.-]+)/?", raw or "", re.ASCII)
+    if match and not {".", ".."}.intersection(match[1].split("/")):
+        return "https://github.com/" + match[1]
+
+
+def fetch(repo, url, branch):
+    if git(repo, "symbolic-ref", "-q", f"refs/remotes/origin/{branch}", optional=True):
+        raise ValueError("Expected a direct tracking ref")
+    if git(repo, "ls-remote", "--get-url", url, network=True) != url:
+        raise ValueError("Unexpected Git URL rewrite")
+    git(repo, "-c", "http.followRedirects=false", "-c", "http.sslVerify=true", "fetch", "--no-tags",
+        "--no-write-fetch-head", "--no-recurse-submodules", "--no-auto-maintenance", url,
+        f"refs/heads/{branch}:refs/remotes/origin/{branch}", network=True)
+
+
+def inspect(name):
     if not valid(name) or REPOS.is_symlink() or not checkout(REPOS / name):
         raise ValueError("Unknown Linux repository")
+    repo = REPOS / name
+    local = git(repo, "rev-parse", "--verify", "HEAD^{commit}")
+    ref = git(repo, "symbolic-ref", "-q", "HEAD", optional=True)
+    branch = ref.removeprefix("refs/heads/") if ref else None
+    url = origin(repo)
+    result = dict(branch=branch, url=url, local=local, commit=local, status="no-upstream")
+    if not branch or not url:
+        return result
+    remote = git(repo, "config", "--local", "--get", f"branch.{branch}.remote", optional=True)
+    merge = git(repo, "config", "--local", "--get", f"branch.{branch}.merge", optional=True)
+    if remote != "origin" or merge != "refs/heads/" + branch:
+        return result
+    try:
+        fetch(repo, url, branch)
+        result["status"] = "verified"
+    except (ValueError, sp.SubprocessError):
+        result["status"] = "offline-or-unavailable"
+    tip = git(repo, "rev-parse", "--verify", f"refs/remotes/origin/{branch}^{{commit}}", optional=True)
+    if not tip and result["status"] == "verified":
+        result["status"] = "unavailable"
+    if tip:
+        ahead, behind = map(int, git(repo, "rev-list", "--left-right", "--count", local + "..." + tip).split())
+        result.update(remote=tip, ahead=ahead, behind=behind)
+        if not (ahead and name in LOCAL_FORKS):
+            result["commit"] = tip
+    return result
+
+
+# The manager only holds public catalog metadata. The owner performs every Git operation.
+latest = {}
+_refreshes = weakref.WeakValueDictionary()
+_connections = asyncio.Semaphore(3)
+
+
+async def refresh(name):
+    async with _refreshes.setdefault(name, asyncio.Lock()), _connections:
+        process = await asyncio.create_subprocess_exec(
+            *AS_USER, "/usr/bin/python3", "-I", "-B", __file__, "refresh", name, stdout=sp.PIPE)
+        output, _ = await process.communicate()
+        info = json.loads(output) if process.returncode == 0 else {"status": "unavailable"}
+        latest[name] = dict(info, checked=int(time.time()))
+        return info
+
+
+async def background():
+    while True:
+        names = repositories()
+        for name in names:
+            try:
+                await refresh(name)
+            except OSError:
+                latest[name] = {"status": "unavailable"}
+            await asyncio.sleep(5)
+        await asyncio.sleep(60)
+
+
+async def primary(lower):
+    names = [name for name in PRIMARY if checkout(lower / ".repos" / name)]
+    return dict(zip(names, await asyncio.gather(*(refresh(name) for name in names))))
+
+
+def filter_files(repo):
+    skipped = bytearray()
+    for entry in git(repo, "ls-files", "--stage", "-z").split("\0"):
+        if not entry:
+            continue
+        meta, name = entry.split("\t", 1)
+        file = repo / name
+        unsafe = False
+        if meta.startswith("120000 ") and file.is_symlink():
+            link = file.readlink()
+            unsafe = link.is_absolute() or not Path(os.path.normpath(file.parent / link)).is_relative_to(repo)
+        if not meta.startswith("160000 ") and (unsafe or any(map(EXCLUDED.fullmatch, name.split("/")))):
+            file.unlink(missing_ok=True)
+            skipped.extend(os.fsencode(name) + b"\0")
+    if skipped:
+        git(repo, "update-index", "--skip-worktree", "-z", "--stdin", data=skipped)
+
+
+def snapshot(name, destination, info=None, *, seeded=False):
+    # Only a new staging directory or an unpublished pristine overlay. No inherited work.
     source = REPOS / name
-    config = source / ".git/config"
-    safe = "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n"
-    if not config.is_symlink() and config.is_file() and config.stat().st_size <= 1024 * 1024:
-        origin = sp.run(["/usr/bin/git", "config", "--no-includes", "--file", config,
-                         "--get", "remote.origin.url"], capture_output=True, timeout=5)
-        url = origin.stdout.decode(errors="replace").strip()
-        match = re.fullmatch(r"(?:https://github\.com/|git@github\.com:)([a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+)", url)
-        if origin.returncode == 0 and match:
-            safe += (f'[remote "origin"]\n\turl = https://github.com/{match[1]}\n'
-                     '\tfetch = +refs/heads/*:refs/remotes/origin/*\n')
-    destination.mkdir(mode=0o700)
-    sp.run(["/usr/bin/rsync", "-rltp", "--safe-links", "--chmod=Du+rwx",
-            *("--exclude=" + pattern for pattern in EXCLUDE), "--",
-            str(source) + "/", destination], check=True, timeout=115)
-    if not checkout(destination):
-        raise ValueError("Incomplete Linux checkout")
-    with (destination / ".git/config").open("x") as f:
-        f.write(safe)
+    if not valid(name) or REPOS.is_symlink() or not checkout(source):
+        raise ValueError("Unknown Linux repository")
+    if info is None:
+        info = inspect(name)
+    tip, branch = info["commit"], info["branch"]
+    remote = info.get("remote")
+    current = None
+    if seeded:
+        if not checkout(destination):
+            raise ValueError("Missing image checkout")
+        current = git(destination, "rev-parse", "HEAD")
+        if current == tip and (not remote or git(
+                destination, "rev-parse", "--verify", "refs/remotes/origin/" + branch, optional=True) == remote):
+            return
+        if current != tip:
+            git(destination, "update-index", "--refresh")
+    else:
+        destination.mkdir(mode=0o700)
+        git(destination, "init", "--template=")
+    commits = [tip] if remote in (None, tip) else [tip, remote]
+    git(destination, "fetch", "--no-tags", "--no-write-fetch-head", "--no-auto-maintenance",
+        "--no-recurse-submodules", str(source), *commits)
+    if current != tip:
+        git(destination, "read-tree", "-m", "-u", tip)
+        filter_files(destination)
+    if branch:
+        git(destination, "symbolic-ref", "HEAD", "refs/heads/" + branch)
+        git(destination, "update-ref", "HEAD", tip)
+    else:
+        git(destination, "update-ref", "--no-deref", "HEAD", tip)
+    if info["url"]:
+        git(destination, "config", "remote.origin.url", info["url"])
+        git(destination, "config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*")
+    if remote:
+        git(destination, "update-ref", "refs/remotes/origin/" + branch, remote)
+        git(destination, "config", f"branch.{branch}.remote", "origin")
+        git(destination, "config", f"branch.{branch}.merge", "refs/heads/" + branch)
 
 
 _locks = weakref.WeakValueDictionary()
@@ -136,6 +261,9 @@ async def import_once(home, name):
 async def transfer(fd, name):
     if name not in repositories():
         raise ValueError("Unknown Linux repository")
+    info = await refresh(name)
+    if "commit" not in info:
+        raise ValueError("Cannot read a committed Linux snapshot")
     IMPORTS.mkdir(mode=0o711, exist_ok=True)
     key = secrets.token_hex(16)
     private = IMPORTS / key
@@ -143,7 +271,7 @@ async def transfer(fd, name):
     try:
         os.chown(private, 1000, 1000)
         process = await asyncio.create_subprocess_exec(
-            *AS_USER, "/usr/bin/python3", "-I", "-B", __file__, key, name)
+            *AS_USER, "/usr/bin/python3", "-I", "-B", __file__, key, name, json.dumps(info))
         if await process.wait():
             raise RuntimeError("Cannot read Linux checkout")
         stage = ".t3-import-" + key
@@ -157,13 +285,25 @@ async def transfer(fd, name):
         lib = ctypes.CDLL(None, use_errno=True)
         if lib.renameat2(fd, os.fsencode(stage), fd, os.fsencode(name), 1) != 0:
             raise FileExistsError("Local path changed during import. Kept private staging directory " + stage)
-        return {"name": name, "created": True}
+        return {"name": name, "created": True, **info}
     finally:
         shutil.rmtree(private)
 
 
 if __name__ == "__main__":
-    key, name = sys.argv[1:]
-    if os.getuid() != 1000 or not re.fullmatch("[a-f0-9]{32}", key) or not valid(name):
+    if os.getuid() != 1000:
+        raise PermissionError("Expected the Linux owner")
+    action, name, *args = sys.argv[1:]
+    if action == "refresh":
+        try:
+            print(json.dumps(inspect(name)))
+        except (OSError, ValueError, sp.SubprocessError):
+            print(json.dumps({"status": "unavailable"}))
+    elif action == "seed":
+        for project, info in json.loads(args[0]).items():
+            if "commit" in info:
+                snapshot(project, Path(name) / ".repos" / project, info, seeded=True)
+    elif re.fullmatch("[a-f0-9]{32}", action) and valid(name):
+        snapshot(name, IMPORTS / action / name, json.loads(args[0]))
+    else:
         raise ValueError("Invalid Linux import")
-    snapshot(name, IMPORTS / key / name)

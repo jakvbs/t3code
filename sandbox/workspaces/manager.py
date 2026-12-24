@@ -15,7 +15,7 @@ import traceback
 
 sys.path.insert(0, "/opt/t3/workspaces")
 from admission import Admission, has_room
-from catalog import bring, repositories
+import catalog
 from changes import inbox, publish, current
 from network import Forward, Network, listeners, socks
 from store import HOME, SCOPES, SCOPE, RUN, Store, active, identifier, run
@@ -63,7 +63,10 @@ class Manager:
     async def share(self, owner, req):
         action = req["action"]
         if action == "repos":
-            return {"names": repositories()}
+            names = catalog.repositories()
+            if req.get("status"):
+                return {"repos": {name: catalog.latest.get(name, {"status": "unchecked"}) for name in names}}
+            return {"names": names}
         if action == "publish":
             return publish(self.store, owner, req)
         if action == "review":
@@ -145,8 +148,8 @@ class Manager:
                     elif time.monotonic() - net.idle >= 4:
                         self.stop(owner)
 
-    async def enter(self, owner):
-        row = self.store.prepare(owner)
+    async def enter(self, owner, seeds):
+        row = self.store.prepare(owner, seeds=seeds)
         inbox(owner)
         if owner in self.networks and not self.networks[owner].alive():
             self.stop(owner)
@@ -171,11 +174,11 @@ class Manager:
         net.idle = None
         return dict(owner=owner, workspace=row["id"], trial=self.store.trial, pid=net.pid)
 
-    async def action(self, caller, req):
+    async def action(self, caller, req, seeds):
         if caller:
             if req["op"] != "enter":
                 raise PermissionError("Only T3 can assign workspaces")
-            return await self.enter(caller)
+            return await self.enter(caller, seeds)
         if req["op"] == "status":
             return dict(image=self.store.image, sessions=len(self.networks), queued=len(self.admission.pending))
         owner = identifier(req["owner"])
@@ -187,7 +190,7 @@ class Manager:
             old = req.get("predecessor")
             if old and not req.get("revision") and not self.store.get(owner):
                 raise ValueError("Only a new run may transfer a workspace")
-            row = self.store.assign(owner, req.get("parent"), old, req.get("revision"))
+            row = self.store.assign(owner, req.get("parent"), old, req.get("revision"), seeds)
             if old and old in self.networks:
                 self.stop(old)
             return row
@@ -202,20 +205,28 @@ class Manager:
             waiting = 0
             if expected is None and caller and req["op"] == "enter" and caller not in self.networks:
                 waiting = await self.admission.admit(caller, reader)
+            seeds = None
+            if expected is None and not self.store.trial:
+                owner = caller if caller and req["op"] == "enter" else None
+                if caller is None and req["op"] == "prepare" and not req.get("predecessor"):
+                    if not req.get("parent") or not self.store.get(req["parent"]):
+                        owner = identifier(req["owner"])
+                if owner and not self.store.get(owner):
+                    seeds = await catalog.primary(self.store.lower)
             # Never keep the control plane locked while waiting for memory or
             # receiving a repository. Other sessions must be able to stop.
             if expected and req.get("action") == "open":
-                reply = await bring(RUN / caller / "home", req["name"])
+                reply = await catalog.bring(RUN / caller / "home", req["name"])
             else:
                 async with self.lock:
                     if expected is not None:
                         reply = await self.share(caller, req)
                     else:
-                        reply = await self.action(caller, req)
+                        reply = await self.action(caller, req, seeds)
                 if expected is None and caller and req["op"] == "enter":
                     reply["waitMs"] = waiting
                     if req.get("repository"):
-                        await bring(RUN / caller / "home", req["repository"])
+                        await catalog.bring(RUN / caller / "home", req["repository"])
                 if caller is None and req["op"] == "prepare" and req.get("cwd"):
                     cwd = Path(req["cwd"])
                     if not cwd.is_relative_to(HOME) or ".." in cwd.parts:
@@ -223,7 +234,7 @@ class Manager:
                     folder = RUN / identifier(req["owner"])
                     repos = HOME / ".repos"
                     if cwd != repos and cwd.is_relative_to(repos):
-                        await bring(folder / "home", cwd.relative_to(repos).parts[0])
+                        await catalog.bring(folder / "home", cwd.relative_to(repos).parts[0])
                     # Some providers start in HOME and receive cwd later, over their protocol.
                     if req.get("revision") and self.store.get(req["owner"]):
                         name = folder / "session/project"
@@ -254,8 +265,11 @@ async def main():
     stop = asyncio.Event()
     asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, stop.set)
     watch = asyncio.create_task(manager.watch())
+    refresh = None if manager.store.trial else asyncio.create_task(catalog.background())
     async with server:
         await stop.wait()
+    if refresh:
+        refresh.cancel()
     watch.cancel()
     for owner in list(manager.networks):
         manager.stop(owner)

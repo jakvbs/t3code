@@ -4,6 +4,7 @@ import argparse
 import fcntl
 import hashlib
 import secrets
+import shlex
 import sys
 import json
 import os
@@ -107,7 +108,10 @@ def remembered(folder):
 
 
 def remember():
-    folder = git_root()
+    probe = sp.run(["/usr/bin/git", "rev-parse", "--show-toplevel"], capture_output=True)
+    if probe.returncode:
+        return
+    folder = Path(os.fsdecode(probe.stdout).rstrip("\n"))
     if not remembered(folder).exists():
         start = head(folder)
         try:
@@ -115,6 +119,26 @@ def remember():
                 f.write(start)
         except FileExistsError:
             pass
+
+
+def check_push():
+    ref = git("symbolic-ref", "HEAD")
+    if not ref.startswith("refs/heads/"):
+        raise SystemExit("Check out a branch before pushing")
+    url = git("remote", "get-url", "--all", "origin")
+    if "\n" in url or url != git("remote", "get-url", "--push", "--all", "origin"):
+        raise SystemExit("Fetch and push destinations differ")
+    remote = "refs/remotes/origin/" + ref.removeprefix("refs/heads/")
+    if not sp.run(["/usr/bin/git", "symbolic-ref", "-q", remote], capture_output=True).returncode:
+        raise SystemExit("Expected a direct remote-tracking ref")
+    try:
+        git("fetch", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head",
+            "--refmap=", "origin", ref + ":" + remote)
+    except sp.CalledProcessError:
+        raise SystemExit("Cannot verify the remote branch. Check connectivity, credentials and branch name.")
+    if sp.run(["/usr/bin/git", "merge-base", "--is-ancestor", remote, "HEAD"]).returncode:
+        raise SystemExit(f"Remote changes missing from HEAD. Review git log HEAD..{remote} before pushing.")
+    print(shlex.join(["git", "push", "origin", ref + ":" + ref]))
 
 
 def publish(base):
@@ -262,7 +286,8 @@ def main():
     apply.add_argument("--branch")
     apply.add_argument("token")
     apply.add_argument("command", nargs=argparse.REMAINDER)
-    commands.add_parser("repos")
+    commands.add_parser("repos").add_argument("--status", action="store_true")
+    commands.add_parser("check-push", help="Fetch and check the same branch on origin without pushing")
     commands.add_parser("open").add_argument("name")
     commands.add_parser("share").add_argument("port", type=int)
     connect = commands.add_parser("connect")
@@ -275,6 +300,8 @@ def main():
     if args.action == "info":
         print((RUN / "context.json").read_text())
         return
+    if args.action == "check-push":
+        return check_push()
     if args.action == "publish":
         return publish(args.base)
     if args.action == "integrate":
@@ -283,7 +310,11 @@ def main():
         command = test_command(args.command, args.online)
         os.execvp(command[0], command)
     if args.action == "repos":
-        print(*request(action="repos")["names"], sep="\n")
+        reply = request(**vars(args))
+        if args.status:
+            print(json.dumps(reply["repos"], indent=2))
+        else:
+            print(*reply["names"], sep="\n")
         return
     if args.action in ("share", "connect", "revoke", "open"):
         print(json.dumps(request(**vars(args))))
