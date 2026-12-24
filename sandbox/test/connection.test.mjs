@@ -1,0 +1,217 @@
+import * as NodeAssert from "node:assert/strict";
+import * as NodeEvents from "node:events";
+import * as NodeStream from "node:stream";
+import * as NodeTest from "node:test";
+import { createBridge, inspectMachine } from "../connection.mjs";
+
+const machineId = "A".repeat(26);
+function processWithPipes() {
+  return Object.assign(new NodeEvents.EventEmitter(), {
+    stdin: new NodeStream.PassThrough(),
+    stdout: new NodeStream.PassThrough(),
+    stderr: new NodeStream.PassThrough(),
+    kill: NodeTest.mock.fn(),
+  });
+}
+
+function setup(t) {
+  const record = {
+    id: machineId,
+    name: "t3-work",
+    state: "running",
+    config: { isolated: true, isolate_network: true, forward_ssh_agent: false },
+  };
+  const host = {
+    record,
+    mounts: "",
+    sample: t.mock.fn(async () => ({ usedCores: 1 })),
+    info: t.mock.fn(async () => JSON.stringify({ record })),
+    relays: [],
+    jobs: [],
+  };
+  function orb(args) {
+    if (args[0] === "info" && args[3] === machineId) return host.info();
+    if (args.join(" ") === "config get machine.t3-work.mounts") return host.mounts;
+    throw new Error("Unexpected OrbStack command");
+  }
+  const bridge = createBridge({
+    inspect: () => inspectMachine(orb, "t3-work", machineId),
+    openRelay() {
+      const relay = processWithPipes();
+      const sent = [];
+      relay.stdin.on("data", (chunk) => sent.push(JSON.parse(chunk)));
+      host.relays.push({
+        relay,
+        sent,
+        receive: (msg) => relay.stdout.write(JSON.stringify(msg) + "\n"),
+      });
+      return relay;
+    },
+    sample: host.sample,
+    startCommand() {
+      const child = processWithPipes();
+      host.jobs.push(child);
+      return { child, stop: child.kill };
+    },
+  });
+  t.after(bridge.stop);
+  return { ...bridge, host };
+}
+
+async function grant(bridge, threadId = "thread") {
+  const { value } = await bridge.access(threadId);
+  const pending = bridge.access(threadId, true, value.revision, () => false);
+  const { sent, receive } = bridge.host.relays.at(-1);
+  const request = sent.at(-1);
+  NodeAssert.equal(request.type, "set");
+  receive({ type: "state", id: request.id, accepted: true });
+  NodeAssert.equal((await pending).value.enabled, true);
+}
+
+const command = {
+  type: "request",
+  op: "exec",
+  id: "1",
+  threadId: "thread",
+  args: ["test"],
+  input: "",
+};
+
+NodeTest.test(
+  "a failed sample leaves the grant and running command intact until control is lost",
+  async (t) => {
+    const bridge = setup(t);
+    const { host, access, refresh } = bridge;
+    host.sample.mock.mockImplementation(async () => {
+      throw new Error("vm_stat failed");
+    });
+    await refresh();
+    const { receive, sent } = host.relays[0];
+    NodeAssert.equal((await access("thread")).code, 503);
+    receive({ type: "ready" });
+    await grant(bridge);
+    receive(command);
+    const [job] = host.jobs;
+    await refresh();
+    NodeAssert.equal((await access("thread")).value.enabled, true);
+    NodeAssert.equal(job.kill.mock.callCount(), 0);
+    job.stdout.write("ok");
+    NodeAssert.equal(sent.at(-1).out, Buffer.from("ok").toString("base64"));
+    NodeAssert.ok(!sent.some((msg) => msg.type === "metrics"));
+    const old = await access("other");
+    const pending = access("other", true, old.value.revision, () => false);
+    const { id } = sent.at(-1);
+    receive({ type: "offline" });
+    NodeAssert.equal(job.kill.mock.callCount(), 1);
+    NodeAssert.equal((await access("thread")).code, 503);
+    receive({ type: "ready" });
+    receive({ type: "state", id, accepted: true });
+    NodeAssert.equal((await pending).code, 409);
+    NodeAssert.equal((await access("thread")).value.enabled, false);
+    NodeAssert.equal((await access("other")).value.enabled, false);
+  },
+);
+
+NodeTest.test(
+  "identity, isolation and mounts gate both initial attachment and continued access",
+  async (t) => {
+    const bridge = setup(t);
+    const { host, access, refresh } = bridge;
+    const { record } = host;
+    for (const [object, key, invalid] of [
+      [record, "id", "B".repeat(26)],
+      [record, "name", "other"],
+      [record, "state", "stopped"],
+      [record.config, "isolated", false],
+      [record.config, "isolate_network", false],
+      [record.config, "forward_ssh_agent", true],
+      [host, "mounts", "/Users"],
+    ]) {
+      const original = object[key];
+      const count = host.relays.length;
+      object[key] = invalid;
+      await refresh();
+      NodeAssert.equal(host.relays.length, count, key);
+      object[key] = original;
+      await refresh();
+      const { relay, receive } = host.relays.at(-1);
+      NodeAssert.equal((await access("thread")).code, 503);
+      receive({ type: "ready" });
+      NodeAssert.equal((await access("thread")).value.enabled, false);
+      await grant(bridge);
+      receive(command);
+      object[key] = invalid;
+      await refresh();
+      NodeAssert.equal(relay.kill.mock.callCount(), 1, key);
+      NodeAssert.equal(host.jobs.at(-1).kill.mock.callCount(), 1, key);
+      NodeAssert.equal((await access("thread")).code, 503);
+      object[key] = original;
+    }
+  },
+);
+
+NodeTest.test(
+  "a slow sample cannot overlap, hold up trust checks or publish into a replacement relay",
+  async (t) => {
+    const bridge = setup(t);
+    const { host, refresh, access } = bridge;
+    await refresh();
+    const first = host.relays[0];
+    first.receive({ type: "ready" });
+    await grant(bridge);
+    const started = Promise.withResolvers();
+    const sample = Promise.withResolvers();
+    host.sample.mock.mockImplementationOnce(() => {
+      started.resolve();
+      return sample.promise;
+    });
+    const slow = refresh();
+    await started.promise;
+    await refresh();
+    NodeAssert.equal(host.sample.mock.callCount(), 2);
+    host.info.mock.mockImplementationOnce(async () => {
+      throw new Error("orb unavailable");
+    });
+    await refresh();
+    NodeAssert.equal((await access("thread")).code, 503);
+    await refresh();
+    const next = host.relays[1];
+    next.receive({ type: "ready" });
+    first.relay.emit("exit");
+    sample.resolve({ usedCores: 42 });
+    await slow;
+    NodeAssert.equal((await access("thread")).value.enabled, false);
+    NodeAssert.deepEqual(next.sent, []);
+    await refresh();
+    NodeAssert.deepEqual(next.sent, [{ type: "metrics", value: { usedCores: 1 } }]);
+  },
+);
+
+NodeTest.test(
+  "transport loss during a single in-flight check immediately revokes and discards its result",
+  async (t) => {
+    const bridge = setup(t);
+    const { host, refresh, access } = bridge;
+    await refresh();
+    const { relay, receive } = host.relays[0];
+    receive({ type: "ready" });
+    await grant(bridge);
+    receive(command);
+    const info = Promise.withResolvers();
+    host.info.mock.mockImplementationOnce(() => info.promise);
+    const checking = refresh();
+    await refresh();
+    NodeAssert.equal(host.info.mock.callCount(), 2);
+    const closed = NodeEvents.once(relay.stdout, "end");
+    relay.stdout.end();
+    await closed;
+    NodeAssert.equal((await access("thread")).code, 503);
+    NodeAssert.equal(host.jobs[0].kill.mock.callCount(), 1);
+    info.resolve(JSON.stringify({ record: host.record }));
+    await checking;
+    NodeAssert.equal(host.relays.length, 1);
+    await refresh();
+    NodeAssert.equal(host.relays.length, 2);
+    NodeAssert.equal((await access("thread")).code, 503);
+  },
+);
