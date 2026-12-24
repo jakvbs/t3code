@@ -48,6 +48,11 @@ export interface DeviceTabTarget {
   name: string;
 }
 
+export interface FilePreviewSource {
+  readonly threadRef: ScopedThreadRef;
+  readonly workspaceRoot: string;
+}
+
 export type RightPanelSurface =
   | { id: `browser:${string}`; kind: "preview"; resourceId: string }
   | { id: "browser:new"; kind: "preview"; resourceId: null }
@@ -71,6 +76,7 @@ export type RightPanelSurface =
       id: `file:${string}` | `attachment:${string}`;
       kind: "file";
       relativePath: string;
+      source?: FilePreviewSource;
       revealLine: number | null;
       revealRequestId: number;
       tabMode?: "preview";
@@ -235,6 +241,7 @@ interface RightPanelStoreState {
     relativePath: string,
     line?: number,
     tabMode?: FileTabMode,
+    source?: FilePreviewSource,
   ) => void;
   keepFile: (ref: ScopedThreadRef, relativePath: string) => void;
   /** Drops the file's line reveal once the user dismisses it, only while it is still `revealRequestId`. */
@@ -1367,7 +1374,7 @@ export const useRightPanelStore = create<RightPanelStoreState>()(
             ),
           }));
         }),
-      openFile: (ref, requestedPath, line, tabMode = "kept") =>
+      openFile: (ref, requestedPath, line, tabMode = "kept", source) =>
         set((state) =>
           userAction(state, scopedThreadKey(ref), (current) => {
             if (requestedPath === ".") {
@@ -1389,6 +1396,7 @@ export const useRightPanelStore = create<RightPanelStoreState>()(
               ++lastFileRevealRequestId,
               preview ? "preview" : "kept",
             );
+            if (source) surface.source = source;
             const previewIndex = preview
               ? withoutStandaloneExplorer.findIndex(isPreviewFileSurface)
               : -1;

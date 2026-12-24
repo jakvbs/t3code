@@ -1,3 +1,4 @@
+import { sessionFilePath } from "./sessionFilePath";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
@@ -104,4 +105,18 @@ describe("chat file chip paths", () => {
       relativePath: "src/discord/events/user.ts:261:7",
     });
   });
+});
+
+it("resolves Markdown and media in the source session only", () => {
+  const home = "/run/t3-workspaces/child/home";
+  for (const name of ["report.md", "image.png"]) {
+    const path = "/Users/me/.local/share/" + name;
+    const target = home + "/.local/share/" + name;
+    expect(sessionFilePath(path, "/Users/me", home)).toBe(target);
+    expect(sessionFilePath(target, "/Users/me", home)).toBe(target);
+    expect(sessionFilePath(path, "/Users/me", null)).toBeUndefined();
+    expect(
+      sessionFilePath("/run/t3-workspaces/parent/home/" + name, "/Users/me", home),
+    ).toBeUndefined();
+  }
 });

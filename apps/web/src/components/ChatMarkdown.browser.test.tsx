@@ -80,6 +80,7 @@ vi.mock(import("../state/server"), async (original) => {
   const actual = await original();
   const { Atom } = await import("effect/reactivity");
   const noConfig = Atom.make(null);
+  const session = Atom.make(AsyncResult.success("/run/t3-workspaces/child/home"));
   const modelsConfig = Atom.make({
     environment: { platform: { os: "darwin" }, capabilities: {} },
     availableEditors: [],
@@ -93,14 +94,17 @@ vi.mock(import("../state/server"), async (original) => {
       },
     ],
   });
-  const hostConfig = (os: string, windowsDrivePaths: boolean) =>
+  const hostConfig = (os: string, windowsDrivePaths: boolean, sessionWorkspaces = false) =>
     Atom.make({
       environment: { platform: { os }, capabilities: { windowsDrivePaths } },
+      sessionWorkspaces,
+      homeDirectory: sessionWorkspaces ? "/Users/me" : undefined,
       availableEditors: [],
       settings: { providerInstances: {} },
       providers: [],
     });
   const hostConfigs: Record<string, ReturnType<typeof hostConfig>> = {
+    sandbox: hostConfig("linux", false, true),
     "host-linux": hostConfig("linux", false),
     "host-windows": hostConfig("windows", true),
   };
@@ -108,6 +112,8 @@ vi.mock(import("../state/server"), async (original) => {
     ...actual,
     serverEnvironment: {
       ...actual.serverEnvironment,
+      sessionHome: (({ input }: { input: { threadId: string } }) =>
+        input.threadId === "child" ? session : noConfig) as never,
       configValueAtom: ((environmentId: string) =>
         environmentId === "models"
           ? modelsConfig
@@ -125,7 +131,9 @@ vi.mock(import("../state/session"), async (original) => {
     useEnvironmentScope: hasScope as never,
     readEnvironmentScope: hasScope as never,
     readPreparedConnection: ((environmentId: unknown) =>
-      environmentId === "media" ? { httpBaseUrl: "http://media.test" } : null) as never,
+      environmentId === "media" || environmentId === "sandbox"
+        ? { httpBaseUrl: "http://media.test" }
+        : null) as never,
   };
 });
 const deniedEnvironmentId = vi.hoisted(() => "denied-environment");
@@ -915,6 +923,44 @@ describe("ChatMarkdown workspace file opens", () => {
         "/repo-a/packages/state/filesystem.ts",
         undefined,
       ),
+    );
+  });
+
+  it("opens absolute Markdown and media links in the hosted chat's session", async () => {
+    setup();
+    const environmentId = EnvironmentId.make("sandbox");
+    const parent = { environmentId, threadId: ThreadId.make("parent") };
+    const child = { environmentId, threadId: ThreadId.make("child") };
+    using _hosted = { [Symbol.dispose]: hostRightPanel(child, parent) };
+    const home = "/run/t3-workspaces/child/home";
+    const cwd = home + "/repo";
+    await using screen = await renderText(
+      "[Report](/Users/me/.local/report.md:10) and [Shot](/Users/me/.local/shot.png)",
+      { cwd, threadRef: child },
+    );
+    const [report, shot] = screen.container.querySelectorAll("a");
+    using openFile = vi.spyOn(useRightPanelStore.getState(), "openFile");
+    await act(async () => report!.click());
+    await vi.waitFor(() =>
+      expect(openFile).toHaveBeenCalledWith(child, home + "/.local/report.md", 10, undefined, {
+        threadRef: child,
+        workspaceRoot: cwd,
+      }),
+    );
+    contextMenuChoice.value = "preview-media";
+    await act(async () =>
+      shot!.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true })),
+    );
+    await vi.waitFor(() =>
+      expect(workspaceSearch).toHaveBeenCalledWith({
+        environmentId,
+        input: {
+          resource: expect.objectContaining({
+            threadId: child.threadId,
+            path: home + "/.local/shot.png",
+          }),
+        },
+      }),
     );
   });
 

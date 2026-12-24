@@ -1,6 +1,7 @@
 import { useAtomValue } from "@effect/atom-react";
 import type { ScopedThreadRef } from "@t3tools/contracts";
 
+import { sessionFilePath } from "../sessionFilePath";
 import { useEnvironmentQuery } from "~/state/query";
 import { serverEnvironment } from "~/state/server";
 
@@ -23,10 +24,6 @@ export function useSessionPath(thread: ScopedThreadRef | null) {
     if (!path) return undefined;
     if (!privateHome) return path;
     // Do not fall back to the appliance while loading or after a transfer.
-    if (!root || !home) return undefined;
-    if (path === home || path.startsWith(home + "/")) return path;
-    return path === root || path.startsWith(root + "/")
-      ? home + path.slice(root.length)
-      : undefined;
+    return sessionFilePath(path, root, home);
   };
 }

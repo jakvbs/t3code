@@ -48,7 +48,11 @@ describe("rightPanelStore", () => {
   it("opens a hosted side chat's panel actions in its parent's panel until unhosted", () => {
     const store = useRightPanelStore.getState();
     const unhost = hostRightPanel(refB, refA);
-    store.openFile(refB, "src/app.ts");
+    const source = { threadRef: refB, workspaceRoot: "/run/t3-workspaces/child/home/repo" };
+    store.openFile(refB, "src/app.ts", undefined, "kept", source);
+    expect(
+      selectActiveRightPanelSurface(useRightPanelStore.getState().byThreadKey, refA),
+    ).toMatchObject({ source });
     expect(selectActiveRightPanelSurface(useRightPanelStore.getState().byThreadKey, refA)?.id).toBe(
       "file:src/app.ts",
     );

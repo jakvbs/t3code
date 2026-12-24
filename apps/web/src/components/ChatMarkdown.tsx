@@ -171,7 +171,8 @@ import {
   preloadPullRequestDetailPanel,
 } from "./chat/rightPanelSurfacePreload";
 import { issueTrackerEnvironment } from "../state/issueTrackers";
-import { useEnvironmentQuery } from "../state/query";
+import { sessionFilePath } from "../sessionFilePath";
+import { useEnvironmentQuery, useEnvironmentQueryData } from "../state/query";
 import { readThreadCheckpointSummaries, readThreadShell, useProjects } from "../state/entities";
 import { environmentServerConfigsAtom, serverEnvironment } from "../state/server";
 import { shellEnvironment } from "../state/shell";
@@ -503,6 +504,7 @@ function markdownServerConfigFields(config: ServerConfig | null, serverBrowser: 
     isMacOS: config?.environment.platform.os === "darwin",
     windowsDrivePaths: config?.environment.capabilities.windowsDrivePaths,
     homeDirectory: config?.homeDirectory,
+    sessionWorkspaces: config?.sessionWorkspaces === true,
     availableEditors: config?.availableEditors ?? NO_MARKDOWN_EDITORS,
     revealInFileManager:
       config?.shellRevealInFileManager === true && config.availableEditors.includes("file-manager")
@@ -521,6 +523,7 @@ function markdownServerConfigFieldsEqual(
     previous.serverBrowser === next.serverBrowser &&
     previous.isMacOS === next.isMacOS &&
     previous.windowsDrivePaths === next.windowsDrivePaths &&
+    previous.sessionWorkspaces === next.sessionWorkspaces &&
     previous.homeDirectory === next.homeDirectory &&
     previous.revealInFileManager === next.revealInFileManager &&
     previous.availableEditors.length === next.availableEditors.length &&
@@ -856,10 +859,12 @@ function useChatMarkdownState(
     clickedImage?: HTMLImageElement | null,
   ) => {
     const requestId = ++mediaRequestId.current;
-    const resolvePreview = async () =>
-      resolveMarkdownMediaPreview({
+    const resolvePreview = async () => {
+      const resolvedFilePath = resolveFilePath ? previewPath(await resolveFilePath()) : undefined;
+      if (resolveFilePath && !resolvedFilePath) return null;
+      return resolveMarkdownMediaPreview({
         source,
-        resolvedFilePath: await resolveFilePath?.(),
+        resolvedFilePath,
         cwd,
         threadRef,
         // Read the connection on click; reconnect replaces it, and subscriptions would refresh every markdown
@@ -867,13 +872,9 @@ function useChatMarkdownState(
         httpBaseUrl:
           environmentId === null ? undefined : readPreparedConnection(environmentId)?.httpBaseUrl,
         createAssetUrl,
-        onOpenFile: threadRef
-          ? (path) =>
-              useRightPanelStore
-                .getState()
-                .openFile(threadRef, resolvePanelFilePath(threadRef, path, cwd))
-          : undefined,
+        onOpenFile: threadRef ? openPanelPath : undefined,
       });
+    };
     void resolvePreview().then(
       (preview) => {
         if (preview && mediaRequestId.current === requestId) {
@@ -929,7 +930,38 @@ function useChatMarkdownState(
     serverBrowser,
     windowsDrivePaths,
     homeDirectory,
+    sessionWorkspaces,
   } = useAtomValue(markdownServerConfigFieldsAtom(environmentId));
+  const privateFiles = sessionWorkspaces && threadRef !== undefined;
+  const sessionHome = useEnvironmentQueryData(
+    privateFiles
+      ? serverEnvironment.sessionHome({
+          environmentId: threadRef.environmentId,
+          input: { threadId: threadRef.threadId },
+        })
+      : null,
+  );
+  const workspaceRoot =
+    privateFiles && cwd ? sessionFilePath(cwd, homeDirectory, sessionHome) : undefined;
+  const source = workspaceRoot && threadRef ? { threadRef, workspaceRoot } : undefined;
+  const previewPath = (path: string) =>
+    privateFiles
+      ? workspaceRoot &&
+        sessionFilePath(resolvePathLinkTarget(path, workspaceRoot), homeDirectory, sessionHome)
+      : path;
+  const openPanelPath = (path: string) => {
+    const target = previewPath(path);
+    if (threadRef && target)
+      useRightPanelStore
+        .getState()
+        .openFile(
+          threadRef,
+          resolvePanelFilePath(threadRef, target, cwd),
+          undefined,
+          undefined,
+          source,
+        );
+  };
   const canPreviewFiles =
     threadRef !== undefined &&
     canOperatePreview &&
@@ -1208,14 +1240,17 @@ function useChatMarkdownState(
     isDirectory: boolean,
   ) => {
     if (!threadRef) return;
-    if (isDirectory) {
-      useRightPanelStore
-        .getState()
-        .openFile(threadRef, resolvePanelFilePath(threadRef, panelPath, cwd));
-      return;
-    }
-    const openAt = (path: string) =>
-      openFileLink(threadRef, resolvePanelFilePath(threadRef, path, cwd), fileLinkMeta.line);
+    if (isDirectory) return openPanelPath(panelPath);
+    const openAt = (path: string) => {
+      const target = previewPath(path);
+      if (target)
+        openFileLink(
+          threadRef,
+          resolvePanelFilePath(threadRef, target, cwd),
+          fileLinkMeta.line,
+          source,
+        );
+    };
     if (
       fileLinkMeta.workspaceLookupPath === null ||
       !cwd ||
@@ -1374,6 +1409,8 @@ function useChatMarkdownState(
 
   const componentState = {
     agentDirectories,
+    previewPath,
+    openPanelPath,
     canOperateHost,
     canOperatePreview,
     cwd,
@@ -2035,6 +2072,8 @@ const CHAT_MARKDOWN_COMPONENTS = {
   img: function MarkdownImage({ node, title, src, alt, ...props }) {
     const {
       expandMedia,
+      previewPath,
+      openPanelPath,
       cwd,
       environmentId,
       sourceControlContent,
@@ -2068,7 +2107,15 @@ const CHAT_MARKDOWN_COMPONENTS = {
     const copyMarkdown = markdownImageCopy(altText, srcString, authoredTitle);
     const { className, style: _style, width, height, ...imageProps } = props;
     const authoredSizeStyle = authoredImageSizeStyle(width, height);
-    const imageSource = classifyMarkdownImageSource(classifiedSrc, imageBaseDir ?? cwd);
+    const classified = classifyMarkdownImageSource(classifiedSrc, imageBaseDir ?? cwd);
+    const mappedPath =
+      classified._tag === "WorkspaceFile" ? previewPath(classified.path) : undefined;
+    const imageSource =
+      classified._tag !== "WorkspaceFile"
+        ? classified
+        : mappedPath
+          ? { ...classified, path: mappedPath }
+          : { _tag: "Blocked" as const };
     const mediaKind = mediaKindFromPath(classifiedSrc);
     if (sourceControlContent && imageSource._tag === "WorkspaceFile") {
       return (
@@ -2102,7 +2149,7 @@ const CHAT_MARKDOWN_COMPONENTS = {
                   threadId: threadRef.threadId,
                   path: filePath,
                 },
-                onOpen: () => useRightPanelStore.getState().openFile(threadRef, filePath),
+                onOpen: () => openPanelPath(filePath),
                 workspaceMutationId,
               }
             : imageSource._tag === "Direct"

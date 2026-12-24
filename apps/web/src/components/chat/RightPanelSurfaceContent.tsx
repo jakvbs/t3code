@@ -211,6 +211,7 @@ function FilePanel(
   },
 ) {
   const { surface, files, threadRef, shown } = props;
+  const source = surface.kind === "file" ? surface.source : undefined;
   const attachment = surface.kind === "file" ? surface.attachment : undefined;
   // A panel nobody sees does not refetch on every workspace change; it catches up when shown.
   const [workspaceMutationId, setWorkspaceMutationId] = useState(props.workspaceMutationId);
@@ -220,10 +221,10 @@ function FilePanel(
   return (
     <FilePreviewPanel
       environmentId={props.environmentId}
-      cwd={files.workspaceRoot ?? ""}
+      cwd={source?.workspaceRoot ?? files.workspaceRoot ?? ""}
       projectName={files.projectName ?? ""}
       projectId={files.projectId}
-      threadRef={threadRef}
+      threadRef={source?.threadRef ?? threadRef}
       composerDraftTarget={props.composerDraftTarget}
       keybindings={props.keybindings}
       availableEditors={files.availableEditors}
@@ -233,7 +234,12 @@ function FilePanel(
       keptDocumentPaths={props.keptDocumentPaths}
       revealLine={surface.kind === "file" ? (surface.revealLine ?? null) : null}
       revealRequestId={surface.kind === "file" ? surface.revealRequestId : 0}
-      onOpenFile={files.onOpenFile}
+      onOpenFile={
+        source
+          ? (path, mode) =>
+              useRightPanelStore.getState().openFile(threadRef, path, undefined, mode, source)
+          : files.onOpenFile
+      }
       onAttachFile={files.onAttachFile}
       onNavigateFolder={(relativePath, folderTrail, keepSource) =>
         useRightPanelStore

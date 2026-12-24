@@ -16,7 +16,7 @@ import { lazyPanel } from "../../lib/lazyPanel";
 import { isElementOfAnyWindow, useOwnerWindow } from "../../lib/ownerWindow";
 import { FILE_PREVIEW_DIALOG_ID } from "../../lib/previewFocus";
 import { isMacPlatform } from "../../lib/utils";
-import { rightPanelHostRef, useRightPanelStore } from "../../rightPanelStore";
+import { type FilePreviewSource, rightPanelHostRef, useRightPanelStore } from "../../rightPanelStore";
 import { appAtomRegistry } from "../../rpc/atomRegistry";
 import {
   closeThreadOverlay,
@@ -35,6 +35,7 @@ import {
 const FilePreviewPanel = lazyPanel(() => import("./FilePreviewPanel"));
 
 const filePreviewDialogAtom = makeThreadOverlayAtom<{
+  readonly source: FilePreviewSource | undefined;
   readonly relativePath: string;
   readonly line: number | undefined;
   readonly revealRequestId: number;
@@ -93,6 +94,7 @@ export function openFileLinkFromChat(
   threadRef: ScopedThreadRef,
   relativePath: string,
   line: number | undefined,
+  source?: FilePreviewSource,
 ): void {
   const panels = useRightPanelStore.getState();
   if (
@@ -100,7 +102,7 @@ export function openFileLinkFromChat(
     relativePath === "." ||
     /[\\/]$/.test(relativePath)
   ) {
-    panels.openFile(threadRef, relativePath, line);
+    panels.openFile(threadRef, relativePath, line, undefined, source);
     return;
   }
   // A side chat's links open over the thread whose panel holds it.
@@ -109,7 +111,7 @@ export function openFileLinkFromChat(
   panels.markUserAction(hostRef);
   appAtomRegistry.set(filePreviewDialogAtom, {
     threadKey: scopedThreadKey(hostRef),
-    value: { relativePath, line, revealRequestId: ++lastRevealRequestId },
+    value: { source, relativePath, line, revealRequestId: ++lastRevealRequestId },
   });
 }
 
@@ -164,9 +166,10 @@ export function FilePreviewDialogHost(props: {
   readonly onPendingChange: (relativePath: string, pending: boolean) => void;
   readonly workspaceMutationId: string | null;
 }) {
-  const { threadRef, workspaceRoot, projectName } = props;
-  const threadKey = scopedThreadKey(threadRef);
+  const threadKey = scopedThreadKey(props.threadRef);
   const file = useThreadOverlay(filePreviewDialogAtom, threadKey);
+  const { threadRef, workspaceRoot } = file?.source ?? props;
+  const { projectName } = props;
   const open = file !== null && workspaceRoot !== undefined && projectName !== null;
   const doc = useOwnerWindow().document;
   const [opener, setOpener] = useState(() => readOpener(doc));
@@ -176,7 +179,9 @@ export function FilePreviewDialogHost(props: {
     if (open) setOpener(readOpener(doc));
   }
   const openPanelFile = (relativePath: string, line?: number) => {
-    useRightPanelStore.getState().openFile(threadRef, relativePath, line);
+    useRightPanelStore
+      .getState()
+      .openFile(props.threadRef, relativePath, line, undefined, file?.source);
   };
   const openInPanel = (relativePath: string, line: number | undefined) => {
     // The panel remembers its own Markdown view; keep the one being read.
@@ -202,7 +207,7 @@ export function FilePreviewDialogHost(props: {
         if (eventDetails.reason === "escape-key" && eventDetails.event.defaultPrevented && inSearch)
           return eventDetails.cancel();
         // A link clicked in the dialog may still be looking up its file; it must not reopen this.
-        useRightPanelStore.getState().markUserAction(threadRef);
+        useRightPanelStore.getState().markUserAction(props.threadRef);
         closeThreadOverlay(filePreviewDialogAtom);
       }}
     >
@@ -247,7 +252,9 @@ export function FilePreviewDialogHost(props: {
                   onSettleReveal={(relativePath, revealRequestId) =>
                     settleDialogFileReveal(threadKey, relativePath, revealRequestId)
                   }
-                  onOpenFile={(path) => openFileLinkFromChat(threadRef, path, undefined)}
+                  onOpenFile={(path) =>
+                    openFileLinkFromChat(props.threadRef, path, undefined, file.source)
+                  }
                   onNavigateFolder={(path) => openPanelFile(path || ".")}
                   folderTrail={undefined}
                   onPendingChange={props.onPendingChange}
