@@ -17,6 +17,8 @@ import time
 MAX_BYTES = 128 * 1024
 MAX_JOBS = 512
 MAX_CHUNKS = 256
+WRITER_GRACE = 1.25
+WRITE_IDLE = 2.0
 SCOPE = re.compile(r"/t3code-(codex|pi|claude|acp|opencode)-owner([0-9a-f]{32})-[0-9a-f]{8}\.scope/job\.([a-zA-Z0-9_:.-]{1,140})\.[A-Za-z0-9]{12}$")
 
 
@@ -107,7 +109,7 @@ def forward(chunk):
         # Wait for the consumer or command exit. A consumer waiting for us
         # before reading a full pipe must not hold the supervisor forever.
         _, writable, _ = select.select([3], [1], [])
-        if not writable and not select.select([], [1], [], 0.5)[1]:
+        if not writable and not select.select([], [1], [], WRITE_IDLE)[1]:
             return len(data)
         data = data[os.write(1, data[:select.PIPE_BUF]):]
     return 0
@@ -176,16 +178,22 @@ def main():
     poll = select.poll()
     poll.register(0, select.POLLIN)
     poll.register(3, select.POLLIN)
-    remaining = None
+    remaining = deadline = None
     forwarding = True
     batch = bytearray()
     while True:
         if remaining is None:
-            events = dict(poll.poll())
+            timeout = None if deadline is None else max(0, (deadline - time.monotonic()) * 1000)
+            events = dict(poll.poll(timeout))
             if 3 in events:
-                # After the leader exits, drain exactly the bytes already committed.
-                # Descendants may keep writing or hold both pipes open indefinitely.
+                # Process substitutions may still be filtering the command's output.
+                poll.unregister(3)
+                deadline = time.monotonic() + WRITER_GRACE
+            if deadline is not None and time.monotonic() >= deadline:
+                # Bound continuous writers but finish bytes already in the pipe.
                 remaining = int.from_bytes(fcntl.ioctl(0, termios.FIONREAD, bytes(4)), sys.byteorder)
+            elif 0 not in events:
+                continue
         chunk = os.read(0, 16384 if remaining is None else min(remaining, 16384))
         if remaining is not None:
             remaining -= len(chunk)
@@ -198,10 +206,10 @@ def main():
             continue
         if forwarding and (drained or final):
             os.close(1)
-            if not missed:
-                os.write(3, b"O" if sys.argv[1] == "stdout" else b"E")
-            # A surviving writer keeps its reader for logging only.
             final = final or dict(poll.poll(0)).get(0) == select.POLLHUP
+            if not missed:
+                ack = b"O" if sys.argv[1] == "stdout" else b"E"
+                os.write(3, ack if final else ack.lower())
             dropped = missed or int(not final)
 
         if messages is not None:
@@ -212,10 +220,11 @@ def main():
         if drained:
             # Release the supervisor only after switching to log-only mode.
             libc.prctl(1, 0, 0, 0, 0)  # Clear PR_SET_PDEATHSIG for background writers.
-            poll.unregister(3)
+            if deadline is None:  # The consumer stalled inside forward() before poll saw exit.
+                poll.unregister(3)
             os.close(3)
             forwarding = False
-            remaining = None
+            remaining = deadline = None
 
 
 if __name__ == "__main__":

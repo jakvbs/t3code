@@ -18,7 +18,7 @@
 #endif
 
 // Bash 5 loadable builtin ABI (builtins.h). The guest ships Bash without headers.
-extern pid_t dollar_dollar_pid;
+extern pid_t dollar_dollar_pid, shell_pgrp;
 extern void set_ppid(void);
 
 static int wait_for_command(pid_t pid, const sigset_t *signals) {
@@ -32,8 +32,27 @@ static int wait_for_command(pid_t pid, const sigset_t *signals) {
             _exit(125);
         }
         int sig = sigwaitinfo(signals, NULL);
-        if (sig > 0 && sig != SIGCHLD) kill(pid, sig);
+        if (sig > 0 && sig != SIGCHLD) kill(-pid, sig);
     }
+}
+
+// SIGKILL to the provider's group cannot be forwarded. Keep a member of
+// the command group alive until the supervisor releases it explicitly. EOF
+// instead means that the supervisor died, so kill this group, including us.
+static void guard_group(pid_t command, int control) {
+    if (setpgid(0, command) || dup2(control, 0) < 0 || close_range(1, ~0U, 0))
+        _exit(125);
+    if (write(0, "R", 1) != 1) _exit(125);
+    char released;
+    if (TEMP_FAILURE_RETRY(read(0, &released, 1)) != 1 || released != 'D') kill(0, SIGKILL);
+    _exit(0);
+}
+
+static void foreground(pid_t from, pid_t to) {
+    int tty = open("/dev/tty", O_RDWR | O_NOCTTY | O_CLOEXEC);
+    if (tty < 0) return;
+    if (tcgetpgrp(tty) == from) tcsetpgrp(tty, to);
+    close(tty);
 }
 
 static long milliseconds(void) {
@@ -44,8 +63,9 @@ static long milliseconds(void) {
 
 // A tap acknowledges only after closing the delivered stream. Wait briefly
 // for log flush too, but a stuck logger cannot invalidate a delivery receipt.
-static int delivered(int pending) {
-    long deadline = milliseconds() + 1500;
+static int delivered(int pending, int status) {
+    long deadline = milliseconds() + 4000;
+    int open_writer = 0;
     struct pollfd control = { .fd = 3, .events = POLLIN };
     shutdown(3, SHUT_WR);
     while (1) {
@@ -55,8 +75,16 @@ static int delivered(int pending) {
         if (ready < 0 && errno == EINTR) continue;
         char ack;
         if (ready <= 0 || recv(3, &ack, 1, MSG_DONTWAIT) != 1) break;
-        if (ack == 'O') pending &= ~1;
-        if (ack == 'E') pending &= ~2;
+        if (ack == 'o' || ack == 'e') open_writer = 1;
+        if (ack == 'O' || ack == 'o') pending &= ~1;
+        if (ack == 'E' || ack == 'e') pending &= ~2;
+    }
+    struct pollfd err = { .fd = 2, .events = POLLOUT };
+    if ((pending || open_writer) && poll(&err, 1, 0) > 0 && (err.revents & POLLOUT)) {
+        dprintf(2, "\nT3: Command %s %d. %s Check side effects before retrying.\n",
+                WIFSIGNALED(status) ? "received signal" : "exited",
+                WIFSIGNALED(status) ? WTERMSIG(status) : WEXITSTATUS(status),
+                pending ? "Output delivery incomplete." : "Output still open. Check Jobs for later output.");
     }
     return !pending;
 }
@@ -89,6 +117,8 @@ static int supervise(void *args) {
         done[0] = fd;
     }
 
+    int group[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, group)) return 1;
     sigprocmask(SIG_BLOCK, &signals, &previous);
     pid_t owner = getpid();
     pid_t command = fork();
@@ -96,6 +126,10 @@ static int supervise(void *args) {
     if (!command) {
         prctl(PR_SET_PDEATHSIG, SIGKILL);
         if (getppid() != owner) _exit(125);
+        close(group[1]);
+        char ready;
+        if (TEMP_FAILURE_RETRY(read(group[0], &ready, 1)) != 1 || ready != 'R') _exit(125);
+        close(group[0]);
         close(done[0]);
         close(done[1]);
         for (int i = 0; i < 2; i++) {
@@ -105,7 +139,7 @@ static int supervise(void *args) {
             close(pipes[i][1]);
         }
         if (merged && dup2(1, 2) < 0) _exit(125);
-        dollar_dollar_pid = getpid();
+        shell_pgrp = dollar_dollar_pid = getpid();
         set_ppid();
         sigprocmask(SIG_SETMASK, &previous, NULL);
         return 0;
@@ -113,6 +147,14 @@ static int supervise(void *args) {
 
     prctl(PR_SET_NAME, "t3-log");
     signal(SIGCHLD, SIG_DFL);
+    sigaddset(&signals, SIGTTOU);
+    sigprocmask(SIG_BLOCK, &signals, NULL);
+    if (setpgid(command, command)) _exit(125);
+    foreground(getpgrp(), command);
+    pid_t guard = fork();
+    if (guard < 0) _exit(125);
+    if (!guard) guard_group(command, group[1]);
+    close(group[1]);
     for (int i = 0; i < 2; i++) {
         if (pipes[i][0] < 0) continue;
         pid_t tap = fork();
@@ -135,14 +177,17 @@ static int supervise(void *args) {
         }
     }
 
-    if (dup2(done[1], 3) < 0) _exit(125);
-    if (close_range(4, ~0U, 0)) _exit(125);
+    if (dup2(done[1], 3) < 0 || dup2(group[0], 4) < 0) _exit(125);
+    if (close_range(5, ~0U, 0)) _exit(125);
     close(0);
     close(1);
-    close(2);
+    if (group[0] == 2 || done[1] == 2) close(2);  // Never send diagnostics over a control socket.
     int status = wait_for_command(command, &signals);
+    foreground(command, getpgrp());
     signal(SIGCHLD, SIG_IGN);
-    int complete = delivered(capture[0] | (capture[1] << 1));
+    int complete = delivered(capture[0] | (capture[1] << 1), status);
+    send(4, "D", 1, MSG_NOSIGNAL);
+    close(4);
     close(3);
     if (WIFSIGNALED(status)) {
         int sig = WTERMSIG(status);

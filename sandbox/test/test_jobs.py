@@ -131,12 +131,101 @@ class Jobs(unittest.TestCase):
                         stdout=sp.PIPE, stderr=sp.PIPE) as p:
             os.close(read)
             try:
-                self.assertEqual(p.communicate(timeout=3), (b"done", b"err"))
+                out, err = p.communicate(timeout=6)
+                self.assertEqual(out, b"done")
+                self.assertTrue(err.startswith(b"err"))
+                self.assertIn(b"still open", err)
             finally:
                 os.close(write)
             self.assertEqual(p.returncode, 0)
         with sqlite3.connect(self.db) as db:
             self.assertGreater(db.execute("SELECT dropped FROM jobs").fetchone()[0], 0)
+
+    def test_delayed_writers(self):
+        # Delay the producers themselves. Inspect the result immediately at exit.
+        script = "printf filtered > >(sleep .1; cat); (sleep .3; printf late >&2) &"
+        with self.shell(script, stdout=sp.PIPE, stderr=sp.PIPE) as p:
+            self.assertEqual(p.communicate(timeout=6), (b"filtered", b"late"))
+            self.assertEqual(p.returncode, 0)
+        with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+            with self.shell(script, provider="claude", wrapper=True, stdout=out, stderr=err) as p:
+                self.assertEqual(p.wait(6), 0)
+                self.assertEqual((os.pread(out.fileno(), 100, 0), os.pread(err.fileno(), 100, 0)),
+                                 (b"filtered", b"late"))
+
+    def test_slow_consumer(self):
+        # A provider pauses after the job finishes, with a full output pipe.
+        with self.shell("head -c 8192 /dev/zero", stdout=sp.PIPE, stderr=sp.PIPE, pipesize=4096) as p:
+            self.assertTrue(select.select([p.stdout], [], [], 3)[0])
+            select.select([], [], [], 1.1)
+            out, err = p.communicate(timeout=5)
+            self.assertEqual((len(out), err, p.returncode), (8192, b"", 0))
+
+    def test_command_is_group_leader(self):
+        script = "trap 'printf handled' TERM; kill -TERM -- -$$; printf done"
+        with self.shell(script, start_new_session=True, stdout=sp.PIPE, stderr=sp.PIPE) as p:
+            self.assertEqual(p.communicate(timeout=5), (b"handleddone", b""))
+            self.assertEqual(p.returncode, 0)
+
+    def test_group_signal_once(self):
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            # One response per signal. A duplicated signal leaves extra bytes at EOF.
+            script = ("exec python3 -c 'import os, signal; "
+                      f'signal.signal({int(sig)}, lambda *_: os.write(1, b"s")); '
+                      'os.write(1, b"x"); os.read(0, 1)\'')
+            with self.subTest(sig=sig), self.shell(script, start_new_session=True, stdin=sp.PIPE,
+                                                    stdout=sp.PIPE, stderr=sp.PIPE, bufsize=0) as p:
+                try:
+                    self.assertTrue(select.select([p.stdout], [], [], 3)[0])
+                    self.assertEqual(p.stdout.read(1), b"x")
+                    for _ in range(5):
+                        os.killpg(p.pid, sig)
+                        self.assertTrue(select.select([p.stdout], [], [], 3)[0])
+                        self.assertEqual(p.stdout.read(1), b"s")
+                    self.assertEqual(p.communicate(b"q", timeout=5), (b"", b""))
+                    self.assertEqual(p.returncode, 0)
+                finally:
+                    if p.poll() is None:
+                        os.killpg(p.pid, signal.SIGKILL)
+
+    def test_group_kill_releases_grandchild(self):
+        # The child holds a separate fd so tap shutdown cannot masquerade as exit.
+        read, write = os.pipe()
+        self.addCleanup(os.close, read)
+        script = f"(printf x >&{write}; read -r line) <&0 & wait"
+        with self.shell(script, pass_fds=(write,), start_new_session=True,
+                        stdin=sp.PIPE, stdout=sp.PIPE, stderr=sp.PIPE) as p:
+            os.close(write)
+            try:
+                self.assertTrue(select.select([read], [], [], 3)[0])
+                self.assertEqual(os.read(read, 1), b"x")
+                os.killpg(p.pid, signal.SIGKILL)
+                self.assertEqual(p.wait(3), -signal.SIGKILL)
+                self.assertTrue(select.select([read], [], [], 3)[0])
+                self.assertEqual(os.read(read, 1), b"")
+            finally:
+                p.stdin.close()
+
+    def test_foreground_terminal(self):
+        import fcntl
+        import termios
+
+        master, slave = os.openpty()
+        self.addCleanup(os.close, master)
+        self.addCleanup(os.close, slave)
+
+        def controlling_terminal():
+            os.setsid()
+            fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+
+        script = 'read -r line; [[ -t 1 && ! -t 2 ]] && printf "%s" "$line" >&2'
+        with self.shell(script, stdin=slave, stdout=slave, stderr=sp.PIPE, preexec_fn=controlling_terminal) as p:
+            os.write(master, b"key\n")
+            try:
+                self.assertEqual(p.communicate(timeout=5), (None, b"key"))
+            finally:
+                if p.poll() is None:
+                    p.kill()
 
     def test_shared_description_preserves_order(self):
         with tempfile.TemporaryFile() as out:
@@ -157,7 +246,9 @@ class Jobs(unittest.TestCase):
             for ending, status in (("exit 0", 125), ("exit 27", 27), ("kill -TERM $$", -signal.SIGTERM)):
                 with self.subTest(ending=ending), self.shell(
                         f"printf x; printf err >&2; {ending}", stdout=full, stderr=sp.PIPE) as p:
-                    self.assertEqual(p.communicate(timeout=5), (None, b"err"))
+                    _, err = p.communicate(timeout=6)
+                    self.assertTrue(err.startswith(b"err"))
+                    self.assertIn(b"delivery incomplete", err)
                     self.assertEqual(p.returncode, status)
         (self.root / "capture.py").unlink()
         with self.shell("printf x; exit 0", stdout=sp.PIPE, stderr=sp.PIPE) as p:
@@ -170,8 +261,10 @@ class Jobs(unittest.TestCase):
                        "    os.kill(os.getpid(), signal.SIGSTOP)\n" + tap.read_text())
         with self.shell("printf ok; printf lost >&2", stdout=sp.PIPE, stderr=sp.PIPE, start_new_session=True) as p:
             try:
-                self.assertEqual(p.wait(4), 125)
-                self.assertEqual(p.communicate(timeout=1), (b"ok", b""))
+                self.assertEqual(p.wait(6), 125)
+                out, err = p.communicate(timeout=1)
+                self.assertEqual(out, b"ok")
+                self.assertIn(b"delivery incomplete", err)
             except sp.TimeoutExpired:
                 # The pre-fix supervisor and its stopped tap both need releasing.
                 os.killpg(p.pid, signal.SIGKILL)
@@ -216,7 +309,9 @@ class Jobs(unittest.TestCase):
                 self.assertEqual(p.wait(5), 125)
             finally:
                 out, err = p.communicate(timeout=5)
-            self.assertEqual((out, err), (bytes(4096), b""))
+            self.assertEqual(out, bytes(4096))
+            self.assertIn(b"exited 0", err)
+            self.assertIn(b"incomplete", err)
         with sqlite3.connect(self.db) as db:
             self.assertGreater(db.execute("SELECT dropped FROM jobs").fetchone()[0], 0)
 
