@@ -128,6 +128,13 @@ async function request(url, path, method = "GET", headers = {}, body) {
   };
 }
 
+const navigation = {
+  "sec-fetch-site": "cross-site",
+  "sec-fetch-mode": "navigate",
+  "sec-fetch-dest": "document",
+};
+const link = { ...navigation, "sec-fetch-user": "?1" };
+
 const websocket = {
   connection: "Upgrade",
   upgrade: "websocket",
@@ -194,12 +201,16 @@ NodeTest.test(
   },
 );
 
-NodeTest.test("strict loopback forms and redirects stay in the preview", async (t) => {
+NodeTest.test("preview accepts link clicks, strict loopback forms and redirects", async (t) => {
   const target = await app(t, "a", "127.0.0.1");
   const edge = fixture(t, new Map([[a.owner, target]]));
   const url = new URL(output(await edge.handle(a, "open", target.port)));
   const page = await request(url, "/items/thing", "GET", { "sec-fetch-site": "none" });
   NodeAssert.equal(page.status, 200);
+  for (const site of ["cross-site", "same-site"]) {
+    const click = await request(url, "/items/thing", "GET", { ...link, "sec-fetch-site": site });
+    NodeAssert.equal(click.body, "a /items/thing");
+  }
   const form = await request(
     url,
     "/items/thing",
@@ -237,7 +248,7 @@ NodeTest.test("strict loopback forms and redirects stay in the preview", async (
 });
 
 NodeTest.test(
-  "wrong Host, cross-origin writes and WebSockets never start a guest connection",
+  "wrong Host and disallowed cross-origin requests never start a guest connection",
   async (t) => {
     const edge = fixture(t, new Map([[a.owner, { port: 5173 }]]));
     for (const port of [0, -1, 65536, 5737, "5173", 1.5])
@@ -245,17 +256,26 @@ NodeTest.test(
     NodeAssert.notEqual((await edge.handle({ ...a, owner: "bad" }, "open", 5173)).code, 0);
     const url = new URL(output(await edge.handle(a, "open", 5173)));
     for (const [method, headers] of [
-      ["GET", { host: "localhost:" + url.port }],
+      ["GET", { ...link, host: "localhost:" + url.port }],
       ["GET", { host: "127.0.0.1:5173" }],
       ["GET", { origin: "http://127.0.0.1:5173" }],
+      ["GET", { ...link, origin: "http://127.0.0.1:5173" }],
       ["GET", { "sec-fetch-site": "cross-site" }],
+      [
+        "GET",
+        { "sec-fetch-site": "same-site", "sec-fetch-mode": "no-cors", "sec-fetch-dest": "image" },
+      ],
+      ["GET", navigation],
+      ["GET", { ...link, "sec-fetch-dest": "iframe" }],
+      ["GET", { ...link, "sec-fetch-mode": "cors" }],
+      ["HEAD", link],
       ["POST", {}],
       ["POST", { origin: "http://127.0.0.1:5173" }],
       ["POST", { origin: "http://other.localhost:" + url.port }],
-      ["POST", { origin: url.origin, "sec-fetch-site": "cross-site" }],
+      ["POST", { ...link, origin: url.origin }],
       ["GET", websocket],
       ["GET", { ...websocket, origin: "null" }],
-      ["GET", { ...websocket, origin: url.origin, "sec-fetch-site": "same-site" }],
+      ["GET", { ...websocket, ...link, origin: url.origin, "sec-fetch-site": "same-site" }],
     ])
       NodeAssert.equal((await request(url, "/", method, headers)).status, 403);
     const duplicate = NodeNet.connect(Number(url.port), "127.0.0.1");

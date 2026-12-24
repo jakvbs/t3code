@@ -15,10 +15,19 @@ function allowed(req, route, upgrade) {
     req.headersDistinct.host?.length !== 1 ||
     h.host !== route.host ||
     !/^\/(?!\/)[!-~]*$/.test(req.url) ||
-    (h.origin !== undefined && h.origin !== route.origin) ||
-    (site !== undefined && site !== "same-origin" && !(read && site === "none"))
+    (h.origin !== undefined && h.origin !== route.origin)
   )
     return false;
+  if (site !== undefined && site !== "same-origin" && !(read && site === "none")) {
+    return (
+      !upgrade &&
+      req.method === "GET" &&
+      (site === "cross-site" || site === "same-site") &&
+      h["sec-fetch-mode"] === "navigate" &&
+      h["sec-fetch-dest"] === "document" &&
+      h["sec-fetch-user"] === "?1"
+    );
+  }
   if (
     upgrade &&
     (req.method !== "GET" ||
