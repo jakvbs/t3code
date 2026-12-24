@@ -1,3 +1,4 @@
+import { singleStationProject } from "../../../../../packages/client-runtime/src/state/stationMobile";
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import * as Dialog from "../../components/ui/Dialog";
 import {
@@ -107,7 +108,7 @@ export function takeNewTaskPromptLink(
   pendingLink = search;
   return updateLinkedRoute(state, NEW_TASK_ROUTES, (linked) => ({
     ...linked,
-    params: withoutPromptLinkParams(linked.params),
+    params: { ...withoutPromptLinkParams(linked.params), fromPromptLink: true },
   }));
 }
 
@@ -409,6 +410,15 @@ async function resolveLink(linkSearch: string) {
     }
   }
 
+  const station = singleStationProject(
+    appAtomRegistry.get(workspaceConnections.environmentsAtom),
+    appAtomRegistry.get(environmentServerConfigsAtom),
+    appAtomRegistry.get(environmentProjects.projectsAtom),
+  );
+  if (station && link.kind === "new") {
+    void openProjectDraft(station, request);
+    return;
+  }
   const repository = link.kind === "new" ? link.repository : link.pullRequest.repository;
   if (repository === null) {
     void openScratchDraft(request);

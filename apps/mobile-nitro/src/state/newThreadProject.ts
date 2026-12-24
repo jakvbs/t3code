@@ -1,4 +1,8 @@
 import {
+  sessionProjectId,
+  stationProject,
+} from "../../../../packages/client-runtime/src/state/stationMobile.ts";
+import {
   projectHasReadyProvider,
   resolveNewThreadProject,
 } from "@t3tools/client-runtime/state/new-thread-project";
@@ -22,11 +26,14 @@ import { environmentProjects, environmentThreadShells } from "./threads.ts";
 /** Where a new thread opens when the user named `project` but not a machine. */
 export function readNewThreadProject(project: EnvironmentProject): EnvironmentProject {
   const configs = appAtomRegistry.get(environmentServerConfigsAtom);
+  const projects = appAtomRegistry.get(environmentProjects.projectsAtom);
+  const station = stationProject(configs.get(project.environmentId), project, projects);
+  if (station) return station;
   const connectedIds = appAtomRegistry.get(connectedEnvironmentIdsAtom);
   const operateScopes = appAtomRegistry.get(environmentOperateScopesAtom);
   return resolveNewThreadProject({
     project,
-    projects: appAtomRegistry.get(environmentProjects.projectsAtom),
+    projects,
     settings: {
       sidebarProjectGroupingMode: readPreferences().projectGroupingMode,
       sidebarProjectGroupingOverrides: {},
@@ -75,10 +82,13 @@ export function readNewChatSeed(seed: NewChatSeed): NewChatSeed {
       connectedIds.includes(id),
     ) ??
     null;
-  const scratchRoot =
+  const config =
     environmentId === null
       ? undefined
-      : appAtomRegistry.get(environmentServerConfigsAtom).get(environmentId)?.scratchWorkspaceRoot;
+      : appAtomRegistry.get(environmentServerConfigsAtom).get(environmentId);
+  const rootId = sessionProjectId(config);
+  if (rootId) return { environmentId, projectId: rootId };
+  const scratchRoot = config?.scratchWorkspaceRoot;
   const project =
     projects.find(
       (entry) => entry.environmentId === seed.environmentId && entry.id === seed.projectId,

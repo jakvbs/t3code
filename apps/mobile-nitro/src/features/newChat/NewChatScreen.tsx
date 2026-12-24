@@ -170,6 +170,8 @@ function NewChatContent(props: { readonly draft: NewChatDraft }) {
     scratchOffered,
     scratchReady,
     isScratchDraft,
+    isStation,
+    canChooseWorkspace,
     fallbackProject,
     project,
     projectLabel,
@@ -180,18 +182,19 @@ function NewChatContent(props: { readonly draft: NewChatDraft }) {
   const clone = useAtomValue(projectCloneAtom(environmentId, project?.id ?? null));
   const cloning = clone !== null && clone !== "pending" && clone.phase !== "done";
   const environmentReady = environmentId !== null && readEnvironmentReady(environmentId);
-  const gitMenu = useDraftGitMenu(isScratchDraft ? null : project, navigation);
+  const gitMenu = useDraftGitMenu(canChooseWorkspace ? project : null, navigation);
   const screenFocused = useIsFocused();
   // The model chip and picker read the draft's project for its default model. A pushed picker may
   // be choosing No project, so the fallback waits until this screen is focused again.
   useEffect(() => {
-    if (draft.projectId === null && fallbackProject !== null && screenFocused && !openingScratch) {
+    if (!screenFocused || openingScratch || fallbackProject === null) return;
+    if (draft.projectId === null || (isStation && draft.projectId !== fallbackProject.id)) {
       updateNewChat({
         environmentId: fallbackProject.environmentId,
         projectId: fallbackProject.id,
       });
     }
-  }, [draft.projectId, fallbackProject, screenFocused, openingScratch]);
+  }, [draft.projectId, isStation, fallbackProject, screenFocused, openingScratch]);
 
   const projectId = project?.id;
   const draftKey = `${environmentId}:${draft.threadId}`;
@@ -212,12 +215,24 @@ function NewChatContent(props: { readonly draft: NewChatDraft }) {
     // An emptied draft leaves Unsent, so removed attachments do not return on relaunch.
     if (!hasContent) forgetNewChatTarget(draftKey);
     else if (environmentId !== null && projectId !== undefined) {
-      setNewChatTarget({ ...draft, environmentId, projectId }, { ...settings, attachments });
+      const target = isStation
+        ? {
+            threadId: draft.threadId,
+            environmentId,
+            projectId,
+            workspaceMode: "local" as const,
+            baseBranch: null,
+            repositories: null,
+            startFromOrigin: false,
+          }
+        : { ...draft, environmentId, projectId };
+      setNewChatTarget(target, { ...settings, attachments });
     }
   }, [
     draft,
     draftKey,
     draftReady,
+    isStation,
     environmentId,
     projectId,
     submitting,
@@ -228,7 +243,7 @@ function NewChatContent(props: { readonly draft: NewChatDraft }) {
 
   // Also while the first read is in flight: its answer may predate the repository.
   const awaitsRepositoryChoice =
-    !isScratchDraft &&
+    canChooseWorkspace &&
     (project?.trackedFolders?.length ?? 0) > 0 &&
     (context.repositoryChoices === null || context.repositoryChoices.length === 0);
   const offersNoRepositoryChoice =
@@ -324,7 +339,7 @@ function NewChatContent(props: { readonly draft: NewChatDraft }) {
     if (submitting) return m(msg("Starting the thread…"));
     if (cloning) return m(msg("Wait for the project clone to finish."));
     const ready = environmentId !== null && readEnvironmentReady(environmentId);
-    if (ready && branchesResult._tag === "Initial" && project !== null && !isScratchDraft)
+    if (ready && branchesResult._tag === "Initial" && project !== null && canChooseWorkspace)
       return m(msg("Still reading the project's branches."));
     setSubmitting(true);
     // An incoming share waits for this, so it never lands on the thread being sent.
@@ -335,7 +350,7 @@ function NewChatContent(props: { readonly draft: NewChatDraft }) {
         attachments,
         mentions,
         currentBranch,
-        isGitRepo: isScratchDraft ? false : branchList === null && !ready ? null : isGitRepo,
+        isGitRepo: !canChooseWorkspace ? false : branchList === null && !ready ? null : isGitRepo,
         tracksGitRepositories: context.tracksGitRepositories,
       });
       if (result.failure !== null) {
@@ -442,7 +457,9 @@ function NewChatContent(props: { readonly draft: NewChatDraft }) {
 
   const contextControls = (
     <View layout={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
-      <InlineControl icon="folder" label={contextProjectLabel} onPress={chooseProject} chevron />
+      {isStation ? null : (
+        <InlineControl icon="folder" label={contextProjectLabel} onPress={chooseProject} chevron />
+      )}
       <InlineControl
         icon={machineIcon}
         label={environmentLabel}
@@ -501,7 +518,7 @@ function NewChatContent(props: { readonly draft: NewChatDraft }) {
       // The composer stacks this 6pt above the bar; apps/mobile leaves 4.
       <View layout={{ paddingLeft: 7, paddingRight: 7, marginBottom: -2 }}>
         {editing ? contextControls : null}
-        {isScratchDraft ? null : workspaceControls}
+        {canChooseWorkspace ? workspaceControls : null}
       </View>
     );
   const headingText = { fontSize: 24, fontWeight: "medium", color: theme.foreground } as const;
@@ -541,6 +558,13 @@ function NewChatContent(props: { readonly draft: NewChatDraft }) {
           <Text fontSize={17} color={theme.secondary} numberOfLines={0}>
             {m(msg("Connect an environment in Settings to start a thread."))}
           </Text>
+        ) : isStation && project === null ? (
+          <View layout={{ alignItems: "center", gap: 8 }}>
+            <Text fontSize={17} color={theme.secondary}>
+              {m(msg("This project is not loaded yet."))}
+            </Text>
+            {environmentControl}
+          </View>
         ) : project === null ? (
           projects.length > 0 ? (
             <View layout={{ alignItems: "center", gap: 16 }}>
@@ -589,16 +613,18 @@ function NewChatContent(props: { readonly draft: NewChatDraft }) {
               </View>
             </View>
           )
-        ) : editing ? null : isScratchDraft ? (
+        ) : editing ? null : isStation || isScratchDraft ? (
           <View layout={{ alignItems: "center", gap: 8 }}>
             <Text {...headingText}>{m(msg("What should we work on?"))}</Text>
             <View layout={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
-              <InlineControl
-                icon="folder"
-                label={m(msg("No project"))}
-                onPress={chooseProject}
-                chevron
-              />
+              {isStation ? null : (
+                <InlineControl
+                  icon="folder"
+                  label={m(msg("No project"))}
+                  onPress={chooseProject}
+                  chevron
+                />
+              )}
               {environmentControl}
             </View>
           </View>

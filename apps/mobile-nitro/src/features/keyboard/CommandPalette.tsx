@@ -1,3 +1,4 @@
+import { sessionProjectId } from "../../../../../packages/client-runtime/src/state/stationMobile.ts";
 import { canShareWithGuest } from "@t3tools/client-runtime/state/guest-share";
 import { threadRuntimeCanArchive } from "@t3tools/client-runtime/state/models";
 import { threadCanChangeProject } from "@t3tools/client-runtime/state/peerLinks";
@@ -305,6 +306,7 @@ function OpenCommandPaletteContent() {
   const now = useAtomValue(openedAtAtom);
   const activeRoute = useAtomValue(activeNavigationRouteAtom);
   const presentationById = useAtomValue(environmentPresentations.presentationsAtom);
+  const serverConfigs = useAtomValue(environmentPresentations.serverConfigsAtom);
   // The items and results derive from this; a new array would filter them again on every key press.
   const presentations = useMemo(() => [...presentationById.values()], [presentationById]);
   const projects = useAtomValue(environmentProjects.projectsAtom);
@@ -543,7 +545,7 @@ function OpenCommandPaletteContent() {
       ? (projectByKey.get(scopedKey(activeThread.environmentId, activeThread.projectId)) ?? null)
       : null;
 
-    if (activeProject) {
+    if (activeProject && !sessionProjectId(serverConfigs.get(activeProject.environmentId))) {
       actions.unshift({
         key: "newThread",
         kind: "action",
@@ -602,7 +604,10 @@ function OpenCommandPaletteContent() {
     }
 
     const projectItems: CommandPaletteItem[] = sortProjectsByGroupOrder(projects, projectOrder)
-      .filter((project) => project.archivedAt == null)
+      .filter(
+        (project) =>
+          project.archivedAt == null && !sessionProjectId(serverConfigs.get(project.environmentId)),
+      )
       .map((project) => {
         const pathTerm = projectSearchPathTerm(project.workspaceRoot);
         return {
@@ -673,6 +678,7 @@ function OpenCommandPaletteContent() {
     presentations.length,
     projectOrder,
     projects,
+    serverConfigs,
     threads,
     includeSideChats,
     triageEnvironmentId,

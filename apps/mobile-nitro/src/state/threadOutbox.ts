@@ -1,3 +1,4 @@
+import { stationWorkspace } from "../../../../packages/client-runtime/src/state/stationMobile.ts";
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import { scopedThreadKey } from "@t3tools/client-runtime/environment";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
@@ -38,7 +39,7 @@ import { unsentAttachmentsAtom, uploadAttachmentsForSend } from "./composerAttac
 import { environmentShell } from "./environments.ts";
 import { alert } from "../ui/uikit.ts";
 import { appAtomRegistry } from "./registry.ts";
-import { environmentSession, sessionHasScope } from "./server.ts";
+import { environmentSession, serverEnvironment, sessionHasScope } from "./server.ts";
 import { workspaceConnections } from "./threadList.ts";
 import {
   environmentThreadShells,
@@ -123,6 +124,7 @@ const environmentReadyAtom = Atom.family((environmentId: EnvironmentId) =>
         shellStatus: get(environmentShell.statusAtom(environmentId)),
         environmentConnected: connected,
       }) === "send" &&
+      get(serverEnvironment.configValueAtom(environmentId)) !== null &&
       sessionHasScope(
         get(environmentSession.sessionStateAtom(environmentId)),
         AuthOrchestrationOperateScope,
@@ -361,7 +363,13 @@ async function deliver(chat: QueuedNewChat) {
       else await fail(chat, uploaded.message);
       return;
     }
-    const workspace = await pullRequestWorkspace(chat, signal);
+    const config = appAtomRegistry.get(serverEnvironment.configValueAtom(chat.environmentId));
+    if (!config) {
+      scheduleRetry(chat);
+      return;
+    }
+    const station = stationWorkspace(config);
+    const workspace = station ?? (await pullRequestWorkspace(chat, signal));
     if (workspace === null || signal.aborted) return;
     const isWorktree = workspace.workspaceMode === "worktree";
     const result = await runAtomCommand(
@@ -386,7 +394,7 @@ async function deliver(chat: QueuedNewChat) {
           interactionMode: chat.interactionMode,
           bootstrap: {
             createThread: {
-              projectId: chat.projectId,
+              projectId: station?.projectId ?? chat.projectId,
               title: chat.title,
               modelSelection: chat.modelSelection,
               runtimeMode: chat.runtimeMode,

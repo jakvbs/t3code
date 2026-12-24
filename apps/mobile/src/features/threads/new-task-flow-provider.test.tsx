@@ -51,7 +51,7 @@ vi.mock("../../state/entities", () => ({
   useProjects: mocks.projects,
   useThreadShells: () => [],
   useEnvironmentServerConfig: () => mocks.serverConfig() ?? null,
-  useServerConfigs: () => new Map(),
+  useServerConfigs: () => new Map([["one", mocks.serverConfig()]]),
 }));
 vi.mock("../../state/vcs", () => ({
   vcsEnvironment: { status: mocks.status, listRefs: mocks.refs },
@@ -145,6 +145,7 @@ function setup() {
   (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
   vi.useFakeTimers();
   vi.clearAllMocks();
+  mocks.serverConfig.mockReset();
   mocks.appActive.clear();
   mocks.repositoryChoices.mockReturnValue({
     choices: [],
@@ -378,6 +379,29 @@ it.each(["new", "saved"])("blocks a %s draft after its project is removed", asyn
     text,
     creation: { projectId: originalProject.id },
   });
+});
+
+it("reopens a station draft at the session root even after its old project disappeared", async () => {
+  using screen = setup();
+  const root = screen.projects[1]!;
+  mocks.serverConfig.mockReturnValue({
+    sessionProjectId: root.id,
+    settings: DEFAULT_SERVER_SETTINGS,
+    providers: [],
+  });
+  const draftId = mocks.createDraft({ environmentId: root.environmentId, projectId: "removed" });
+  mocks.writeSettings(draftId, {
+    text: "Resume this",
+    workspaceSelection: { mode: "worktree", branch: "old", worktreePath: "/old" },
+  });
+  await screen.render(true, undefined, draftId);
+  expect(screen.current.selectedProject).toEqual(root);
+  expect(screen.current.prompt).toBe("Resume this");
+  expect(screen.current.canChooseWorkspace).toBe(false);
+  expect(screen.current.workspaceMode).toBe("local");
+  expect(screen.current.selectedBranchName).toBeNull();
+  expect(screen.current.workspaceCwd).toBe(root.workspaceRoot);
+  expect(mocks.refs).not.toHaveBeenCalled();
 });
 
 it("keeps the first line's indentation in a multiline first message", async () => {

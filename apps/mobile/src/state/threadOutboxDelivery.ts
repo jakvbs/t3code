@@ -1,3 +1,4 @@
+import { stationWorkspace } from "../../../../packages/client-runtime/src/state/stationMobile";
 import { sourceControlClients } from "@t3tools/client-runtime/source-control-clients";
 import { trimMessageText } from "@t3tools/shared/model";
 import { changeRequestTermKind } from "../lib/changeRequestTerm";
@@ -201,11 +202,11 @@ function findThread(
 function findCreationProject(
   projects: ReadonlyArray<EnvironmentProject>,
   message: QueuedThreadMessage,
+  creation: QueuedThreadCreation,
 ): EnvironmentProject | undefined {
   return projects.find(
     (candidate) =>
-      candidate.environmentId === message.environmentId &&
-      candidate.id === message.creation?.projectId,
+      candidate.environmentId === message.environmentId && candidate.id === creation.projectId,
   );
 }
 
@@ -1172,11 +1173,12 @@ export function createThreadOutboxDelivery(): {
       currentConfig.providers,
     );
     if (!hasAccess()) return;
-    let workspace = creation;
+    const station = stationWorkspace(currentConfig);
+    let workspace: QueuedThreadCreation = station ?? creation;
     const launched = launchedCreations.get(persistedMessage.messageId);
-    if (launched?.revision === deliveryRevision) {
+    if (!station && launched?.revision === deliveryRevision) {
       workspace = launched.workspace;
-    } else if (creation.pullRequestReference) {
+    } else if (!station && creation.pullRequestReference) {
       const checkout = yield* deliveryCommand(gitEnvironment.preparePullRequestThread, {
         environmentId: queuedMessage.environmentId,
         input: { cwd: projectCwd, reference: creation.pullRequestReference, mode: "worktree" },
@@ -1228,7 +1230,7 @@ export function createThreadOutboxDelivery(): {
       environmentId: queuedMessage.environmentId,
       input: buildProjectThreadStartTurnInput(
         {
-          projectId: creation.projectId,
+          projectId: workspace.projectId,
           projectCwd,
           threadId: queuedMessage.threadId,
           commandId: queuedMessage.commandId,
@@ -1334,12 +1336,13 @@ export function createThreadOutboxDelivery(): {
       return { _tag: "Wait" };
     }
 
-    const creation = nextQueuedMessage.creation;
     const environment = connectedEnvironments.find(
       (candidate) => candidate.environmentId === nextQueuedMessage.environmentId,
     );
     const shellStatus = shellStatuses.get(nextQueuedMessage.environmentId) ?? "empty";
     const serverConfig = serverConfigs.get(nextQueuedMessage.environmentId);
+    const station = nextQueuedMessage.creation && stationWorkspace(serverConfig);
+    const creation: QueuedThreadCreation | undefined = station ?? nextQueuedMessage.creation;
     let familyRead: ThreadFamilyRead | undefined;
     if (
       thread === undefined &&
@@ -1434,15 +1437,19 @@ export function createThreadOutboxDelivery(): {
     }
     const creationProjectCwd =
       creation !== undefined
-        ? (findCreationProject(projects, nextQueuedMessage)?.workspaceRoot ??
+        ? (findCreationProject(projects, nextQueuedMessage, creation)?.workspaceRoot ??
           creation.projectCwd ??
           null)
         : null;
     if (deliveryAction === "send" && creation !== undefined) {
-      if (!isQueuedThreadCreationSendable(nextQueuedMessage)) {
+      if (
+        !isQueuedThreadCreationSendable(
+          station ? { ...nextQueuedMessage, creation } : nextQueuedMessage,
+        )
+      ) {
         return { _tag: "Wait" };
       }
-      if (creationProjectCwd === null && shellStatus !== "live") {
+      if (creationProjectCwd === null && (station || shellStatus !== "live")) {
         return { _tag: "Wait" };
       }
     }

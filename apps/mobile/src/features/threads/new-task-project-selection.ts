@@ -247,12 +247,27 @@ export function newTaskDestination(options: {
   readonly projects: ReadonlyArray<EnvironmentProject>;
   readonly requestId: string;
   readonly useLastProject: boolean | undefined;
+  readonly enabledEnvironmentIds: ReadonlyArray<EnvironmentId>;
+  readonly currentEnvironmentId: string | undefined;
+  readonly sessionProjectId: (environmentId: EnvironmentId) => string | undefined;
   readonly currentProject: ProjectRef | undefined;
   readonly filteredProject: ProjectRef | undefined;
   readonly lastProject: ProjectRef | undefined;
   /** Moves the pick off a machine that cannot run a thread. */
   readonly onReadyMachine: (project: EnvironmentProject) => EnvironmentProject;
 }) {
+  const preferred =
+    options.currentEnvironmentId ??
+    (options.useLastProject === false
+      ? undefined
+      : (options.filteredProject?.environmentId ?? options.lastProject?.environmentId));
+  const target =
+    options.enabledEnvironmentIds.find((id) => id === preferred) ??
+    (options.enabledEnvironmentIds.length === 1 ? options.enabledEnvironmentIds[0] : undefined);
+  const rootId = target && options.sessionProjectId(target);
+  if (target && rootId) {
+    return { draft: { requestId: options.requestId, environmentId: target, projectId: rootId } };
+  }
   const find = (ref: ProjectRef | undefined) =>
     ref &&
     options.projects.find(

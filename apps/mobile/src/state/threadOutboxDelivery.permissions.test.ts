@@ -61,6 +61,7 @@ const state = vi.hoisted(() => ({
     session: null,
   },
   config: {
+    sessionProjectId: undefined as ProjectId | undefined,
     shellThreadFamilies: false,
     providers: [{ instanceId: "codex", driver: "codex", models: [] }],
     environment: { capabilities: {} },
@@ -85,7 +86,13 @@ vi.mock("./session", async () => {
 });
 vi.mock("./projects", async () => {
   const { Atom } = await import("effect/reactivity");
-  return { environmentProjects: { projectsAtom: Atom.make([]) } };
+  return {
+    environmentProjects: {
+      projectsAtom: Atom.make([
+        { environmentId: "secondary", id: "station", workspaceRoot: "/home/user/.repos" },
+      ]),
+    },
+  };
 });
 vi.mock("./workspace", async () => {
   const { Atom } = await import("effect/reactivity");
@@ -265,6 +272,7 @@ beforeEach(() => {
   setOperateGrant("primary", true);
   setOperateGrant("secondary", false);
   state.draftText = "Keep this draft separate";
+  state.config.sessionProjectId = undefined;
   state.config.shellThreadFamilies = false;
   state.modelUnavailable.mockReset().mockReturnValue(false);
   state.familyMount.mockReset().mockReturnValue(() => {});
@@ -312,6 +320,23 @@ describe("queued PR checkout", () => {
     worktreePath: "/repo/.t3/worktrees/pr-123",
     isOnPullRequestHead: true,
   };
+
+  it("discards a queued checkout when the environment now owns the session workspace", async () => {
+    setOperateGrant("secondary", true);
+    await state.manager.enqueue(queuedPullRequest());
+    state.config.sessionProjectId = ProjectId.make("station");
+    state.checkout.mockResolvedValueOnce(AsyncResult.success(preparedCheckout));
+    await runDrain();
+    expect(state.checkout).not.toHaveBeenCalled();
+    const bootstrap = state.start.mock.calls[0]?.[0].input.bootstrap;
+    expect(bootstrap.createThread).toMatchObject({
+      projectId: "station",
+      branch: null,
+      worktreePath: null,
+    });
+    expect(bootstrap.prepareWorktree).toBeUndefined();
+    expect(remaining()).toEqual([]);
+  });
 
   it("waits for the provider's PR checkout and launches in that worktree", async () => {
     setOperateGrant("secondary", true);

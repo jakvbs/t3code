@@ -1,3 +1,4 @@
+import { sessionProjectId } from "../../../../../packages/client-runtime/src/state/stationMobile";
 import { useGT } from "gt-react-native";
 import { AndroidHomeFabLayout } from "../home/AndroidHomeFab";
 import {
@@ -66,6 +67,7 @@ import {
 import type { ThreadListFilters } from "../../persistence/mobile-preferences";
 import { appAtomRegistry } from "../../state/atom-registry";
 import { useProjects } from "../../state/entities";
+import { environmentServerConfigsAtom } from "../../state/server";
 import { readNewThreadProject } from "../../state/new-thread-project";
 import { environmentThreadShells } from "../../state/threads";
 import { withKnownPullRequestSummary } from "../../state/use-thread-pr";
@@ -655,7 +657,14 @@ function AdaptiveWorkspaceLayoutContent(
         .filter((environment) => environment.connectionState === "connected")
         .map((environment) => environment.environmentId),
     );
+    const configs = appAtomRegistry.get(environmentServerConfigsAtom);
     const destination = newTaskDestination({
+      enabledEnvironmentIds: environments
+        .filter((entry) => entry.isEnabled)
+        .map((entry) => entry.environmentId),
+      currentEnvironmentId:
+        environmentId ?? first(params?.draft?.environmentId) ?? listEnvironmentId ?? undefined,
+      sessionProjectId: (id) => sessionProjectId(configs.get(id)),
       projects,
       requestId: uuidv4(),
       useLastProject: saved?.useLastProjectForNewThreads,
@@ -672,7 +681,7 @@ function AdaptiveWorkspaceLayoutContent(
       onReadyMachine: readNewThreadProject,
     });
     // Without a project the draft would only push the picker over itself a frame later; open it directly.
-    if (destination.draft.projectId === undefined) {
+    if (!("projectId" in destination.draft)) {
       navigation.dispatch(CommonActions.navigate("NewTaskProject"));
       return;
     }

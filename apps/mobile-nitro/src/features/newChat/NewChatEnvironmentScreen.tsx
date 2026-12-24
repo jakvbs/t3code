@@ -1,3 +1,4 @@
+import { sessionProjectId } from "../../../../../packages/client-runtime/src/state/stationMobile.ts";
 import { MACHINE_SYMBOLS } from "@t3tools/client-runtime/machine-symbols";
 import { useAtomValue } from "@effect/atom-react";
 import { readRefExists } from "@t3tools/client-runtime/state/vcs";
@@ -11,6 +12,7 @@ import { Text, View } from "nitro-ui-renderer";
 import { useMessages } from "../../i18n/messages.ts";
 import { environmentCatalog, environmentPresentations } from "../../state/environments.ts";
 import { type NewChatDraft, newChatDraftAtom, updateNewChat } from "../../state/newChat.ts";
+import { serverEnvironment } from "../../state/server.ts";
 import { appAtomRegistry } from "../../state/registry.ts";
 import { vcsEnvironment } from "../../state/vcs.ts";
 import { Button } from "../../ui/Button.tsx";
@@ -163,6 +165,19 @@ function EnvironmentPicker(props: { readonly draft: NewChatDraft }) {
   );
   const select = (chosen: EnvironmentId) => {
     if (chosen !== environmentId) {
+      const rootId = sessionProjectId(
+        appAtomRegistry.get(serverEnvironment.configValueAtom(chosen)),
+      );
+      if (rootId) {
+        updateNewChat({
+          environmentId: chosen,
+          projectId: rootId,
+          baseBranch: null,
+          repositories: null,
+        });
+        navigation.goBack();
+        return;
+      }
       // The same project on the other machine, matched by title as apps/mobile falls back to.
       const match = allProjects.find(
         (entry) => entry.environmentId === chosen && entry.title === project?.title,

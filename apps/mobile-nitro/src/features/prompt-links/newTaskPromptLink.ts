@@ -1,3 +1,4 @@
+import { singleStationProject } from "../../../../../packages/client-runtime/src/state/stationMobile.ts";
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import {
   availableScratchWorkspaceRoot,
@@ -41,7 +42,11 @@ import { readNewThreadProject } from "../../state/newThreadProject.ts";
 import { projectEnvironment } from "../../state/projects.ts";
 import { appAtomRegistry } from "../../state/registry.ts";
 import { serverEnvironment } from "../../state/server.ts";
-import { workspaceConnections, workspaceStateAtom } from "../../state/threadList.ts";
+import {
+  environmentServerConfigsAtom,
+  workspaceConnections,
+  workspaceStateAtom,
+} from "../../state/threadList.ts";
 import {
   environmentProjects,
   environmentThreadShells,
@@ -354,6 +359,15 @@ function resolveLink(linkSearch: string, nav: NewTaskPromptLinkNavigation) {
     }
   }
 
+  const station = singleStationProject(
+    appAtomRegistry.get(workspaceConnections.environmentsAtom),
+    appAtomRegistry.get(environmentServerConfigsAtom),
+    appAtomRegistry.get(environmentProjects.projectsAtom),
+  );
+  if (station && link.kind === "new") {
+    void openProjectDraft(station, request);
+    return;
+  }
   const repository = link.kind === "new" ? link.repository : link.pullRequest.repository;
   if (repository === null) {
     void openScratchDraft(request);

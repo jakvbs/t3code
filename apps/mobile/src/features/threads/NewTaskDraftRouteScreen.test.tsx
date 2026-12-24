@@ -5,6 +5,7 @@ import * as AsyncResult from "effect/reactivity/AsyncResult";
 import { expect, it, vi } from "vite-plus/test";
 
 interface Snapshot {
+  readonly sessionProjectId?: string;
   readonly projects: ReadonlyArray<{
     readonly environmentId: string;
     readonly id: string;
@@ -82,9 +83,12 @@ vi.mock("../layout/AdaptiveWorkspaceLayout", () => ({
   useAdaptiveWorkspaceLayout: () => harness.layout,
 }));
 vi.mock("../../state/use-atom-command", () => ({ useAtomCommand: () => harness.checkout }));
-vi.mock("../../state/entities", () => ({ useProjects: () => useSnapshot().projects }));
+vi.mock("../../state/entities", () => ({
+  useProjects: () => useSnapshot().projects,
+  useEnvironmentServerConfig: () => ({ sessionProjectId: useSnapshot().sessionProjectId }),
+}));
 vi.mock("../../state/workspace", () => ({
-  useWorkspaceState: () => ({ state: useSnapshot().catalog }),
+  useWorkspaceState: () => ({ state: useSnapshot().catalog, environments: [] }),
 }));
 vi.mock("./use-environment-projects-loading", () => ({
   useEnvironmentProjectsLoading: () => false,
@@ -139,4 +143,38 @@ it("hands the draft screen the same project ref across re-renders", async () => 
   // A stable ref lets the compiled screen skip re-rendering the draft screen at all; an unstable
   // one re-renders it with a second ref.
   expect(new Set(harness.draftProjectRefs).size).toBe(1);
+});
+
+it("opens a station draft without checking out the old thread's branch", () => {
+  (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+  harness.checkout.mockReset();
+  harness.draftProjectRefs.length = 0;
+  harness.set({
+    projects: [project, { ...project, id: "root" }],
+    catalog: connected,
+    sessionProjectId: "root",
+  });
+  const draft = {
+    environmentId: "env-1",
+    projectId: "project-1",
+    branch: "old",
+    worktreePath: "/old",
+  };
+  harness.route = { key: "station-route", name: "Thread", params: { draft } };
+  const root = createRoot(document.createElement("div"));
+  using _root = { [Symbol.dispose]: () => act(() => root.unmount()) };
+  act(() =>
+    root.render(
+      <NewTaskDraftRouteScreen
+        route={{ key: "station-route", name: "Thread", params: draft } as never}
+      />,
+    ),
+  );
+  expect(harness.checkout).not.toHaveBeenCalled();
+  expect(harness.draftProjectRefs.at(-1)).toMatchObject({
+    environmentId: "env-1",
+    projectId: "root",
+    branch: null,
+    worktreePath: null,
+  });
 });

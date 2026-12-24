@@ -157,6 +157,7 @@ describe("newTaskDestination", () => {
     readonly useLastProject: boolean | undefined;
     readonly projects: ReadonlyArray<EnvironmentProject>;
     readonly current?: EnvironmentProject;
+    readonly station?: EnvironmentProject;
     readonly filtered?: EnvironmentProject;
     readonly last?: { readonly environmentId: string; readonly projectId: string };
   }) {
@@ -164,6 +165,10 @@ describe("newTaskDestination", () => {
       projects: options.projects,
       requestId: "request",
       useLastProject: options.useLastProject,
+      enabledEnvironmentIds: [...new Set(options.projects.map((project) => project.environmentId))],
+      currentEnvironmentId: options.current?.environmentId,
+      sessionProjectId: (id) =>
+        options.station?.environmentId === id ? options.station.id : undefined,
       currentProject: options.current && {
         environmentId: options.current.environmentId,
         projectId: options.current.id,
@@ -205,7 +210,34 @@ describe("newTaskDestination", () => {
     });
   });
 
-  it("always opens the picker when the preference is off", () => {
+  it("opens a station draft without a remembered project even with reuse off", () => {
+    const station = makeProject("root", "linux");
+    expect(
+      destination({
+        projects: [makeProject("old", "linux"), station],
+        station,
+        useLastProject: false,
+      }),
+    ).toEqual({
+      draft: { requestId: "request", environmentId: "linux", projectId: "root" },
+    });
+  });
+
+  it("keeps the active machine when the remembered project belongs to a station", () => {
+    const current = makeProject("a", "other");
+    const station = makeProject("root", "linux");
+    expect(
+      destination({
+        projects: [station, current],
+        station,
+        current,
+        useLastProject: true,
+        last: { environmentId: station.environmentId, projectId: station.id },
+      }),
+    ).toEqual({ draft: { requestId: "request", environmentId: "other", projectId: "a" } });
+  });
+
+  it("opens the picker on an ordinary machine when the preference is off", () => {
     const only = makeProject("only");
     expect(
       destination({

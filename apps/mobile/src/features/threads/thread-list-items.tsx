@@ -1,3 +1,4 @@
+import { sessionProjectId } from "../../../../../packages/client-runtime/src/state/stationMobile";
 import {
   threadGroupRowLayout,
   type ThreadGroupRow,
@@ -127,6 +128,7 @@ import { useThreadPr } from "../../state/use-thread-pr";
 import { useSwipeRowDormant } from "../home/swipe-row-activation";
 import { ThreadSwipeable, type ThreadSwipeAccessibility } from "../home/thread-swipe-actions";
 import { buildThreadTitleRegenerationMenuItems } from "./thread-title-regeneration-menu";
+import { environmentServerConfigsAtom } from "../../state/server";
 import { useCanMoveThreadWorkspace } from "./useThreadWorkspace";
 import { canTurnThreadIntoProject, turnThreadIntoProject } from "./turnThreadIntoProject";
 import {
@@ -1701,6 +1703,10 @@ export const ThreadListRow = memo(function ThreadListRow(props: {
   const handleRename = useCallback(() => onRenameThread(thread), [onRenameThread, thread]);
   const { canOperateThread, triageOnly, canShareWithGuest } = props;
   const canContinueElsewhere = props.canMoveThreads && threadCanStartHandoff(thread.handoff);
+  const isStation = useAtomValue(
+    environmentServerConfigsAtom,
+    (configs) => sessionProjectId(configs.get(thread.environmentId)) !== undefined,
+  );
   const canMoveWorkspace =
     useCanMoveThreadWorkspace(thread.environmentId) &&
     threadCanChangeProject(thread) &&
@@ -1981,7 +1987,7 @@ export const ThreadListRow = memo(function ThreadListRow(props: {
             } satisfies MenuAction,
           ]
         : []),
-      ...(thread.branch
+      ...(thread.branch && !isStation
         ? [
             {
               id: "new-thread-on-branch",
@@ -2087,6 +2093,7 @@ export const ThreadListRow = memo(function ThreadListRow(props: {
     canShareWithGuest,
     canContinueElsewhere,
     canMoveWorkspace,
+    isStation,
     canTurnIntoProject,
     groupMenuItems,
     onStartMultiSelect,

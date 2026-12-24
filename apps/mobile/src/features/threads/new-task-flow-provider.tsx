@@ -1,3 +1,4 @@
+import { sessionProjectId } from "../../../../../packages/client-runtime/src/state/stationMobile";
 import { ActiveNewTaskContext, ActiveNewTaskEnvironmentContext } from "../../state/active-new-task";
 import { orderPinnedEnvironmentsFirst } from "@t3tools/client-runtime/state/presentation";
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
@@ -274,6 +275,12 @@ export function NewTaskFlowProvider(
   // have it on the route. Both must keep checking their stamped project.
   const draftId = storedFlowState.draftKey ?? props.routeDraftId;
   const routeDraft = useComposerDraft(draftId ?? null);
+  const serverConfigs = useServerConfigs();
+  const resolveStamp = (stamp: Parameters<typeof resolveRouteDraft>[0]["stamp"]) => {
+    if (!stamp) return undefined;
+    const projectId = sessionProjectId(serverConfigs.get(stamp.environmentId));
+    return projectId ? { environmentId: stamp.environmentId, projectId } : stamp;
+  };
   // Readiness of the environment the route's draft is stamped to; another
   // environment's projects loading first says nothing about it.
   const stampedEnvironmentId = routeDraft.project?.environmentId ?? null;
@@ -287,7 +294,7 @@ export function NewTaskFlowProvider(
       flow,
       routeDraftId: draftId,
       draftsLoaded: loaded,
-      stamp,
+      stamp: resolveStamp(stamp),
       projects,
       stampedEnvironmentLoading,
     });
@@ -318,7 +325,7 @@ export function NewTaskFlowProvider(
     updateNewTaskFlowState(flowKey, { ...readFlow(), ...patch });
   // A draft's project stamp is the selection: picking a project writes it, and uploads and
   // the send read it, so the screen cannot show one project while the draft holds another.
-  const draftStamp = routeDraft.project;
+  const draftStamp = resolveStamp(routeDraft.project);
   const stampedProject =
     draftStamp === undefined
       ? undefined
@@ -342,14 +349,18 @@ export function NewTaskFlowProvider(
   // its removed one, has no project: the fallback could send it somewhere else.
   const routeDraftAwaitsProject =
     routeDraftResolution.kind === "pending" || routeDraftResolution.kind === "pickProject";
+  const rootId =
+    selectedEnvironmentId && sessionProjectId(serverConfigs.get(selectedEnvironmentId));
   const selectedProject = routeDraftAwaitsProject
     ? null
-    : (stampedProject ??
-      projectsForEnvironment.find(
-        (project) => scopedProjectKey(project.environmentId, project.id) === selectedProjectKey,
-      ) ??
-      projectsForEnvironment[0] ??
-      null);
+    : rootId
+      ? (projectsForEnvironment.find((project) => project.id === rootId) ?? null)
+      : (stampedProject ??
+        projectsForEnvironment.find(
+          (project) => scopedProjectKey(project.environmentId, project.id) === selectedProjectKey,
+        ) ??
+        projectsForEnvironment[0] ??
+        null);
 
   const linkedEnvironments = useLinkedEnvironments(selectedProject?.environmentId ?? null);
   const storedStickyModelSelection = useStickyComposerModelSelection();
@@ -365,7 +376,6 @@ export function NewTaskFlowProvider(
     if (openFlowProject !== null) retryFailedProjectFile();
   }, [openFlowProject]);
   const isScratchDraft = projectDefaults.isScratch;
-  const serverConfigs = useServerConfigs();
   const { connectedEnvironments } = useRemoteConnectionStatus();
   // A bound draft keeps its content while it waits for its project to be picked again.
   const selectedProjectDraftKey =
@@ -382,19 +392,20 @@ export function NewTaskFlowProvider(
   const selectedProjectDraft = useComposerDraft(selectedProjectDraftKey);
   const prompt = selectedProjectDraft.text;
   const attachments = selectedProjectDraft.attachments;
+  const gitProject = rootId ? null : selectedProject;
   const projectGitStatus = useEnvironmentQuery(
-    props.active !== false && selectedProject !== null && selectedProject.workspaceRoot !== ""
+    props.active !== false && gitProject !== null && gitProject.workspaceRoot !== ""
       ? vcsEnvironment.status({
-          environmentId: selectedProject.environmentId,
-          input: { cwd: selectedProject.workspaceRoot },
+          environmentId: gitProject.environmentId,
+          input: { cwd: gitProject.workspaceRoot },
         })
       : null,
   );
   const currentCheckoutBranchName = projectGitStatus.data?.refName ?? null;
   // The unfiltered ref list also provides repository capability while offline.
   const projectBranches = useBranches({
-    environmentId: selectedProject?.environmentId ?? null,
-    cwd: selectedProject?.workspaceRoot || null,
+    environmentId: gitProject?.environmentId ?? null,
+    cwd: gitProject?.workspaceRoot || null,
   });
   const knownIsGitRepo = projectGitStatus.data?.isRepo ?? projectBranches.data?.isRepo ?? null;
   const isGitRepo = knownIsGitRepo ?? true;
@@ -402,13 +413,15 @@ export function NewTaskFlowProvider(
     choices: worktreeRepositoryChoices,
     tracksGitRepositories,
     refresh: refreshWorktreeRepositoryChoices,
-  } = useWorktreeRepositoryChoices(props.active === false ? null : selectedProject);
+  } = useWorktreeRepositoryChoices(props.active === false ? null : gitProject);
   const projectSettings = projectDefaults.projectSettings;
-  const canChooseWorkspace = !isScratchDraft;
-  const defaultWorkspaceMode: WorkspaceMode = projectDefaults.defaultWorkspaceMode;
+  const canChooseWorkspace = !rootId && !isScratchDraft;
+  const defaultWorkspaceMode: WorkspaceMode = rootId
+    ? "local"
+    : projectDefaults.defaultWorkspaceMode;
   const branchState = usePaginatedBranches({
-    environmentId: selectedProject?.environmentId ?? null,
-    cwd: selectedProject?.workspaceRoot || null,
+    environmentId: gitProject?.environmentId ?? null,
+    cwd: gitProject?.workspaceRoot || null,
   });
   const branchesLoading = branchState.isPending && branchState.data === null;
   const allBranchRefs = branchState.refs;
@@ -451,7 +464,9 @@ export function NewTaskFlowProvider(
     messages,
   );
   const startFromOrigin =
-    isGitRepo && (draftStartFromOrigin ?? projectSettings.settings.newWorktreesStartFromOrigin);
+    !rootId &&
+    isGitRepo &&
+    (draftStartFromOrigin ?? projectSettings.settings.newWorktreesStartFromOrigin);
   const defaultRuntimeMode = projectSettings.settings.defaultRuntimeMode;
   const managedPolicy = selectedEnvironmentServerConfig?.managedPolicy;
   const runtimeMode = resolveNewThreadRuntimeMode(
@@ -615,6 +630,14 @@ export function NewTaskFlowProvider(
   };
 
   const selectEnvironment = (environmentId: EnvironmentId) => {
+    const sessionId = sessionProjectId(serverConfigs.get(environmentId));
+    if (sessionId) {
+      const session = projects.find(
+        (project) => project.environmentId === environmentId && project.id === sessionId,
+      );
+      if (session) setProject(session);
+      return;
+    }
     const match = resolveEnvironmentProjectMatch(
       projects.filter((project) => project.environmentId === environmentId),
       selectedProject,
@@ -669,7 +692,7 @@ export function NewTaskFlowProvider(
       setSwitchingToEnvironmentId(null);
       return true;
     }
-    if (!isScratchDraft) {
+    if (!isScratchDraft || sessionProjectId(serverConfigs.get(environmentId))) {
       selectEnvironment(environmentId);
       return true;
     }
@@ -792,7 +815,7 @@ export function NewTaskFlowProvider(
 
   const refreshBranches = branchState.refresh;
   const loadBranches = () => {
-    if (!selectedProject) {
+    if (!gitProject) {
       return;
     }
     setPendingConnectionError(null);
@@ -936,7 +959,11 @@ export function NewTaskFlowProvider(
       );
     };
     for (const project of projects) {
-      if (!hostsSelectedRepository(project)) {
+      if (
+        !rootId &&
+        !sessionProjectId(serverConfigs.get(project.environmentId)) &&
+        !hostsSelectedRepository(project)
+      ) {
         continue;
       }
       if (seen.has(project.environmentId)) {
@@ -995,7 +1022,9 @@ export function NewTaskFlowProvider(
     resolveWorkspaceSelection,
     startFromOrigin,
     draftKey: selectedProjectDraftKey,
-    pullRequestReference: selectedProjectDraft.workspaceSelection?.pullRequestReference,
+    pullRequestReference: rootId
+      ? undefined
+      : selectedProjectDraft.workspaceSelection?.pullRequestReference,
     prompt,
     attachments,
     submitting,

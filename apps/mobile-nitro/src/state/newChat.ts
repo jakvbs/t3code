@@ -1,3 +1,4 @@
+import { sessionProjectId } from "../../../../packages/client-runtime/src/state/stationMobile.ts";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 import { managedRuntimeModeDenial } from "@t3tools/client-runtime/contract-labels";
 import { deriveThreadTitleSeed } from "@t3tools/client-runtime/operations";
@@ -345,15 +346,17 @@ export async function startNewChat(input: {
   | { readonly failure: null; readonly queued: boolean }
 > {
   const { draft, text } = input;
-  if (draft.environmentId === null || draft.projectId === null) {
+  const environmentId = draft.environmentId;
+  const config = appAtomRegistry.get(serverEnvironment.configValueAtom(environmentId));
+  const rootId = sessionProjectId(config);
+  const projectId = rootId ?? draft.projectId;
+  if (environmentId === null || projectId === null) {
     return { failure: mNow(msg("Choose a project first.")) };
   }
-  const environmentId = draft.environmentId;
   const project = appAtomRegistry.get(
-    environmentProjects.projectAtom({ environmentId, projectId: draft.projectId }),
+    environmentProjects.projectAtom({ environmentId, projectId }),
   );
   if (project === null) return { failure: mNow(msg("This project is not loaded yet.")) };
-  const config = appAtomRegistry.get(serverEnvironment.configValueAtom(environmentId));
   const settings = appAtomRegistry.get(
     composerSettingsAtom({ environmentId, threadId: draft.threadId }),
   );
@@ -366,13 +369,17 @@ export async function startNewChat(input: {
     managedRuntimeModeDenial(config?.managedPolicy, settings.runtimeMode) === undefined
       ? settings.runtimeMode
       : defaultNewThreadRuntimeMode(config, project);
-  const canWorktree = input.isGitRepo !== false || input.tracksGitRepositories;
+  const canWorktree = !rootId && (input.isGitRepo !== false || input.tracksGitRepositories);
   const workspaceMode = canWorktree
     ? (draft.workspaceMode ?? defaultWorkspaceMode(config, project))
     : "local";
-  const branch =
-    workspaceMode === "worktree" ? (draft.baseBranch ?? input.currentBranch) : input.currentBranch;
+  const branch = rootId
+    ? null
+    : workspaceMode === "worktree"
+      ? (draft.baseBranch ?? input.currentBranch)
+      : input.currentBranch;
   const startFromOrigin =
+    !rootId &&
     input.isGitRepo !== false &&
     (draft.startFromOrigin ?? projectSettingsOf(config, project).newWorktreesStartFromOrigin);
   // Context chips added to the draft, such as the pull request it starts from.

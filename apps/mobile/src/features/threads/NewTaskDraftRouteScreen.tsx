@@ -1,3 +1,4 @@
+import { sessionProjectId } from "../../../../../packages/client-runtime/src/state/stationMobile";
 import * as Dialog from "../../components/ui/Dialog";
 import { errorDisplayMessage, gitCommandErrorDetail } from "@t3tools/client-runtime/errors";
 import {
@@ -20,7 +21,7 @@ import * as AsyncResult from "effect/reactivity/AsyncResult";
 import * as Atom from "effect/reactivity/Atom";
 import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { AppText as Text } from "../../components/ui/AppText";
-import { useProjects } from "../../state/entities";
+import { useEnvironmentServerConfig, useProjects } from "../../state/entities";
 import { appAtomRegistry } from "../../state/atom-registry";
 import { rootNavigationRef } from "../../lib/rootNavigation";
 import { threadSelectionDeferral } from "../layout/deferred-navigation";
@@ -104,15 +105,24 @@ export function NewTaskDraftRouteScreen({ route }: StaticScreenProps<NewTaskDraf
   const params = route.params ?? {};
   const draftId = Array.isArray(params.draftId) ? params.draftId[0] : params.draftId;
   const projects = useProjects();
-  const { state: catalogState } = useWorkspaceState();
+  const { state: catalogState, environments } = useWorkspaceState();
 
+  const explicitEnvironmentId = Array.isArray(params.environmentId)
+    ? params.environmentId[0]
+    : params.environmentId;
+  const enabled = environments.filter((entry) => entry.isEnabled);
+  const target = explicitEnvironmentId
+    ? EnvironmentId.make(explicitEnvironmentId)
+    : !draftId && enabled.length === 1
+      ? enabled[0]?.environmentId
+      : null;
+  const config = useEnvironmentServerConfig(target ?? null);
+  const rootId = sessionProjectId(config);
   const initialProjectRef = {
-    environmentId: Array.isArray(params.environmentId)
-      ? params.environmentId[0]
-      : params.environmentId,
-    projectId: Array.isArray(params.projectId) ? params.projectId[0] : params.projectId,
-    branch: params.branch,
-    worktreePath: params.worktreePath,
+    environmentId: rootId ? (target ?? undefined) : explicitEnvironmentId,
+    projectId: rootId ?? (Array.isArray(params.projectId) ? params.projectId[0] : params.projectId),
+    branch: rootId ? null : params.branch,
+    worktreePath: rootId ? null : params.worktreePath,
     cloning: (Array.isArray(params.cloning) ? params.cloning[0] : params.cloning) === "1",
   };
 
@@ -223,6 +233,15 @@ export function NewTaskDraftRouteScreen({ route }: StaticScreenProps<NewTaskDraf
   };
   const preparingBranch = checkoutPending || (needsPreparation && result?._tag !== "Success");
 
+  if (rootId && !project && !draftId) {
+    return (
+      <ThreadScreenFallback header={<AppBar title={gt`New thread`} onBack={goBack} />}>
+        <Text className="text-center text-foreground-muted">
+          <T>Loading projects from the saved environment.</T>
+        </Text>
+      </ThreadScreenFallback>
+    );
+  }
   return (
     <>
       {waitingForShareProject || preparingBranch ? (

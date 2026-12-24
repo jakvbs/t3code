@@ -1,3 +1,4 @@
+import { sessionProjectId } from "../../../../../packages/client-runtime/src/state/stationMobile";
 import { LegendList, type LegendListRef } from "@legendapp/list/react-native";
 import { useAtomValue } from "@effect/atom-react";
 import { uuidv4 } from "../../lib/uuid";
@@ -451,7 +452,7 @@ export function CommandPalette(props: {
     const activeProject = activeThread
       ? projectByKey.get(scopedProjectKey(activeThread.environmentId, activeThread.projectId))
       : null;
-    if (activeProject) {
+    if (activeProject && !sessionProjectId(serverConfigs.get(activeProject.environmentId))) {
       actions.unshift({
         key: "newThread",
         kind: "action",
@@ -530,7 +531,10 @@ export function CommandPalette(props: {
       }
     }
     const projectItems: CommandPaletteItem[] = sidebarOrderedProjects
-      .filter((project) => project.archivedAt == null)
+      .filter(
+        (project) =>
+          project.archivedAt == null && !sessionProjectId(serverConfigs.get(project.environmentId)),
+      )
       .map((project) => {
         const pathTerm = projectSearchPathTerm(project.workspaceRoot);
         return {
@@ -606,6 +610,7 @@ export function CommandPalette(props: {
     canMoveWorkspace,
     navigation,
     projects,
+    serverConfigs,
     sidebarOrderedProjects,
     runCommand,
     savedConnectionsById,

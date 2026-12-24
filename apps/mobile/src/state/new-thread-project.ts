@@ -1,3 +1,4 @@
+import { stationProject } from "../../../../packages/client-runtime/src/state/stationMobile";
 import {
   projectHasReadyProvider,
   resolveNewThreadProject,
@@ -15,10 +16,13 @@ import { readEnvironmentScope } from "./session";
 /** Where a new thread opens when the user named `project` but not a machine. */
 export function readNewThreadProject(project: EnvironmentProject): EnvironmentProject {
   const configs = appAtomRegistry.get(environmentServerConfigsAtom);
+  const projects = appAtomRegistry.get(environmentProjects.projectsAtom);
+  const station = stationProject(configs.get(project.environmentId), project, projects);
+  if (station) return station;
   const connectedIds = appAtomRegistry.get(connectedEnvironmentIdsAtom);
   return resolveNewThreadProject({
     project,
-    projects: appAtomRegistry.get(environmentProjects.projectsAtom),
+    projects,
     settings: readMobileProjectGroupingSettings(),
     hasReadyProvider: ({ environmentId, id }) =>
       projectHasReadyProvider(

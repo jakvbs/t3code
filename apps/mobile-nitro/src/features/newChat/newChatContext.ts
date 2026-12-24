@@ -1,3 +1,4 @@
+import { sessionProjectId } from "../../../../../packages/client-runtime/src/state/stationMobile.ts";
 import { useAtomValue } from "@effect/atom-react";
 import { buildHomeProjectScopes } from "@t3tools/client-runtime/state/home-project-scopes";
 import { isScratchProject } from "@t3tools/client-runtime/state/projects";
@@ -126,7 +127,13 @@ export function useNewChatContext(draft: NewChatDraft) {
     draft.projectId === null || (hasSavedProject && draft.environmentId !== environmentId)
       ? null
       : (environmentAllProjects.find((entry) => entry.id === draft.projectId) ?? null);
-  const project = explicitProject ?? (hasSavedProject ? null : fallbackProject);
+  const rootId = sessionProjectId(config);
+  const isStation = rootId !== undefined;
+  const project = isStation
+    ? hasSavedProject && draft.environmentId !== environmentId
+      ? null
+      : (environmentAllProjects.find((entry) => entry.id === rootId) ?? null)
+    : (explicitProject ?? (hasSavedProject ? null : fallbackProject));
   const isScratchDraft =
     project !== null && isScratchProject(project, config?.scratchWorkspaceRoot);
   // The project's name as the thread list groups it (its repository), like apps/mobile's heading.
@@ -149,8 +156,9 @@ export function useNewChatContext(draft: NewChatDraft) {
   const scratchOffered = (config?.scratchWorkspaceRoot ?? null) !== null;
   const scratchReady = scratchOffered && target?.connected === true;
 
+  const canChooseWorkspace = !isStation && !isScratchDraft;
   const branchesResult = useAtomValue(
-    environmentId !== null && project !== null && !isScratchDraft && project.workspaceRoot !== ""
+    environmentId !== null && project !== null && canChooseWorkspace && project.workspaceRoot !== ""
       ? vcsEnvironment.listRefs({
           environmentId,
           input: { cwd: project.workspaceRoot, limit: 100 },
@@ -163,14 +171,14 @@ export function useNewChatContext(draft: NewChatDraft) {
     branchList?.refs.find((branch) => !branch.isRemote && branch.current)?.name ?? null;
   // The default may only exist as origin/<default>, so remote refs count too.
   const defaultBranch = branchList?.refs.find((branch) => branch.isDefault)?.name ?? null;
-  const repositories = useWorktreeRepositoryChoices(isScratchDraft ? null : project);
+  const repositories = useWorktreeRepositoryChoices(canChooseWorkspace ? project : null);
   // A non-Git project folder can still start a worktree of each tracked repository.
-  const canWorktree = !isScratchDraft && (isGitRepo || repositories.tracksGitRepositories);
+  const canWorktree = canChooseWorkspace && (isGitRepo || repositories.tracksGitRepositories);
   const workspaceMode = canWorktree
     ? (draft.workspaceMode ?? defaultWorkspaceMode(config, project))
     : "local";
   // A new worktree starts from the default branch, as apps/mobile's fillNewTaskWorkspaceBranch.
-  const baseBranch = draft.baseBranch ?? defaultBranch ?? currentBranch;
+  const baseBranch = isStation ? null : (draft.baseBranch ?? defaultBranch ?? currentBranch);
   const startFromOrigin =
     isGitRepo &&
     (draft.startFromOrigin ?? projectSettingsOf(config, project).newWorktreesStartFromOrigin);
@@ -189,7 +197,9 @@ export function useNewChatContext(draft: NewChatDraft) {
     scratchOffered,
     scratchReady,
     isScratchDraft,
-    fallbackProject,
+    isStation,
+    canChooseWorkspace,
+    fallbackProject: isStation ? project : fallbackProject,
     project,
     projectLabel,
     branchesResult,

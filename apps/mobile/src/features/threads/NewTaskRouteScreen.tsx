@@ -1,3 +1,4 @@
+import { singleStationProject } from "../../../../../packages/client-runtime/src/state/stationMobile";
 import { isDraftThreadRoute } from "./thread-route-state";
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import { msg, T, useGT, useMessages, plural, part } from "gt-react-native";
@@ -53,6 +54,7 @@ import {
 import { useSelectWorkspaceDetail } from "../layout/workspace/useSelectWorkspaceDetail";
 
 type NewTaskRouteParams = {
+  readonly fromPromptLink?: boolean;
   readonly incomingShareId?: string | string[];
   /** An existing draft whose project is gone; the chosen project takes it over. */
   readonly draftId?: string | string[];
@@ -176,7 +178,7 @@ export function NewTaskRouteScreen({ route }: StaticScreenProps<NewTaskRoutePara
   const projects = useProjects();
   const [searchText, setSearchText] = useState("");
   const { projectScopes, selectedEnvironmentId, setProject } = useNewTaskFlow();
-  const { state: catalogState } = useWorkspaceState();
+  const { state: catalogState, environments } = useWorkspaceState();
   const navigation = useNavigation();
   const selectDetail = useSelectWorkspaceDetail();
   const isFocused = useIsFocused();
@@ -213,6 +215,23 @@ export function NewTaskRouteScreen({ route }: StaticScreenProps<NewTaskRoutePara
   const screenTitle = incomingShare ? gt`Start a task` : gt`Choose project`;
   const projectEmptyState = deriveProjectEmptyState(catalogState, m);
   const serverConfigs = useServerConfigs();
+  const station = singleStationProject(environments, serverConfigs, projects);
+  const autoOpen =
+    station && !route.params?.fromPromptLink && !routeDraftId && !incomingShare?.destination;
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- the launcher shortcut opens /new before the machine's config and project arrive
+  useEffect(() => {
+    if (!isFocused || !autoOpen || !station) return;
+    selectDetail({
+      name: "Thread",
+      params: {
+        draft: {
+          environmentId: station.environmentId,
+          projectId: station.id,
+          incomingShareId: routeShareId,
+        },
+      },
+    });
+  }, [autoOpen, isFocused, routeShareId, selectDetail, station]);
   const listScopes = pickableProjectGroups(projectScopes).filter(
     (scope) =>
       !scope.projects.every((project) =>
@@ -369,6 +388,7 @@ export function NewTaskRouteScreen({ route }: StaticScreenProps<NewTaskRoutePara
     });
   }, [incomingShare, isFocused, reservedDestinationProject, selectDetail]);
 
+  if (autoOpen) return null;
   return (
     <View collapsable={false} className="flex-1 bg-sheet">
       <NewTaskHeader

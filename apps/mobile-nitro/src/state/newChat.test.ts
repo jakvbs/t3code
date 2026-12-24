@@ -68,7 +68,12 @@ vi.mock("./preferences.ts", () => ({
   readPreferences: () => ({ useLastProjectForNewThreads: false, lastThreadProject: null }),
   savePreferences: async () => {},
 }));
-vi.mock("./server.ts", () => ({ serverEnvironment: { configValueAtom: () => Atom.make(null) } }));
+vi.mock("./server.ts", () => ({
+  serverEnvironment: {
+    configValueAtom: (id: string) =>
+      Atom.make(id === "station" ? { sessionProjectId: "root" } : null),
+  },
+}));
 vi.mock("./threadOutbox.ts", () => ({
   enqueueNewChat,
   pendingTasksAtom: Atom.make([]),
@@ -85,8 +90,8 @@ vi.mock("./threads.ts", () => ({
       ? unsentSettings
       : Atom.make({ modelSelection: { instanceId: "codex", model: "gpt-5" } }),
   environmentProjects: {
-    projectAtom: () =>
-      Atom.make({ id: "project", title: "Project", workspaceRoot: "/repo", scripts: [] }),
+    projectAtom: ({ projectId }: { projectId: string }) =>
+      Atom.make({ id: projectId, title: "Project", workspaceRoot: "/" + projectId, scripts: [] }),
   },
 }));
 
@@ -173,6 +178,26 @@ it("reopens only the unsent draft and leaves its content on its environment when
   ]);
   drafts.setComposerDraftText("env:unsent", " ");
   expect(pending()).toEqual([]);
+});
+
+it("queues a station draft at its root without the remembered worktree or PR", async () => {
+  beginNewChatFromPullRequest({
+    environmentId: EnvironmentId.make("station"),
+    projectId: ProjectId.make("project"),
+    pullRequestReference,
+  });
+  updateNewChat({ baseBranch: "release", repositories: ["repo"], startFromOrigin: true });
+  await send();
+  const chat = enqueueNewChat.mock.calls[0]?.[0];
+  expect(chat).toMatchObject({
+    projectId: "root",
+    projectCwd: "/root",
+    workspaceMode: "local",
+    branch: null,
+    startFromOrigin: false,
+  });
+  expect(chat?.pullRequestReference).toBeUndefined();
+  expect(chat?.repositories).toBeUndefined();
 });
 
 it("starts a pull request chat switched to the current checkout without the pull request", async () => {
