@@ -84,17 +84,20 @@ def inspect(name):
     local = git(repo, "rev-parse", "--verify", "HEAD^{commit}")
     branch = current_branch(repo)
     url = origin(repo)
-    result = dict(branch=branch, url=url, local=local, commit=local, status="no-upstream")
-    if not branch or not url:
-        return result
+    result = dict(branch=branch, url=url, local=local)
+    if not branch:
+        return dict(result, status="no-upstream", commit=local)
     remote = git(repo, "config", "--local", "--get", f"branch.{branch}.remote", optional=True)
     merge = git(repo, "config", "--local", "--get", f"branch.{branch}.merge", optional=True)
     if remote != "origin" or merge != "refs/heads/" + branch:
-        return result
+        return dict(result, status="no-upstream", commit=local)
+    # A configured upstream must never implicitly select the owner's unpublished HEAD.
+    if not url:
+        return dict(result, status="unavailable")
     result["status"], tip = resolve(repo, url, branch)
     if tip:
         ahead, behind = map(int, git(repo, "rev-list", "--left-right", "--count", local + "..." + tip).split())
-        result.update(remote=tip, ahead=ahead, behind=behind)
+        result.update(remote=tip, ahead=ahead, behind=behind, cached=result["status"] not in FRESH)
         result["commit"] = tip
     return result
 
@@ -128,7 +131,7 @@ async def _check_remote(name, previous):
         info["checked"] = int(time.time())
         if info["status"] in FRESH:
             info["verifiedAt"] = info["checked"]
-        elif info["status"] == "offline-cache":
+        elif info.get("remote"):
             last = latest.get(name, {})
             info["verifiedAt"] = (last.get("verifiedAt") if all(
                 last.get(k) == info[k] for k in ("url", "branch", "remote")) else None)

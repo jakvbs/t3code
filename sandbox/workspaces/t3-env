@@ -156,14 +156,20 @@ def check_push():
     push = upstream.git(repo, "remote", "get-url", "--push", "--all", "origin", network=True)
     if push != fetch or fetch != upstream.origin_url(repo):
         raise SystemExit("Fetch and push destinations differ or are rewritten")
-    status, tip = upstream.resolve(repo, url, branch)
+    previous = upstream.git(repo, "show-ref", "--verify", "--hash", "refs/remotes/origin/" + branch,
+                            optional=True)
+    status, tip = upstream.resolve(repo, url, branch, timeout=120)
     if status == "missing-branch":
         raise SystemExit("Branch missing on origin")
     if status not in upstream.FRESH:
         raise SystemExit(f"Cannot verify the remote branch ({status}). A fresh check is required.")
     print(f"origin/{branch} {status} {tip}", file=sys.stderr)
+    if status == "rewritten":
+        print(f"History changed from {previous} to {tip}. Review removed commits before pushing. "
+              "A merge can restore discarded history.", file=sys.stderr)
     if upstream.git(repo, "merge-base", "--is-ancestor", tip, "HEAD", optional=True) is None:
-        raise SystemExit(f"Remote changes missing from HEAD. Review git log HEAD..{tip} before pushing.")
+        raise SystemExit(f"Remote changes missing from HEAD. Review git log --left-right HEAD...{tip} "
+                         "and check for rewritten history before merging or pushing.")
     print(shlex.join(["git", "push", "origin", ref + ":" + ref]))
 
 

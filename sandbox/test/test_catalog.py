@@ -180,7 +180,9 @@ class LinuxCatalog(unittest.TestCase):
         self.assertEqual((self.project / "code").read_text(), "dirty")
         self.assertEqual(git(self.project, "tag"), "keep")
         self.assertFalse((self.project / ".git/FETCH_HEAD").exists())
-        self.assertIn("rewritten", self.check_push(image, "Remote changes"))
+        warning = self.check_push(image, "Remote changes")
+        for marker in ("rewritten", self.base, new, "merge"):
+            self.assertIn(marker, warning)
         self.assertEqual(git(image, "rev-parse", "origin/main"), new)
         fresh = shutil.copytree(image, self.root / "fresh")
         catalog.snapshot("sample", fresh, info, seeded=True)
@@ -211,15 +213,78 @@ class LinuxCatalog(unittest.TestCase):
             self.check_push(self.project, "offline-cache")
             git(self.project, "update-ref", "-d", "refs/remotes/origin/main")
             info = catalog.inspect("sample")
-            self.assertEqual((info["status"], info["commit"]), ("unavailable", local))
+            self.assertEqual(info["status"], "unavailable")
+            self.assertNotIn("commit", info)
 
         # Local refusal after a successful download must not be reported as a transport loss.
         git(self.project, "update-ref", "refs/remotes/origin/main", cached)
         git(self.project, "config", "core.filesRefLockTimeout", "0")
         (self.project / ".git/refs/remotes/origin/main.lock").touch()
         info = catalog.inspect("sample")
-        self.assertEqual((info["status"], info["commit"]), ("unavailable", local))
+        self.assertEqual((info["status"], info["commit"]), ("verified", new))
+        self.assertEqual(git(self.project, "rev-parse", "HEAD"), local)
         self.assertEqual(git(self.project, "rev-parse", "origin/main"), cached)
+
+    def test_concurrent_fetch_cannot_select_an_unpublished_head(self):
+        bare = self.upstream()
+        catalog.inspect("sample")
+        local = commit(self.project, "private")
+        writer = self.root / "writer"
+        git(self.root, "clone", "-q", bare.as_uri(), writer)
+        new = commit(writer, "published")
+        git(writer, "push", "-q", "origin", "main")
+        tracking = "refs/remotes/origin/main"
+        run = t3_upstream.git
+        other = commit(self.project, "unrelated")
+        git(self.project, "reset", "--soft", local)
+
+        for concurrent in (new, other):
+            git(self.project, "update-ref", tracking, self.base)
+
+            def race(repo, *args, **kwargs):
+                if "update-ref" in args:
+                    git(repo, "update-ref", tracking, concurrent)
+                return run(repo, *args, **kwargs)
+
+            with self.subTest(concurrent=concurrent), patch.object(t3_upstream, "git", race):
+                info = catalog.inspect("sample")
+                self.assertEqual((info["status"], info.get("commit")), ("verified", new))
+                self.assertEqual(git(self.project, "rev-parse", tracking), concurrent)
+                self.assertEqual(git(self.project, "rev-parse", "HEAD"), local)
+
+        git(self.project, "update-ref", tracking, new)
+        git(self.project, "config", "url.https://example.org/.insteadOf", "https://github.com/")
+        info = catalog.inspect("sample")
+        self.assertEqual(info.get("commit"), new)
+        self.assertNotIn(info["status"], t3_upstream.FRESH)
+        self.check_push(self.project, "destinations differ")
+
+    def test_shared_network_budget_and_longer_explicit_push_check(self):
+        bare = self.upstream()
+        writer = self.root / "writer"
+        git(self.root, "clone", "-q", bare.as_uri(), writer)
+        run = t3_upstream.git
+        elapsed = 0
+
+        def delayed(repo, *args, **kwargs):
+            nonlocal elapsed
+            if "--exit-code" in args or "fetch" in args:
+                delay = 4 if "--exit-code" in args else duration
+                elapsed += delay
+                if kwargs.get("deadline", 0) < elapsed:
+                    raise sp.TimeoutExpired("git", delay)
+            return run(repo, *args, **kwargs)
+
+        for duration in (4, 45):
+            new = commit(writer, f"remote {duration}")
+            git(writer, "push", "-q", "origin", "main")
+            with patch.object(t3_upstream, "git", delayed), patch.object(
+                    t3_upstream, "monotonic", lambda: elapsed):
+                if duration == 4:
+                    self.assertEqual(catalog.inspect("sample")["commit"], new)
+                else:
+                    self.assertEqual(catalog.inspect("sample")["status"], "offline-cache")
+                    self.assertIn(new, self.check_push(self.project, "Remote changes"))
 
     def test_missing_branch_is_not_an_offline_cache_hit(self):
         bare = self.upstream()
@@ -227,8 +292,8 @@ class LinuxCatalog(unittest.TestCase):
         local = commit(self.project, "local")
         git(bare, "update-ref", "-d", "refs/heads/main")
         info = catalog.inspect("sample")
-        self.assertEqual((info["status"], info["commit"]), ("missing-branch", local))
-        self.assertNotIn("remote", info)
+        self.assertEqual((info["status"], info["commit"]), ("missing-branch", self.base))
+        self.assertEqual(git(self.project, "rev-parse", "HEAD"), local)
         self.check_push(self.project, "Branch missing")
         self.assertEqual(git(self.project, "rev-parse", "origin/main"), self.base)
 
@@ -268,7 +333,8 @@ class LinuxCatalog(unittest.TestCase):
                 self.assertEqual((cached["checked"], cached["verifiedAt"]), (101, 100))
                 git(self.project, "update-ref", "-d", "refs/remotes/origin/main")
                 unavailable = await catalog.refresh("sample")
-                self.assertEqual((unavailable["status"], unavailable["commit"]), ("unavailable", advanced))
+                self.assertEqual(unavailable["status"], "unavailable")
+                self.assertNotIn("commit", unavailable)
                 self.check_push(self.project, "unavailable")
 
         asyncio.run(exercise())
