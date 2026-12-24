@@ -1,6 +1,7 @@
 #!/usr/bin/python3 -I
 """Start a private development service or explicitly share a local resource."""
 import argparse
+import base64
 import fcntl
 import hashlib
 import secrets
@@ -17,6 +18,7 @@ import time
 DATA = Path("/var/lib/t3-data")
 PG = Path("/usr/lib/postgresql/16/bin")
 RUN = Path("/run/t3-session")
+BRIDGE = "/run/t3-bridge/bridge.sock"
 USER = "jakub"
 
 
@@ -29,6 +31,32 @@ def request(**payload):
     if "error" in reply:
         raise SystemExit(reply["error"])
     return reply
+
+
+def edge(args):
+    payload = {"op": "edge", "action": "list"}
+    if not args.list:
+        port = args.close if args.close is not None else args.port
+        if not 1 <= port <= 65535:
+            raise SystemExit("Expected a port from 1 to 65535")
+        payload.update(action="close" if args.close is not None else "open", port=port)
+    try:
+        with socket.socket(socket.AF_UNIX) as control:
+            control.settimeout(15)
+            control.connect(BRIDGE)
+            control.sendall(json.dumps(payload).encode() + b"\n")
+            with control.makefile("rb") as stream:
+                reply = json.loads(stream.readline(65536))
+        if type(reply["code"]) is not int or not 0 <= reply["code"] <= 255:
+            raise ValueError()
+        if reply.get("error"):
+            print(reply["error"], file=sys.stderr)
+        if "out" in reply:
+            sys.stdout.write(base64.b64decode(reply["out"], validate=True).decode())
+        if reply["code"]:
+            raise SystemExit(reply["code"])
+    except (OSError, ValueError, TypeError, KeyError):
+        raise SystemExit("Preview unavailable. Check the T3 session and bridge.") from None
 
 
 def run(*args, **kwargs):
@@ -321,6 +349,12 @@ def main():
     commands.add_parser("repos").add_argument("--status", action="store_true")
     commands.add_parser("check-push", help="Fetch and check the same branch on origin without pushing")
     commands.add_parser("open").add_argument("name")
+    preview = commands.add_parser("edge", allow_abbrev=False,
+                                  help="Preview a running session web app on Mac loopback")
+    operation = preview.add_mutually_exclusive_group(required=True)
+    operation.add_argument("port", nargs="?", type=int, metavar="PORT", help="Open a preview")
+    operation.add_argument("--list", action="store_true", help="List this session's previews")
+    operation.add_argument("--close", type=int, metavar="PORT", help="Close a preview")
     commands.add_parser("share").add_argument("port", type=int)
     connect = commands.add_parser("connect")
     connect.add_argument("code")
@@ -332,6 +366,8 @@ def main():
     if args.action == "info":
         print((RUN / "context.json").read_text())
         return
+    if args.action == "edge":
+        return edge(args)
     if args.action == "check-push":
         return check_push()
     if args.action == "publish":
