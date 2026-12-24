@@ -1,4 +1,4 @@
-import { sessionProjectId } from "../../../../packages/client-runtime/src/state/stationMobile.ts";
+import { sessionProjectId } from "@t3tools/client-runtime/state/station";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 import { managedRuntimeModeDenial } from "@t3tools/client-runtime/contract-labels";
 import { deriveThreadTitleSeed } from "@t3tools/client-runtime/operations";

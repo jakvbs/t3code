@@ -1,7 +1,4 @@
-import {
-  sessionProjectId,
-  stationProject,
-} from "../../../../packages/client-runtime/src/state/stationMobile.ts";
+import { sessionProjectId, stationProject } from "@t3tools/client-runtime/state/station";
 import {
   projectHasReadyProvider,
   resolveNewThreadProject,

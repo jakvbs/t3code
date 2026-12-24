@@ -1,4 +1,4 @@
-import { sessionProjectId } from "../../../../../packages/client-runtime/src/state/stationMobile.ts";
+import { sessionProjectId } from "@t3tools/client-runtime/state/station";
 import { canShareWithGuest } from "@t3tools/client-runtime/state/guest-share";
 import { threadRuntimeCanArchive } from "@t3tools/client-runtime/state/models";
 import { threadCanChangeProject } from "@t3tools/client-runtime/state/peerLinks";

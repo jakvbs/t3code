@@ -1,4 +1,4 @@
-import { stationWorkspace } from "../../../../packages/client-runtime/src/state/stationMobile";
+import { stationWorkspace } from "@t3tools/client-runtime/state/station";
 import { sourceControlClients } from "@t3tools/client-runtime/source-control-clients";
 import { trimMessageText } from "@t3tools/shared/model";
 import { changeRequestTermKind } from "../lib/changeRequestTerm";

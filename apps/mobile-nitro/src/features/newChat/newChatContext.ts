@@ -1,4 +1,4 @@
-import { sessionProjectId } from "../../../../../packages/client-runtime/src/state/stationMobile.ts";
+import { sessionProjectId } from "@t3tools/client-runtime/state/station";
 import { useAtomValue } from "@effect/atom-react";
 import { buildHomeProjectScopes } from "@t3tools/client-runtime/state/home-project-scopes";
 import { isScratchProject } from "@t3tools/client-runtime/state/projects";

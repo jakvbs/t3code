@@ -1,4 +1,4 @@
-import { sessionProjectId } from "../../../../../packages/client-runtime/src/state/stationMobile";
+import { sessionProjectId } from "@t3tools/client-runtime/state/station";
 import { T, useGT, useMessages, Var } from "gt-react-native";
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import { DraftEnvironmentControl } from "./DraftEnvironmentControl";

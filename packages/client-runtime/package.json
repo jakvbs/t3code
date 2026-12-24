@@ -184,6 +184,7 @@
     "./state/client-state": "./src/state/clientState.ts",
     "./state/shared-settings": "./src/state/sharedSettings.ts",
     "./state/shell": "./src/state/shell.ts",
+    "./state/station": "./src/state/station.ts",
     "./state/unstarted-thread-model": "./src/state/unstartedThreadModel.ts",
     "./state/issue-trackers": "./src/state/issueTrackers.ts",
     "./state/source-control": "./src/state/sourceControl.ts",

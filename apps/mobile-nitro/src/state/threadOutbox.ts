@@ -1,4 +1,4 @@
-import { stationWorkspace } from "../../../../packages/client-runtime/src/state/stationMobile.ts";
+import { stationWorkspace } from "@t3tools/client-runtime/state/station";
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import { scopedThreadKey } from "@t3tools/client-runtime/environment";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";

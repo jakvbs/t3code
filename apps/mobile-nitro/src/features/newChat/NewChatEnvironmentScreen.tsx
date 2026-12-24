@@ -1,4 +1,4 @@
-import { sessionProjectId } from "../../../../../packages/client-runtime/src/state/stationMobile.ts";
+import { sessionProjectId } from "@t3tools/client-runtime/state/station";
 import { MACHINE_SYMBOLS } from "@t3tools/client-runtime/machine-symbols";
 import { useAtomValue } from "@effect/atom-react";
 import { readRefExists } from "@t3tools/client-runtime/state/vcs";

@@ -1,4 +1,4 @@
-import { sessionProjectId } from "../../../../../packages/client-runtime/src/state/stationMobile";
+import { sessionProjectId } from "@t3tools/client-runtime/state/station";
 import {
   threadGroupRowLayout,
   type ThreadGroupRow,

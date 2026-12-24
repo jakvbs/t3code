@@ -1,12 +1,9 @@
 import type { EnvironmentProject } from "./shell.ts";
-import type { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type { ServerConfig } from "@t3tools/contracts/server";
 
 export function sessionProjectId(
-  config:
-    | (Pick<ServerConfig, "sessionWorkspaces"> & { readonly sessionProjectId?: ProjectId })
-    | null
-    | undefined,
+  config: Pick<ServerConfig, "sessionProjectId"> | null | undefined,
 ) {
   return config?.sessionProjectId;
 }

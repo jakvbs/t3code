@@ -1,11 +1,10 @@
+import { sessionProjectId } from "@t3tools/client-runtime/state/station";
 import { scopeProjectRef } from "@t3tools/client-runtime/environment";
 import type { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
 import type { EnvironmentServerConfig } from "@t3tools/client-runtime/connection";
 import type { DraftSessionState } from "../composerDraftStore";
 
-export function sessionProjectId(config: EnvironmentServerConfig | null | undefined) {
-  return config?.sessionProjectId;
-}
+export { sessionProjectId };
 
 export const sessionWorkspace = {
   branch: null,

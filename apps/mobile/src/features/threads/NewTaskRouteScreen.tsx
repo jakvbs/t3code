@@ -1,4 +1,4 @@
-import { singleStationProject } from "../../../../../packages/client-runtime/src/state/stationMobile";
+import { singleStationProject } from "@t3tools/client-runtime/state/station";
 import { isDraftThreadRoute } from "./thread-route-state";
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import { msg, T, useGT, useMessages, plural, part } from "gt-react-native";

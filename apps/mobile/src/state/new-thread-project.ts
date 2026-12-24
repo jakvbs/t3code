@@ -1,4 +1,4 @@
-import { stationProject } from "../../../../packages/client-runtime/src/state/stationMobile";
+import { stationProject } from "@t3tools/client-runtime/state/station";
 import {
   projectHasReadyProvider,
   resolveNewThreadProject,

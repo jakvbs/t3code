@@ -1,4 +1,4 @@
-import { singleStationProject } from "../../../../../packages/client-runtime/src/state/stationMobile";
+import { singleStationProject } from "@t3tools/client-runtime/state/station";
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import * as Dialog from "../../components/ui/Dialog";
 import {
