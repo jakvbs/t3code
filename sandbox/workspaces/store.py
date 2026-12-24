@@ -291,21 +291,21 @@ class Store:
         row = self.db.execute("SELECT revision FROM revisions WHERE owner=?", (owner,)).fetchone()
         return row[0] if row else owner
 
-    def assign(self, owner, parent, predecessor, revision, staged=None):
+    def assign(self, owner, parent, predecessor, revision):
         if revision is not None:
             identifier(revision)
-        row = self.prepare(owner, parent, predecessor, staged)
+        row = self.prepare(owner, parent, predecessor)
         if revision and revision != self.revision(owner):
             with self.db:
                 self.db.execute("INSERT OR REPLACE INTO revisions VALUES(?, ?)", (owner, revision))
             self.context(row)
         return row
 
-    def context(self, row):
+    def context(self, row, revision=None):
         path = RUN / row["owner"] / "session"
         temporary = path / ".context"
         temporary.write_text(json.dumps(dict(workspaceSnapshot=row["id"], image=row["image"],
-                                             taskRevision=self.revision(row["owner"]))))
+                                             taskRevision=revision or self.revision(row["owner"]))))
         temporary.chmod(0o444)
         temporary.replace(path / "context.json")
 
@@ -331,15 +331,49 @@ class Store:
         row = self.get(parent) if parent else None
         return Source(parent, row["id"], self.revision(parent)) if row else None
 
-    def prepare(self, owner, parent=None, predecessor=None, staged=None):
-        current = self.resumable(owner)
-        if staged:
-            if current or predecessor or staged.owner != owner or self.source(parent) != staged.source:
+    def project(self, owner, cwd):
+        # Some providers start in HOME and receive cwd later, over their protocol.
+        name = RUN / owner / "session/project"
+        name.write_text(str(cwd))
+        name.chmod(0o444)
+
+    @contextmanager
+    def install(self, staged, parent, revision, cwd, check_client):
+        owner, base, source = staged
+
+        def validate():
+            check_client()
+            if self.resumable(owner) or self.source(parent) != source:
                 raise ValueError("Workspace assignment changed during preparation")
+
+        validate()
+        alias = RUN / owner
+        alias.mkdir(mode=0o755)
+        identity = alias.lstat()
+        try:
+            row = self.mount(dict(id=base.name, image=self.image, owner=owner, parent=parent,
+                                  created=int(time.time())), mounted=True, revision=revision)
+            if revision and cwd:
+                self.project(owner, cwd)
+            yield row
+
+            # Entry may start a network. Keep all awaits outside the registry transaction.
+            validate()
+            if not os.path.samestat(identity, alias.lstat()):
+                raise ValueError("Workspace alias changed during preparation")
             with self.db:
-                self.db.execute("INSERT INTO workspaces VALUES(?,?,?,?,?)",
-                                (staged.base.name, self.image, owner, parent, int(time.time())))
-            return self.mount(self.get(owner))
+                self.db.execute("INSERT INTO workspaces VALUES(:id,:image,:owner,:parent,:created)", row)
+                if revision and revision != owner:
+                    self.db.execute("INSERT INTO revisions VALUES(?, ?)", (owner, revision))
+        finally:
+            if not self.registered(base) and alias.exists() and os.path.samestat(identity, alias.lstat()):
+                shutil.rmtree(alias)
+
+    def registered(self, base):
+        return self.db.execute("SELECT 1 FROM workspaces WHERE id=?", (base.name,)).fetchone()
+
+    def prepare(self, owner, parent=None, predecessor=None):
+        current = self.resumable(owner)
         if current:
             if predecessor and not self.db.execute(
                     "SELECT 1 FROM retired WHERE owner=? AND successor=?",
@@ -386,14 +420,15 @@ class Store:
                     await background(initialize, base, source, self.trial, cancelled, stop=stop)
             except TimeoutError as error:
                 raise TimeoutError(str(error) or "Workspace initialization timed out") from None
+            check_client()
+            await background(self.mount_home, base)
             yield StagedVolume(owner, base, source)
         finally:
             # Even an interruption immediately after commit must leave the registered volume intact.
-            if not self.db.execute("SELECT 1 FROM workspaces WHERE id=?", (key,)).fetchone():
+            if not self.registered(base):
                 await background(discard, base)
 
     async def seed(self, base, seeds):
-        self.mount_home(base)
         process = await asyncio.create_subprocess_exec(
             *USER, sys.executable, "-I", "-B", Path(__file__).with_name("catalog.py"),
             "seed", base / "home", json.dumps(seeds), start_new_session=True)
@@ -416,10 +451,11 @@ class Store:
                 f"lowerdir={self.lower},upperdir={base}/upper,workdir={base}/overlay,"
                 "userxattr,nodev,nosuid", base / "home")
 
-    def mount(self, row):
+    def mount(self, row, *, mounted=False, revision=None):
         self.require_current(row)
         base = ROOT / "work" / identifier(row["id"])
-        self.mount_home(base)
+        if not mounted:
+            self.mount_home(base)
         # Server file watchers may resolve the alias to this volume. Give
         # operations on that path a trusted way back to its sole owner.
         if not (base / "owner").is_file() or (base / "owner").read_text() != row["owner"]:
@@ -432,7 +468,7 @@ class Store:
         for name in ("tmp", "shm", "runtime"):
             private(alias / name)
         (alias / "session").mkdir(exist_ok=True)
-        self.context(row)
+        self.context(row, revision)
         for entry in ("home", "data"):
             path = alias / entry
             if not path.is_symlink():

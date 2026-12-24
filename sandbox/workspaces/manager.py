@@ -155,8 +155,7 @@ class Manager:
                     elif time.monotonic() - net.idle >= 4:
                         self.stop(owner)
 
-    async def enter(self, owner, staged):
-        row = self.store.prepare(owner, staged=staged)
+    async def enter(self, owner, row):
         inbox(owner)
         if owner in self.networks and not self.networks[owner].alive():
             self.stop(owner)
@@ -164,6 +163,7 @@ class Manager:
             used = {net.number for net in self.networks.values()}
             number = next(i for i in range(1, 16384) if i not in used)
             net = Network(number)
+            server = None
             try:
                 await net.start(self.store.trial)
                 path = RUN / owner / "session/share.sock"
@@ -175,21 +175,51 @@ class Manager:
                 self.sharing[owner] = server
                 self.networks[owner] = net
             except BaseException:
+                if server is not None:
+                    server.close()
                 net.close()
                 raise
         net = self.networks[owner]
         net.idle = None
         return dict(owner=owner, workspace=row["id"], trial=self.store.trial, pid=net.pid)
 
+    async def install(self, staged, parent, revision, cwd, check_client, *, enter):
+        async with self.lock:
+            previous = self.networks.get(staged.owner)
+            try:
+                with self.store.install(staged, parent, revision, cwd, check_client) as row:
+                    if enter:
+                        return await self.enter(staged.owner, row)
+                    return row
+            except BaseException:
+                if (enter and staged.owner in self.networks and self.networks[staged.owner] is not previous
+                        and not self.store.registered(staged.base)):
+                    self.stop(staged.owner)
+                raise
+
     async def control(self, caller, req, client=None):
         def check_client():
             if client is not None and client.poll(0):
                 raise ConnectionError("Caller disconnected")
 
+        prepare = caller is None and req["op"] == "prepare"
+        restore = caller is None and req["op"] == "restore"
+        repository = req.get("repository") if caller and req["op"] == "enter" else None
+        cwd = None
+        revision = req.get("revision") if prepare else None
+        if revision is not None:
+            identifier(revision)
+        if prepare and "cwd" in req:
+            if not isinstance(req["cwd"], str) or "\0" in req["cwd"]:
+                raise ValueError("Invalid project path")
+            cwd = Path(req["cwd"])
+            if not cwd.is_relative_to(HOME) or ".." in cwd.parts:
+                raise ValueError("Expected a project under the sandbox home")
+            repos = HOME / ".repos"
+            if cwd != repos and cwd.is_relative_to(repos):
+                repository = cwd.relative_to(repos).parts[0]
+
         async with AsyncExitStack() as stack:
-            staged = None
-            prepare = caller is None and req["op"] == "prepare"
-            restore = caller is None and req["op"] == "restore"
             if (caller and req["op"] == "enter") or prepare or restore:
                 owner = caller or identifier(req["owner"])
                 parent = req.get("parent") if prepare else None
@@ -204,31 +234,24 @@ class Manager:
                     staged = await stack.enter_async_context(self.store.volume(owner, source, check_client))
                     if seeds:
                         await self.store.seed(staged.base, seeds)
+                    if repository:
+                        check_client()
+                        await catalog.bring(staged.base / "home", repository)
+                    return await self.install(staged, parent, revision, cwd, check_client, enter=bool(caller))
             async with self.lock:
                 check_client()
-                reply = await self.action(caller, req, staged)
-            if caller and req.get("repository"):
-                await catalog.bring(RUN / caller / "home", req["repository"])
-            if prepare and req.get("cwd"):
-                cwd = Path(req["cwd"])
-                if not cwd.is_relative_to(HOME) or ".." in cwd.parts:
-                    raise ValueError("Expected a project under the sandbox home")
-                folder = RUN / owner
-                repos = HOME / ".repos"
-                if cwd != repos and cwd.is_relative_to(repos):
-                    await catalog.bring(folder / "home", cwd.relative_to(repos).parts[0])
-                # Some providers start in HOME and receive cwd later, over their protocol.
-                if req.get("revision") and self.store.get(owner):
-                    name = folder / "session/project"
-                    name.write_text(str(cwd))
-                    name.chmod(0o444)
+                reply = await self.action(caller, req)
+            if repository:
+                await catalog.bring(RUN / owner / "home", repository)
+            if revision and cwd:
+                self.store.project(owner, cwd)
             return reply
 
-    async def action(self, caller, req, staged):
+    async def action(self, caller, req):
         if caller:
             if req["op"] != "enter":
                 raise PermissionError("Only T3 can assign workspaces")
-            return await self.enter(caller, staged)
+            return await self.enter(caller, self.store.prepare(caller))
         if req["op"] == "status":
             return dict(image=self.store.image, sessions=len(self.networks), queued=len(self.admission.pending))
         owner = identifier(req["owner"])
@@ -242,7 +265,7 @@ class Manager:
             old = req.get("predecessor")
             if old and not req.get("revision") and not self.store.get(owner):
                 raise ValueError("Only a new run may transfer a workspace")
-            row = self.store.assign(owner, req.get("parent"), old, req.get("revision"), staged)
+            row = self.store.assign(owner, req.get("parent"), old, req.get("revision"))
             if old and old in self.networks:
                 self.stop(old)
             return row

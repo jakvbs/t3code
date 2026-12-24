@@ -1,5 +1,6 @@
 """Offline workspace checks with private homes, an actual SQLite store and GNU cp."""
 import asyncio
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -56,6 +57,7 @@ class Workspaces(unittest.TestCase):
             return run(program, *args, **kwargs)
 
         patches = (patch.dict(os.environ, HOME=str(self.home)),
+                   patch.object(manager, "RUN", self.root / "run"),
                    patch.multiple(store, HOME=self.home, ROOT=self.root, RUN=self.root / "run",
                                   SCOPES=self.root / "scopes", run=command),
                    patch.object(store.os, "chown"))
@@ -482,8 +484,90 @@ class Workspaces(unittest.TestCase):
         self.assertIsNone(self.store.get(child))
         with patch.object(self.store, "mount", side_effect=OSError("mount")), self.assertRaises(OSError):
             self.prepare(child, parent["owner"])
+        self.assertIsNone(self.store.get(child))
+        self.assertFalse((store.RUN / child).exists())
+        self.assertEqual(list((self.root / "work").iterdir()), [self.upper(parent).parent])
+
+        alias = store.RUN / child
+        alias.symlink_to(outside.parent)
+        with self.assertRaises(FileExistsError):
+            self.prepare(child, parent["owner"])
+        self.assertEqual(alias.readlink(), outside.parent)
+        self.assertEqual(list(outside.parent.iterdir()), [outside])
+        alias.unlink()
+
+        install = self.store.install
+
+        @contextmanager
+        def interrupted(*args):
+            with install(*args) as row:
+                yield row
+            raise asyncio.CancelledError
+
+        with patch.object(self.store, "install", interrupted), self.assertRaises(asyncio.CancelledError):
+            self.prepare(child, parent["owner"])
         self.restart()
         self.assertTrue(self.upper(self.store.get(child)).is_dir())
+        self.assertTrue((alias / "home").is_symlink())
+
+    def test_new_workspace_requires_a_mounted_and_imported_project(self):
+        parent, child, revision = (letter * 32 for letter in "abc")
+        source = self.prepare(parent)
+        service = self.service()
+        alias = store.RUN / child
+        cwd = str(manager.HOME / ".repos/demo")
+        request = dict(op="prepare", owner=child, parent=parent, revision=revision, cwd=cwd)
+
+        def unpublished():
+            self.assertIsNone(self.store.get(child))
+            self.assertEqual(self.store.revision(child), child)
+            self.assertFalse(alias.exists())
+            self.assertEqual(list((self.root / "work").iterdir()), [self.upper(source).parent])
+
+        async def exercise():
+            with self.assertRaises(ValueError):
+                await service.control(None, dict(request, cwd="/outside"))
+            unpublished()
+
+            with patch.object(manager.catalog, "bring", side_effect=asyncio.CancelledError):
+                with self.assertRaises(asyncio.CancelledError):
+                    await service.control(None, request)
+            unpublished()
+
+            async def bring(home, name):
+                self.assertEqual(name, "demo")
+                self.assertEqual(home.parent.parent, self.root / "work")
+                self.assertEqual(home.name, "home")
+                self.assertFalse(service.lock.locked())
+                self.assertFalse(self.store.db.in_transaction)
+                self.assertFalse(alias.exists())
+                self.assertIsNone(self.store.get(child))
+                write(home, ".repos/demo/code")
+
+            class DisconnectedAfterMount:
+                def poll(self, timeout):
+                    return (alias / "session/project").exists()
+
+            with patch.object(manager.catalog, "bring", bring):
+                with self.assertRaises(ConnectionError):
+                    await service.control(None, request, DisconnectedAfterMount())
+                unpublished()
+
+                with self.store.db:
+                    self.store.db.execute("""CREATE TRIGGER reject_revision BEFORE INSERT ON revisions
+                                             BEGIN SELECT RAISE(ABORT, 'revision failed'); END""")
+                with self.assertRaisesRegex(store.sqlite3.IntegrityError, "revision failed"):
+                    await service.control(None, request)
+                unpublished()
+                self.store.db.execute("DROP TRIGGER reject_revision")
+                row = await service.control(None, request)
+            self.assertEqual(self.store.get(child)["id"], row["id"])
+            self.assertEqual(self.store.revision(child), revision)
+            self.assertEqual((alias / "session/project").read_text(), cwd)
+            self.assertEqual(json.loads((alias / "session/context.json").read_text())["taskRevision"], revision)
+            self.assertTrue((alias / "home/.repos/demo/code").is_file())
+
+        asyncio.run(exercise())
 
     def test_nested_profile_links_block_seeding_and_staging(self):
         outside = self.root / "outside"
