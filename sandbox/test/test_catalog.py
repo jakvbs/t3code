@@ -92,6 +92,10 @@ class LinuxCatalog(unittest.TestCase):
         self.assertEqual(git(destination, "rev-parse", "HEAD"), tip)
         self.assertEqual(git(destination, "status", "--porcelain"), "")
         self.assertEqual(git(destination, "remote", "get-url", "origin"), URL)
+        # Diff uses the first local HEAD movement to identify imports made during the turn.
+        self.assertFalse((destination / ".git/logs/HEAD").exists())
+        commit(destination, "private change")
+        self.assertEqual((destination / ".git/logs/HEAD").read_text().split()[0], tip)
         self.assertNotIn("hooksPath", (destination / ".git/config").read_text())
         self.assertEqual((self.project / "code").read_text(), "dirty")
         git(self.project, "remote", "set-url", "origin", "https://user:example@github.com/org/demo.git")
@@ -164,7 +168,7 @@ class LinuxCatalog(unittest.TestCase):
         self.assertEqual(cached["commit"], new)
         self.assertNotEqual(sp.run(command, cwd=first, capture_output=True).returncode, 0)
 
-    def test_updated_image_preserves_dependencies_and_local_forks(self):
+    def test_updated_image_tracks_origin_for_every_project_and_preserves_dependencies(self):
         bare = self.upstream()
         image = self.root / "image"
         catalog.snapshot("sample", image, catalog.inspect("sample"))
@@ -189,7 +193,8 @@ class LinuxCatalog(unittest.TestCase):
         self.assertEqual(git(self.project, "rev-parse", "HEAD"), local)
         for name in ("t3code", "dotfiles"):
             shutil.copytree(self.project, self.repos / name)
-            self.assertEqual(catalog.inspect(name)["commit"], local)
+            self.assertEqual(catalog.inspect(name)["commit"], new)
+            self.assertEqual(git(self.repos / name, "rev-parse", "HEAD"), local)
 
     def test_record_base_outside_git_is_quiet(self):
         result = sp.run([sys.executable, "-I", "-B", CLI, "record-base"], cwd=self.repos, capture_output=True)

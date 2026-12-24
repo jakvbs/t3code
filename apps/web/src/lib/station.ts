@@ -3,11 +3,7 @@ import type { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
 import type { EnvironmentServerConfig } from "@t3tools/client-runtime/connection";
 import type { DraftSessionState } from "../composerDraftStore";
 
-type StationConfig = EnvironmentServerConfig & {
-  readonly sessionProjectId?: ProjectId | undefined;
-};
-
-export function sessionProjectId(config: StationConfig | null | undefined) {
+export function sessionProjectId(config: EnvironmentServerConfig | null | undefined) {
   return config?.sessionProjectId;
 }
 
@@ -25,7 +21,7 @@ export function sessionDraft(draft: DraftSessionState | null, projectId: Project
 }
 
 export function stationTarget(
-  configs: ReadonlyMap<EnvironmentId, StationConfig>,
+  configs: ReadonlyMap<EnvironmentId, EnvironmentServerConfig>,
   preferred: EnvironmentId | undefined,
   excluded?: ReadonlySet<EnvironmentId>,
 ) {

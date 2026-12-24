@@ -50,7 +50,6 @@ EXCLUDE = (
 )
 EXCLUDED = re.compile("|".join(map(translate, EXCLUDE)))
 PRIMARY = ("legible", "t3code", "dotfiles")
-LOCAL_FORKS = ("t3code", "dotfiles")
 
 
 def valid(name):
@@ -131,8 +130,7 @@ def inspect(name):
     if tip:
         ahead, behind = map(int, git(repo, "rev-list", "--left-right", "--count", local + "..." + tip).split())
         result.update(remote=tip, ahead=ahead, behind=behind)
-        if not (ahead and name in LOCAL_FORKS):
-            result["commit"] = tip
+        result["commit"] = tip
     return result
 
 
@@ -215,11 +213,12 @@ def snapshot(name, destination, info=None, *, seeded=False):
     if current != tip:
         git(destination, "read-tree", "-m", "-u", tip)
         filter_files(destination)
+    # The first reflog entry must represent a move made in the session.
+    # A synthetic 0000.. -> tip entry would hide imports committed during this turn from Diff.
     if branch:
         git(destination, "symbolic-ref", "HEAD", "refs/heads/" + branch)
-        git(destination, "update-ref", "HEAD", tip)
-    else:
-        git(destination, "update-ref", "--no-deref", "HEAD", tip)
+    git(destination, "-c", "core.logAllRefUpdates=false", "update-ref",
+        *([] if branch else ["--no-deref"]), "HEAD", tip)
     if info["url"]:
         git(destination, "config", "remote.origin.url", info["url"])
         git(destination, "config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*")
