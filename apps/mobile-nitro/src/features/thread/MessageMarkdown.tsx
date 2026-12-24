@@ -245,7 +245,12 @@ function startReplyFileLookup(
   directory: string | null,
   workspaceRoot: string | null,
 ): Promise<string | null> | null {
+      const config = appAtomRegistry.get(
+        serverEnvironment.configValueAtom(threadRef.environmentId),
+      );
   return reply === undefined ||
+    !config ||
+    config.sessionWorkspaces ||
     directory !== null ||
     workspaceRoot === null ||
     isAbsolutePath(path) ||

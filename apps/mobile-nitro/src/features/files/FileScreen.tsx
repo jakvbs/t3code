@@ -127,11 +127,15 @@ function workspaceAssetResource(
 export function ThreadFileScreen() {
   const navigation = useNavigation<StackNavigationProp<DetailRoutes, "ThreadFile">>();
   const params = useRoute().params as DetailRoutes["ThreadFile"];
-  const [threadRef] = useState<ScopedThreadRef>(() => ({
-    environmentId: params.environmentId,
-    threadId: params.threadId,
-  }));
-  const { cwd, projectName } = useThreadWorkspace(threadRef);
+  const threadRef = useMemo<ScopedThreadRef>(
+    () => ({
+      environmentId: params.environmentId,
+      threadId: params.threadId,
+    }),
+    [params.environmentId, params.threadId],
+  );
+  const { cwd, projectName, resolveFilePath } = useThreadWorkspace(threadRef);
+  const path = resolveFilePath(params.path);
   const access = useFilesystemReadAccess(params.environmentId);
   const theme = useTheme();
   const m = useMessages();
@@ -187,14 +191,14 @@ export function ThreadFileScreen() {
           title: m(msg("File unavailable")),
           detail: access.error ?? m(msg("This connection cannot read host files.")),
         }
-    : cwd === null
+    : cwd === null || path === null
       ? {
           icon: "folder",
           title: m(msg("File unavailable")),
           detail: m(msg("This thread does not have an active workspace path.")),
         }
       : null;
-  if (blocked !== null || cwd === null) {
+  if (blocked !== null || cwd === null || path === null) {
     return (
       <View layout={{ flex: 1 }} style={{ background: theme.screen }}>
         <NavigationBar title={{ text: title, subtitle }} />
@@ -208,7 +212,7 @@ export function ThreadFileScreen() {
   const fileProps = {
     threadRef,
     cwd,
-    path: params.path,
+    path,
     title,
     subtitle,
     onToggleFilesInspector,
@@ -217,10 +221,10 @@ export function ThreadFileScreen() {
     <>
       {canUseInspector ? <SplitInspector config={inspectorConfig} /> : null}
       {isAssetView(view) ? (
-        <AssetFile key={params.path} {...fileProps} view={view} />
+        <AssetFile key={JSON.stringify([cwd, path])} {...fileProps} view={view} />
       ) : (
         <TextFile
-          key={params.path}
+          key={JSON.stringify([cwd, path])}
           {...fileProps}
           kind={view}
           {...(params.line === undefined ? {} : { line: params.line })}

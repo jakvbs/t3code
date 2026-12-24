@@ -1,7 +1,6 @@
 import { projectEntryPath, projectPanelPath } from "@t3tools/client-runtime/project-entry-path";
 import { msg } from "gt-i18n";
 import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
-import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import type { ProjectEntry, ProjectListEntriesResult } from "@t3tools/contracts/project";
 import { executeAtomQuery } from "@t3tools/client-runtime/state/runtime";
 import { fileBasename } from "@t3tools/shared/path";
@@ -223,11 +222,7 @@ function ThreadFilesBrowser(props: {
   const inspectorPane = useInspectorPane();
   const insets = useSafeArea("left", "right");
   const listBottomPadding = useListBottomPadding(16);
-  const [threadRef] = useState<ScopedThreadRef>(() => ({
-    environmentId: props.environmentId,
-    threadId: props.threadId,
-  }));
-  const { cwd, projectName } = useThreadWorkspace(threadRef);
+  const { cwd, projectName } = useThreadWorkspace(props);
   const m = useMessages();
   const access = useFilesystemReadAccess(props.environmentId);
   const [query, setQuery] = useState("");

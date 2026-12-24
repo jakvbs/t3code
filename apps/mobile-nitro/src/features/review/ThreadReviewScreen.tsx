@@ -123,10 +123,13 @@ export function ThreadReviewScreen(props?: { readonly inspector?: ThreadReviewIn
   const threadId = inspector?.threadId ?? routeParams.threadId;
   const canUseInspector = useCanUseSplitInspector() && inspector === undefined;
   const split = useOptionalSplitView();
-  const [threadRef] = useState<ScopedThreadRef>(() => ({
-    environmentId,
-    threadId,
-  }));
+  const threadRef = useMemo<ScopedThreadRef>(
+    () => ({
+      environmentId,
+      threadId,
+    }),
+    [environmentId, threadId],
+  );
   const { thread, cwd, projectName } = useThreadWorkspace(threadRef);
   const access = useFilesystemReadAccess(environmentId);
   const gitCwd = access.canReadFiles ? cwd : null;
