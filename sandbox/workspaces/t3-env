@@ -107,18 +107,36 @@ def remembered(folder):
     return DATA / f"base-{name}"
 
 
-def remember():
-    probe = sp.run(["/usr/bin/git", "rev-parse", "--show-toplevel"], capture_output=True)
-    if probe.returncode:
+def save_base(folder, start=None):
+    path = remembered(folder)
+    if path.exists():
         return
-    folder = Path(os.fsdecode(probe.stdout).rstrip("\n"))
-    if not remembered(folder).exists():
-        start = head(folder)
-        try:
-            with remembered(folder).open("x") as f:
-                f.write(start)
-        except FileExistsError:
-            pass
+    if start is None:
+        probe = sp.run(["/usr/bin/git", "rev-parse", "--verify", "HEAD^{commit}"],
+                       cwd=folder, capture_output=True)
+        if probe.returncode:
+            return
+        start = probe.stdout.decode().strip()
+    try:
+        with path.open("x") as f:
+            f.write(start)
+    except FileExistsError:
+        pass
+
+
+def remember():
+    repos = Path.home() / ".repos"
+    if Path.cwd() == repos:
+        for folder in repos.iterdir():
+            metadata = folder / ".git"
+            ref = metadata / "HEAD"
+            if (not folder.is_symlink() and not metadata.is_symlink() and metadata.is_dir()
+                    and not ref.is_symlink() and ref.is_file()):
+                save_base(folder)
+        return
+    probe = sp.run(["/usr/bin/git", "rev-parse", "--show-toplevel"], capture_output=True)
+    if not probe.returncode:
+        save_base(Path(os.fsdecode(probe.stdout).rstrip("\n")))
 
 
 def check_push():
@@ -145,7 +163,7 @@ def publish(base):
     folder = git_root()
     if base is None:
         if not remembered(folder).is_file():
-            raise SystemExit("Supply --base REV for a repository opened after startup")
+            raise SystemExit("Supply --base REV for a repository without a recorded base")
         base = remembered(folder).read_text()
     base = git("rev-parse", "--verify", "--end-of-options", base + "^{commit}")
     tip = head(folder)
@@ -317,7 +335,10 @@ def main():
             print(*reply["names"], sep="\n")
         return
     if args.action in ("share", "connect", "revoke", "open"):
-        print(json.dumps(request(**vars(args))))
+        reply = request(**vars(args))
+        if args.action == "open" and reply["created"]:
+            save_base(Path.home() / ".repos" / args.name, reply["commit"])
+        print(json.dumps(reply))
         return
     with (DATA / "services.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)

@@ -25,9 +25,12 @@ def revision(repo):
         raise ValueError(f"Dirty checkout at {repo}. Commit or move local changes before staging.")
     if b"origin" not in git(repo, "remote").splitlines():
         raise ValueError(f"Missing Git origin at {repo}")
-    origin = git(repo, "config", "--local", "--get", "remote.origin.url").decode()
-    if not re.fullmatch(r"(?:https://|ssh://git@|git@)[\w.-]+[:/][\w./-]+", origin):
-        raise ValueError(f"Expected an origin without credentials at {repo}")
+    raw = git(repo, "config", "--local", "--no-includes", "--get-all", "remote.origin.url").decode()
+    match = re.fullmatch(r"(?:https://github\.com/|ssh://git@github\.com/|git@github\.com:)([\w.-]+/[\w.-]+)/?",
+                         raw, re.ASCII)
+    if not match or {".", ".."}.intersection(match[1].split("/")):
+        raise ValueError(f"Expected a GitHub origin without credentials at {repo}")
+    origin = "https://github.com/" + match[1]
     return git(repo, "rev-parse", "HEAD"), git(repo, "branch", "--show-current"), origin
 
 

@@ -48,6 +48,8 @@ class Image(unittest.TestCase):
         self.repo = self.home / ".repos/t3code"
 
     def test_committed_files_history_and_dependencies_only(self):
+        git(self.repo, "remote", "set-url", "origin", "git@github.com:example/t3code.git")
+        git(self.home / ".repos/dotfiles", "remote", "set-url", "origin", "ssh://git@github.com/example/dotfiles.git")
         write(self.repo / "package.json", "{}")
         write(self.repo / "app/main", "committed")
         git(self.repo, "add", ".")
@@ -67,8 +69,12 @@ class Image(unittest.TestCase):
         self.assertCountEqual([repo.name for repo in repos.iterdir()], self.names)
         for repo in repos.iterdir():
             self.assertEqual(git(repo, "status", "--porcelain"), b"")
-            self.assertEqual(git(repo, "remote", "get-url", "origin"),
-                             git(self.home / ".repos" / repo.name, "remote", "get-url", "origin"))
+            source = self.home / ".repos" / repo.name
+            self.assertEqual(git(repo, "config", "--local", "--get-all", "remote.origin.url"),
+                             f"https://github.com/example/{repo.name}.git".encode())
+            self.assertEqual(git(repo, "rev-parse", "--abbrev-ref", "@{upstream}"), b"origin/main")
+            self.assertEqual(git(repo, "rev-parse", "HEAD", "@{upstream}"),
+                             git(source, "rev-parse", "HEAD", "origin/main"))
             self.assertEqual((repo / ".env.example").read_text(), "sample")
         copy = repos / "t3code"
         self.assertEqual(git(copy, "diff", "--name-only", "origin/main", "HEAD"), b"app/main\npackage.json")
@@ -76,6 +82,13 @@ class Image(unittest.TestCase):
         for path in (".env", "app/.env.local", "local", "node_modules/.env", ".git/hooks/private"):
             self.assertFalse((copy / path).exists(), path)
         self.assertEqual((self.dest / ".legible/settings").read_text(), "private")
+
+    def test_rejects_credentials_without_echoing_them(self):
+        git(self.repo, "remote", "set-url", "origin", "https://user:fixture@github.com/example/t3code.git")
+        with self.assertRaisesRegex(ValueError, "origin") as error:
+            stage_projects(self.home, self.dest)
+        self.assertNotIn("fixture", str(error.exception))
+        self.assertFalse((self.dest / ".repos").exists())
 
     def test_dirty_source_blocks_replacement_and_preserves_work(self):
         write(self.dest / ".legible/settings", "previous")
