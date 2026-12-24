@@ -1,11 +1,13 @@
 """Persistent workspaces. Only IDs from our database are used to form storage paths."""
-from contextlib import ExitStack, contextmanager
+import asyncio
+from contextlib import ExitStack, contextmanager, nullcontext
 import json
 import os
 from pathlib import Path
 import re
 import secrets
 import shutil
+import signal
 import sqlite3
 import stat
 import subprocess as sp
@@ -225,10 +227,10 @@ class Store:
         row = self.db.execute("SELECT revision FROM revisions WHERE owner=?", (owner,)).fetchone()
         return row[0] if row else owner
 
-    def assign(self, owner, parent, predecessor, revision, seeds=None):
+    def assign(self, owner, parent, predecessor, revision, staged=None):
         if revision is not None:
             identifier(revision)
-        row = self.prepare(owner, parent, predecessor, seeds)
+        row = self.prepare(owner, parent, predecessor, staged)
         if revision and revision != self.revision(owner):
             with self.db:
                 self.db.execute("INSERT OR REPLACE INTO revisions VALUES(?, ?)", (owner, revision))
@@ -249,16 +251,20 @@ class Store:
             self.require_current(row)
         return row
 
-    def prepare(self, owner, parent=None, predecessor=None, seeds=None):
+    def resumable(self, owner):
         current = self.get(owner)
+        if not current and self.db.execute("SELECT 1 FROM retired WHERE owner=?", (owner,)).fetchone():
+            raise ValueError("Workspace transferred to a successor")
+        return current
+
+    def prepare(self, owner, parent=None, predecessor=None, staged=None):
+        current = self.resumable(owner)
         if current:
             if predecessor and not self.db.execute(
                     "SELECT 1 FROM retired WHERE owner=? AND successor=?",
                     (identifier(predecessor), owner)).fetchone():
                 raise ValueError("Session already has another workspace")
             return self.mount(current)
-        if self.db.execute("SELECT 1 FROM retired WHERE owner=?", (owner,)).fetchone():
-            raise ValueError("Workspace transferred to a successor")
         inherited = self.get(parent) if parent else None
         if predecessor:
             old = self.get(predecessor)
@@ -273,6 +279,14 @@ class Store:
                 self.db.execute("INSERT INTO retired VALUES(?,?)", (predecessor, owner))
                 self.db.execute("UPDATE workspaces SET owner=? WHERE id=?", (owner, old["id"]))
             return self.mount(self.get(owner))
+        with (nullcontext(staged) if staged and not inherited else self.volume(inherited)) as base:
+            with self.db:
+                self.db.execute("INSERT INTO workspaces VALUES(?,?,?,?,?)",
+                                (base.name, self.image, owner, parent, int(time.time())))
+        return self.mount(self.get(owner))
+
+    @contextmanager
+    def volume(self, inherited=None):
         key = secrets.token_hex(16)
         base = ROOT / "work" / key
         base.mkdir(mode=0o711)
@@ -282,28 +296,37 @@ class Store:
             (base / "overlay").mkdir(mode=0o700)
             (base / "home").mkdir(mode=0o700)
             if inherited:
-                clone(parent, ROOT / "work" / identifier(inherited["id"]) / "upper", base / "upper")
+                clone(inherited["owner"], ROOT / "work" / identifier(inherited["id"]) / "upper", base / "upper")
             if not self.trial:
                 try:
                     run(*USER, sys.executable, "-I", "-B", __file__, HOME, base / "upper", stderr=sp.PIPE)
                 except sp.CalledProcessError:
                     raise ValueError("Cannot initialize private provider logins from the Linux home") from None
-                if seeds and not inherited:
-                    # No owner alias, registration or agent processes until seeding succeeds.
-                    self.mount_home(base)
-                    run(*USER, sys.executable, "-I", "-B", Path(__file__).with_name("catalog.py"),
-                        "seed", base / "home", json.dumps(seeds))
-            with self.db:
-                self.db.execute("INSERT INTO workspaces VALUES(?,?,?,?,?)",
-                                (key, self.image, owner, parent, int(time.time())))
-        except BaseException:
+            yield base
+        finally:
             # Even an interruption immediately after commit must leave the registered volume intact.
             if not self.db.execute("SELECT 1 FROM workspaces WHERE id=?", (key,)).fetchone():
                 if os.path.ismount(base / "home"):
                     run("umount", base / "home")
                 shutil.rmtree(base)
-            raise
-        return self.mount(self.get(owner))
+
+    async def seed(self, base, seeds):
+        self.mount_home(base)
+        process = await asyncio.create_subprocess_exec(
+            *USER, sys.executable, "-I", "-B", Path(__file__).with_name("catalog.py"),
+            "seed", base / "home", json.dumps(seeds), start_new_session=True)
+        try:
+            async with asyncio.timeout(60):
+                if await process.wait():
+                    raise RuntimeError("Cannot initialize workspace repositories")
+        finally:
+            # Stop the helper and its Git children before discarding the unpublished overlay.
+            if process.returncode is None:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                await process.wait()
 
     def mount_home(self, base):
         if not os.path.ismount(base / "home"):

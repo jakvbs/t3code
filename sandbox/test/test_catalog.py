@@ -179,15 +179,25 @@ class LinuxCatalog(unittest.TestCase):
         fresh = shutil.copytree(image, self.root / "fresh")
         writer = self.root / "writer"
         git(self.root, "clone", "-q", bare, writer)
+        (writer / ".env.example").write_text("template")
+        (writer / "fixture.key").write_text("fixture")
+        (writer / ".gitignore").write_text(".env\n")
         new = commit(writer, "remote")
         git(writer, "push", "-q", "origin", "main")
         local = commit(self.project, "local")
+        (self.project / ".git/info/exclude").write_text(".env\n")
+        (self.project / ".env").write_text("ignored")
+        (self.project / "untracked").write_text("secret")
         info = catalog.inspect("sample")
         self.assertEqual((info["ahead"], info["behind"]), (1, 1))
         self.assertEqual(info["commit"], new)
         catalog.snapshot("sample", fresh, info, seeded=True)
         self.assertEqual((fresh / "code").read_text(), "remote")
         self.assertTrue((fresh / "node_modules/tool").exists())
+        self.assertEqual((fresh / ".env.example").read_text(), "template")
+        self.assertEqual((fresh / "fixture.key").read_text(), "fixture")
+        for path in (".env", "untracked"):
+            self.assertFalse((fresh / path).exists())
         self.assertEqual(git(fresh, "status", "--porcelain"), "")
         self.assertEqual(git(image, "rev-parse", "HEAD"), self.base)
         self.assertEqual(git(self.project, "rev-parse", "HEAD"), local)
@@ -196,9 +206,72 @@ class LinuxCatalog(unittest.TestCase):
             self.assertEqual(catalog.inspect(name)["commit"], new)
             self.assertEqual(git(self.repos / name, "rev-parse", "HEAD"), local)
 
+    def test_unchanged_image_repairs_ssh_origin_once(self):
+        self.upstream()
+        git(self.project, "remote", "set-url", "origin", "ssh://git@github.com/org/demo.git")
+        info = catalog.inspect("sample")
+        self.assertEqual(info["url"], URL)
+        image = self.root / "image"
+        catalog.snapshot("sample", image, info)
+        git(image, "remote", "set-url", "origin", "git@github.com:org/demo.git")
+        catalog.snapshot("sample", image, info, seeded=True)
+        self.assertEqual(git(image, "remote", "get-url", "origin"), URL)
+        config = image / ".git/config"
+        os.utime(config, (1, 1))
+        catalog.snapshot("sample", image, info, seeded=True)
+        self.assertEqual(config.stat().st_mtime, 1)
+
+    def test_shallow_offline_import_preserves_history_boundary(self):
+        self.upstream()
+        tip = commit(self.project, "new")
+        shallow = self.repos / "shallow"
+        git(self.root, "clone", "-q", "--depth=1", self.project.as_uri(), shallow)
+        git(shallow, "remote", "set-url", "origin", URL)
+        with patch.object(catalog, "fetch", side_effect=sp.TimeoutExpired("fetch", 8)):
+            info = catalog.inspect("shallow")
+        self.assertEqual((info["status"], info["commit"]), ("offline-or-unavailable", tip))
+        dest = self.archive / "snapshot"
+        catalog.snapshot("shallow", dest, info)
+        self.assertEqual(git(dest, "rev-list", "HEAD"), tip)
+        self.assertFalse((dest / ".git/logs/HEAD").exists())
+
     def test_record_base_outside_git_is_quiet(self):
         result = sp.run([sys.executable, "-I", "-B", CLI, "record-base"], cwd=self.repos, capture_output=True)
         self.assertEqual((result.returncode, result.stdout, result.stderr), (0, b"", b""))
+
+    def test_parallel_refreshes_share_a_recent_result_then_retry(self):
+        async def exercise():
+            with patch.dict(catalog.latest, clear=True), patch.object(
+                    asyncio, "create_subprocess_exec") as spawn, patch.object(catalog.time, "time") as now:
+                now.return_value = 100
+                proc = spawn.return_value
+                proc.returncode = 0
+                started, release = asyncio.Event(), asyncio.Event()
+
+                async def receive():
+                    started.set()
+                    await release.wait()
+                    return b'{"status":"verified","commit":"first"}', None
+
+                proc.communicate.side_effect = receive
+                first = asyncio.create_task(catalog.refresh("sample"))
+                await started.wait()
+                other = asyncio.create_task(catalog.refresh("sample"))
+                first.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await first
+                release.set()
+                self.assertEqual((await other)["commit"], "first")
+                await catalog.refresh("sample")
+                self.assertEqual(spawn.await_count, 1)
+                now.return_value = 160
+                proc.communicate.side_effect = OSError("unavailable")
+                with self.assertRaises(OSError):
+                    await catalog.refresh("sample")
+                proc.communicate.side_effect = None
+                proc.communicate.return_value = (b'{"status":"verified","commit":"next"}', None)
+                self.assertEqual((await catalog.refresh("sample"))["commit"], "next")
+        asyncio.run(exercise())
 
     def test_reopening_preserves_edits(self):
         local = self.session / ".repos/sample"

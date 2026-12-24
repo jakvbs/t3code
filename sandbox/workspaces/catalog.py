@@ -50,6 +50,7 @@ EXCLUDE = (
 )
 EXCLUDED = re.compile("|".join(map(translate, EXCLUDE)))
 PRIMARY = ("legible", "t3code", "dotfiles")
+REFRESH_INTERVAL = 5
 
 
 def valid(name):
@@ -87,9 +88,13 @@ def git(repo, *args, optional=False, network=False, data=None):
         return os.fsdecode(result.stdout).rstrip("\n")
 
 
+def origin_url(repo):
+    return git(repo, "config", "--local", "--no-includes", "--get", "remote.origin.url", optional=True)
+
+
 def origin(repo):
-    raw = git(repo, "config", "--local", "--no-includes", "--get", "remote.origin.url", optional=True)
-    match = re.fullmatch(r"(?:https://github\.com/|git@github\.com:)([\w.-]+/[\w.-]+)/?", raw or "", re.ASCII)
+    match = re.fullmatch(r"(?:(?:https://|ssh://git@)github\.com/|git@github\.com:)([\w.-]+/[\w.-]+)/?",
+                         origin_url(repo) or "", re.ASCII)
     if match and not {".", ".."}.intersection(match[1].split("/")):
         return "https://github.com/" + match[1]
 
@@ -136,18 +141,30 @@ def inspect(name):
 
 # The manager only holds public catalog metadata. The owner performs every Git operation.
 latest = {}
-_refreshes = weakref.WeakValueDictionary()
+_refreshes = {}
 _connections = asyncio.Semaphore(3)
 
 
 async def refresh(name):
-    async with _refreshes.setdefault(name, asyncio.Lock()), _connections:
-        process = await asyncio.create_subprocess_exec(
-            *AS_USER, "/usr/bin/python3", "-I", "-B", __file__, "refresh", name, stdout=sp.PIPE)
-        output, _ = await process.communicate()
+    cached = latest.get(name)
+    if cached and "commit" in cached and 0 <= time.time() - cached["checked"] < REFRESH_INTERVAL:
+        return cached
+    if name not in _refreshes:
+        _refreshes[name] = asyncio.create_task(_check_remote(name))
+    return await asyncio.shield(_refreshes[name])
+
+
+async def _check_remote(name):
+    try:
+        async with _connections:
+            process = await asyncio.create_subprocess_exec(
+                *AS_USER, "/usr/bin/python3", "-I", "-B", __file__, "refresh", name, stdout=sp.PIPE)
+            output, _ = await process.communicate()
         info = json.loads(output) if process.returncode == 0 else {"status": "unavailable"}
         latest[name] = dict(info, checked=int(time.time()))
-        return info
+        return latest[name]
+    finally:
+        del _refreshes[name]
 
 
 async def background():
@@ -158,7 +175,7 @@ async def background():
                 await refresh(name)
             except OSError:
                 latest[name] = {"status": "unavailable"}
-            await asyncio.sleep(5)
+            await asyncio.sleep(REFRESH_INTERVAL)
         await asyncio.sleep(60)
 
 
@@ -201,6 +218,8 @@ def snapshot(name, destination, info=None, *, seeded=False):
         current = git(destination, "rev-parse", "HEAD")
         if current == tip and (not remote or git(
                 destination, "rev-parse", "--verify", "refs/remotes/origin/" + branch, optional=True) == remote):
+            if info["url"] and origin_url(destination) != info["url"]:
+                git(destination, "config", "remote.origin.url", info["url"])
             return
         if current != tip:
             git(destination, "update-index", "--refresh")
@@ -208,11 +227,12 @@ def snapshot(name, destination, info=None, *, seeded=False):
         destination.mkdir(mode=0o700)
         git(destination, "init", "--template=")
     commits = [tip] if remote in (None, tip) else [tip, remote]
-    git(destination, "fetch", "--no-tags", "--no-write-fetch-head", "--no-auto-maintenance",
+    git(destination, "fetch", "--update-shallow", "--no-tags", "--no-write-fetch-head", "--no-auto-maintenance",
         "--no-recurse-submodules", str(source), *commits)
     if current != tip:
         git(destination, "read-tree", "-m", "-u", tip)
-        filter_files(destination)
+        if not seeded:
+            filter_files(destination)
     # The first reflog entry must represent a move made in the session.
     # A synthetic 0000.. -> tip entry would hide imports committed during this turn from Diff.
     if branch:

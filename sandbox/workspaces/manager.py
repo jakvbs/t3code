@@ -1,5 +1,6 @@
 """Fixed-purpose local control plane. No host paths, shell commands or caller PIDs in its protocol."""
 import asyncio
+from contextlib import AsyncExitStack
 import errno
 import json
 import os
@@ -12,6 +13,7 @@ import subprocess as sp
 import sys
 import time
 import traceback
+import weakref
 
 sys.path.insert(0, "/opt/t3/workspaces")
 from admission import Admission, has_room
@@ -50,6 +52,7 @@ class Manager:
         self.browsers = {}
         self.sharing = {}
         self.lock = asyncio.Lock()
+        self.assignments = weakref.WeakValueDictionary()
 
     def revoke(self, owner, port=None):
         for token, (origin, offered, _) in list(self.offers.items()):
@@ -148,8 +151,8 @@ class Manager:
                     elif time.monotonic() - net.idle >= 4:
                         self.stop(owner)
 
-    async def enter(self, owner, seeds):
-        row = self.store.prepare(owner, seeds=seeds)
+    async def enter(self, owner, staged):
+        row = self.store.prepare(owner, staged=staged)
         inbox(owner)
         if owner in self.networks and not self.networks[owner].alive():
             self.stop(owner)
@@ -174,11 +177,30 @@ class Manager:
         net.idle = None
         return dict(owner=owner, workspace=row["id"], trial=self.store.trial, pid=net.pid)
 
-    async def action(self, caller, req, seeds):
+    async def control(self, caller, req):
+        async with AsyncExitStack() as stack:
+            staged = None
+            if (caller and req["op"] == "enter") or (caller is None and req["op"] == "prepare"):
+                owner = caller or identifier(req["owner"])
+                parent = None if caller else req.get("parent")
+                old = None if caller else req.get("predecessor")
+                # Serialize only related assignments while preparing an unpublished volume.
+                for key in sorted({identifier(key) for key in (owner, parent, old) if key}):
+                    await stack.enter_async_context(self.assignments.setdefault(key, asyncio.Lock()))
+                if (not self.store.trial and not old and not self.store.resumable(owner)
+                        and not (parent and self.store.get(parent))):
+                    seeds = await catalog.primary(self.store.lower)
+                    if seeds:
+                        staged = stack.enter_context(self.store.volume())
+                        await self.store.seed(staged, seeds)
+            async with self.lock:
+                return await self.action(caller, req, staged)
+
+    async def action(self, caller, req, staged):
         if caller:
             if req["op"] != "enter":
                 raise PermissionError("Only T3 can assign workspaces")
-            return await self.enter(caller, seeds)
+            return await self.enter(caller, staged)
         if req["op"] == "status":
             return dict(image=self.store.image, sessions=len(self.networks), queued=len(self.admission.pending))
         owner = identifier(req["owner"])
@@ -190,7 +212,7 @@ class Manager:
             old = req.get("predecessor")
             if old and not req.get("revision") and not self.store.get(owner):
                 raise ValueError("Only a new run may transfer a workspace")
-            row = self.store.assign(owner, req.get("parent"), old, req.get("revision"), seeds)
+            row = self.store.assign(owner, req.get("parent"), old, req.get("revision"), staged)
             if old and old in self.networks:
                 self.stop(old)
             return row
@@ -205,25 +227,14 @@ class Manager:
             waiting = 0
             if expected is None and caller and req["op"] == "enter" and caller not in self.networks:
                 waiting = await self.admission.admit(caller, reader)
-            seeds = None
-            if expected is None and not self.store.trial:
-                owner = caller if caller and req["op"] == "enter" else None
-                if caller is None and req["op"] == "prepare" and not req.get("predecessor"):
-                    if not req.get("parent") or not self.store.get(req["parent"]):
-                        owner = identifier(req["owner"])
-                if owner and not self.store.get(owner):
-                    seeds = await catalog.primary(self.store.lower)
-            # Never keep the control plane locked while waiting for memory or
-            # receiving a repository. Other sessions must be able to stop.
             if expected and req.get("action") == "open":
                 reply = await catalog.bring(RUN / caller / "home", req["name"])
-            else:
+            elif expected is not None:
                 async with self.lock:
-                    if expected is not None:
-                        reply = await self.share(caller, req)
-                    else:
-                        reply = await self.action(caller, req, seeds)
-                if expected is None and caller and req["op"] == "enter":
+                    reply = await self.share(caller, req)
+            else:
+                reply = await self.control(caller, req)
+                if caller and req["op"] == "enter":
                     reply["waitMs"] = waiting
                     if req.get("repository"):
                         await catalog.bring(RUN / caller / "home", req["repository"])
@@ -240,6 +251,9 @@ class Manager:
                         name = folder / "session/project"
                         name.write_text(str(cwd))
                         name.chmod(0o444)
+        except asyncio.CancelledError:
+            writer.close()
+            raise
         except ConnectionError:
             reply = {"error": "Caller disconnected"}
         except KeyError:
@@ -275,4 +289,5 @@ async def main():
         manager.stop(owner)
 
 
-asyncio.run(main())
+if __name__ == "__main__":
+    asyncio.run(main())

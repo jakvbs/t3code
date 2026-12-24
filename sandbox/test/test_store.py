@@ -1,4 +1,5 @@
 """Offline workspace checks with private homes, an actual SQLite store and GNU cp."""
+import asyncio
 import os
 from pathlib import Path
 import sys
@@ -7,6 +8,7 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "workspaces"))
+import manager
 import store
 
 PROFILES = ".t3-fork/userdata/providers/antigravity"
@@ -65,26 +67,68 @@ class Workspaces(unittest.TestCase):
         self.store = store.Store()
 
     def test_only_unpublished_independent_volumes_get_catalog_commits(self):
-        owner = "a" * 32
-        run = store.run
+        owner, child, successor = "a" * 32, "b" * 32, "c" * 32
+        request = dict(op="prepare", owner=owner)
+        spawn = asyncio.create_subprocess_exec
 
-        def command(*args, **kwargs):
-            if "seed" not in args:
-                return run(*args, **kwargs)
-            self.assertEqual(list(args[:len(store.USER)]), store.USER)
-            self.assertIsNone(self.store.get(owner))
-            self.assertFalse((self.root / "run" / owner / "home").is_symlink())
-            write(args[-2].parent / "upper", ".repos/project/code")
+        async def exercise():
+            with patch.object(manager, "Store", return_value=self.store):
+                service = manager.Manager()
+            control = service.control
+            started = asyncio.Queue()
 
-        with patch.object(store, "run", command):
+            async def command(*args, **kwargs):
+                self.assertEqual(list(args[:len(store.USER)]), store.USER)
+                self.assertEqual(args[-3], "seed")
+                write(args[-2].parent / "upper", ".repos/project/code")
+                process = await spawn(sys.executable, "-I", "-B", "-c",
+                                      "import sys; sys.exit(int(sys.stdin.read(1)))",
+                                      stdin=asyncio.subprocess.PIPE, **kwargs)
+                started.put_nowait(process)
+                return process
+
             seeds = {"project": {"commit": "1" * 40}}
-            parent = self.store.prepare(owner, seeds=seeds)
-            code = self.upper(parent) / ".repos/project/code"
-            code.write_text("pending")
-            self.store.prepare(owner, seeds=seeds)
-            child = self.store.prepare("b" * 32, owner, seeds=seeds)
-            self.assertEqual((self.upper(child) / ".repos/project/code").read_text(), "pending")
-            self.assertEqual(code.read_text(), "pending")
+            with patch.object(manager.catalog, "primary", return_value=seeds), patch.object(
+                    asyncio, "create_subprocess_exec", side_effect=command) as launch:
+                for outcome in ("cancel", "failure", "success"):
+                    task = asyncio.create_task(control(None, request))
+                    process = await started.get()
+                    self.assertFalse(service.lock.locked())
+                    self.assertIsNone(self.store.get(owner))
+                    self.assertFalse((self.root / "run" / owner / "home").is_symlink())
+                    self.assertEqual(await control(None, dict(op="ports", owner=child)), {"ports": []})
+                    if outcome == "success":
+                        break
+                    if outcome == "cancel":
+                        task.cancel()
+                        with self.assertRaises(asyncio.CancelledError):
+                            await task
+                    else:
+                        process.stdin.write(b"1")
+                        with self.assertRaises(RuntimeError):
+                            await task
+                    self.assertIsNotNone(process.returncode)
+                    self.assertEqual(list((self.root / "work").iterdir()), [])
+
+                duplicate = asyncio.create_task(control(None, request))
+                process.stdin.write(b"0")
+                parent, resumed = await asyncio.gather(task, duplicate)
+                self.assertEqual(parent, resumed)
+                self.assertEqual(len(list((self.root / "work").iterdir())), 1)
+                code = self.upper(parent) / ".repos/project/code"
+                code.write_text("pending")
+                await control(None, request)
+                first = await control(None, dict(op="prepare", owner=child, parent=owner))
+                moved = await control(None, dict(op="prepare", owner=successor, parent=owner,
+                                                 predecessor=child, revision="d" * 32))
+                self.assertEqual(first["id"], moved["id"])
+                self.assertEqual((self.upper(moved) / ".repos/project/code").read_text(), "pending")
+                self.assertEqual(code.read_text(), "pending")
+                with self.assertRaisesRegex(ValueError, "transferred"):
+                    await control(None, dict(op="prepare", owner=child))
+                self.assertEqual(launch.await_count, 3)
+
+        asyncio.run(exercise())
 
     def test_child_gets_only_the_non_private_delta(self):
         parent = self.store.prepare("a" * 32)
