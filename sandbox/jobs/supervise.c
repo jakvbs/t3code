@@ -6,6 +6,7 @@
 #include <poll.h>
 #include <signal.h>
 #include <stdio.h>
+#include <sys/pidfd.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
@@ -18,34 +19,54 @@
 #endif
 
 // Bash 5 loadable builtin ABI (builtins.h). The guest ships Bash without headers.
-extern pid_t dollar_dollar_pid, shell_pgrp;
+extern pid_t dollar_dollar_pid, shell_pgrp, last_made_pid;
 extern void set_ppid(void);
 
-static int wait_for_command(pid_t pid, const sigset_t *signals) {
-    int status;
-    for (;;) {
-        pid_t result = waitpid(-1, &status, WNOHANG);
-        if (result == pid) return status;
-        if (result > 0) continue;  // A redirected stream may finish before the command.
-        if (result < 0) {
-            if (errno == EINTR) continue;
-            _exit(125);
-        }
-        int sig = sigwaitinfo(signals, NULL);
-        if (sig > 0 && sig != SIGCHLD) kill(-pid, sig);
-    }
+// A Linux 6.9+ group pidfd still refers to the same group after its leader
+// has been reaped. A recycled numeric PGID must never be a signal target.
+#ifndef PIDFD_SIGNAL_PROCESS_GROUP
+#define PIDFD_SIGNAL_PROCESS_GROUP (1U << 2)
+#endif
+
+enum { OUTPUT = 3, GUARD = 4, GROUP = 5 };
+
+static void forward_signal(int sig) {
+    int saved = errno;
+    pidfd_send_signal(GROUP, sig, NULL, PIDFD_SIGNAL_PROCESS_GROUP);
+    errno = saved;
 }
 
-// SIGKILL to the provider's group cannot be forwarded. Keep a member of
-// the command group alive until the supervisor releases it explicitly. EOF
-// instead means that the supervisor died, so kill this group, including us.
-static void guard_group(pid_t command, int control) {
-    if (setpgid(0, command) || dup2(control, 0) < 0 || close_range(1, ~0U, 0))
+// The guard lives outside both groups. Only a killed supervisor or relay
+// closes its socket without first releasing the command group.
+static void guard_group(int pg, int control) {
+    if (setpgid(0, 0) || dup2(control, 0) < 0 || dup2(pg, 1) < 0 || close_range(2, ~0U, 0))
         _exit(125);
     if (write(0, "R", 1) != 1) _exit(125);
     char released;
-    if (TEMP_FAILURE_RETRY(read(0, &released, 1)) != 1 || released != 'D') kill(0, SIGKILL);
+    if (TEMP_FAILURE_RETRY(read(0, &released, 1)) != 1 || released != 'D')
+        pidfd_send_signal(1, SIGKILL, NULL, PIDFD_SIGNAL_PROCESS_GROUP);
     _exit(0);
+}
+
+static int group_alive(void) {
+    return pidfd_send_signal(GROUP, 0, NULL, PIDFD_SIGNAL_PROCESS_GROUP) == 0;
+}
+
+// A provider can kill its group *after* collecting the command status.
+// Only surviving background jobs need a relay. Never retain provider fds.
+static void release_group(void) {
+    if (group_alive()) {
+        pid_t relay = fork();
+        if (relay > 0) return;
+        if (!relay) {
+            close(2);
+            while (group_alive()) poll(NULL, 0, 1000);
+            send(GUARD, "D", 1, MSG_NOSIGNAL);
+            _exit(0);
+        }
+        dprintf(2, "T3: Could not relay later signals to surviving background processes.\n");
+    }
+    send(GUARD, "D", 1, MSG_NOSIGNAL);
 }
 
 static void foreground(pid_t from, pid_t to) {
@@ -61,20 +82,38 @@ static long milliseconds(void) {
     return now.tv_sec * 1000 + now.tv_nsec / 1000000;
 }
 
+// The command is still gated. A startup failure cannot leave side effects.
+static int taps_ready(int fd, int pending) {
+    long deadline = milliseconds() + 15000;
+    struct pollfd control = { .fd = fd, .events = POLLIN };
+    while (pending) {
+        long left = deadline - milliseconds();
+        char stream;
+        if (left <= 0 || poll(&control, 1, left) <= 0 || recv(fd, &stream, 1, MSG_DONTWAIT) != 1)
+            return 0;
+        if (stream == '1') pending &= ~1;
+        if (stream == '2') pending &= ~2;
+    }
+    return 1;
+}
+
 // A tap acknowledges only after closing the delivered stream. Wait briefly
 // for log flush too, but a stuck logger cannot invalidate a delivery receipt.
 static int delivered(int pending, int status) {
+    long limit = milliseconds() + 10000;
     long deadline = milliseconds() + 4000;
     int open_writer = 0;
-    struct pollfd control = { .fd = 3, .events = POLLIN };
-    shutdown(3, SHUT_WR);
+    struct pollfd control = { .fd = OUTPUT, .events = POLLIN };
+    shutdown(OUTPUT, SHUT_WR);
     while (1) {
         long left = deadline - milliseconds();
         if (left <= 0) break;
         int ready = poll(&control, 1, left);
         if (ready < 0 && errno == EINTR) continue;
         char ack;
-        if (ready <= 0 || recv(3, &ack, 1, MSG_DONTWAIT) != 1) break;
+        if (ready <= 0 || recv(OUTPUT, &ack, 1, MSG_DONTWAIT) != 1) break;
+        long renewed = milliseconds() + 4000;
+        deadline = renewed < limit ? renewed : limit;
         if (ack == 'o' || ack == 'e') open_writer = 1;
         if (ack == 'O' || ack == 'o') pending &= ~1;
         if (ack == 'E' || ack == 'e') pending &= ~2;
@@ -101,7 +140,7 @@ static int supervise(void *args) {
     if (merged) capture[1] = 0;
 
     sigset_t signals, previous;
-    int forwarded[] = {SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGUSR1, SIGUSR2, SIGPIPE, SIGCHLD};
+    int forwarded[] = {SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGUSR1, SIGUSR2, SIGPIPE};
     sigemptyset(&signals);
     for (unsigned i = 0; i < sizeof(forwarded) / sizeof(*forwarded); i++)
         sigaddset(&signals, forwarded[i]);
@@ -127,11 +166,11 @@ static int supervise(void *args) {
         prctl(PR_SET_PDEATHSIG, SIGKILL);
         if (getppid() != owner) _exit(125);
         close(group[1]);
+        close(done[0]);
+        close(done[1]);
         char ready;
         if (TEMP_FAILURE_RETRY(read(group[0], &ready, 1)) != 1 || ready != 'R') _exit(125);
         close(group[0]);
-        close(done[0]);
-        close(done[1]);
         for (int i = 0; i < 2; i++) {
             if (pipes[i][0] < 0) continue;
             if (dup2(pipes[i][1], i + 1) < 0) _exit(125);
@@ -139,6 +178,8 @@ static int supervise(void *args) {
             close(pipes[i][1]);
         }
         if (merged && dup2(1, 2) < 0) _exit(125);
+        // The last child launched by the startup hook belongs to the old shell.
+        last_made_pid = -1;
         shell_pgrp = dollar_dollar_pid = getpid();
         set_ppid();
         sigprocmask(SIG_SETMASK, &previous, NULL);
@@ -150,18 +191,15 @@ static int supervise(void *args) {
     sigaddset(&signals, SIGTTOU);
     sigprocmask(SIG_BLOCK, &signals, NULL);
     if (setpgid(command, command)) _exit(125);
-    foreground(getpgrp(), command);
-    pid_t guard = fork();
-    if (guard < 0) _exit(125);
-    if (!guard) guard_group(command, group[1]);
-    close(group[1]);
+    int pg = pidfd_open(command, 0);
+    if (pg < 0 || pidfd_send_signal(pg, 0, NULL, PIDFD_SIGNAL_PROCESS_GROUP)) {
+        dprintf(2, "T3: Group pidfd support unavailable. Command was not run.\n");
+        _exit(125);
+    }
     for (int i = 0; i < 2; i++) {
         if (pipes[i][0] < 0) continue;
         pid_t tap = fork();
-        if (tap < 0) {
-            kill(command, SIGKILL);
-            _exit(125);
-        }
+        if (tap < 0) _exit(125);
         if (!tap) {
             // A stopped tap must release provider fds even on supervisor timeout.
             if (prctl(PR_SET_PDEATHSIG, SIGKILL) || getppid() != owner) _exit(125);
@@ -177,23 +215,51 @@ static int supervise(void *args) {
         }
     }
 
-    if (dup2(done[1], 3) < 0 || dup2(group[0], 4) < 0) _exit(125);
-    if (close_range(5, ~0U, 0)) _exit(125);
+    close(done[0]);
+    int streams = capture[0] | (capture[1] << 1);
+    // Cancellation while the interpreters are starting must not run the command.
+    sigdelset(&signals, SIGTTOU);
+    for (unsigned i = 0; i < sizeof(forwarded) / sizeof(*forwarded); i++)
+        signal(forwarded[i], SIG_DFL);
+    sigprocmask(SIG_UNBLOCK, &signals, NULL);
+    if (!taps_ready(done[1], streams)) {
+        dprintf(2, "T3: Output capture failed to start. Command was not run.\n");
+        _exit(125);
+    }
+    sigprocmask(SIG_BLOCK, &signals, NULL);
+    foreground(getpgrp(), command);
+    pid_t guard = fork();
+    if (guard < 0) _exit(125);
+    if (!guard) guard_group(pg, group[1]);
+    close(group[1]);
+    if (dup2(done[1], OUTPUT) < 0 || dup2(group[0], GUARD) < 0 || dup2(pg, GROUP) < 0) _exit(125);
+    if (close_range(GROUP + 1, ~0U, 0)) _exit(125);
     close(0);
     close(1);
-    if (group[0] == 2 || done[1] == 2) close(2);  // Never send diagnostics over a control socket.
-    int status = wait_for_command(command, &signals);
+    if (group[0] == 2 || done[1] == 2) close(2);
+
+    // Keep forwarding during drain as well as during the command itself.
+    struct sigaction action = { .sa_handler = forward_signal, .sa_flags = SA_RESTART };
+    sigemptyset(&action.sa_mask);
+    for (unsigned i = 0; i < sizeof(forwarded) / sizeof(*forwarded); i++)
+        sigaction(forwarded[i], &action, NULL);
+    sigprocmask(SIG_UNBLOCK, &signals, NULL);
+    int status;
+    pid_t exited;
+    do {
+        exited = TEMP_FAILURE_RETRY(waitpid(-1, &status, 0));
+        if (exited < 0) _exit(125);
+    } while (exited != command);
     foreground(command, getpgrp());
     signal(SIGCHLD, SIG_IGN);
-    int complete = delivered(capture[0] | (capture[1] << 1), status);
-    send(4, "D", 1, MSG_NOSIGNAL);
-    close(4);
-    close(3);
+    int complete = delivered(streams, status);
+    close(OUTPUT);
+    release_group();
+    close(GUARD);
     if (WIFSIGNALED(status)) {
         int sig = WTERMSIG(status);
         signal(sig, SIG_DFL);
         kill(getpid(), sig);
-        sigprocmask(SIG_UNBLOCK, &signals, NULL);
         _exit(128 + sig);
     }
     int code = WEXITSTATUS(status);

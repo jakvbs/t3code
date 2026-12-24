@@ -155,17 +155,27 @@ class Jobs(unittest.TestCase):
 
     def test_slow_consumer(self):
         # A provider pauses after the job finishes, with a full output pipe.
-        with self.shell("head -c 8192 /dev/zero", stdout=sp.PIPE, stderr=sp.PIPE, pipesize=4096) as p:
-            self.assertTrue(select.select([p.stdout], [], [], 3)[0])
-            select.select([], [], [], 1.1)
-            out, err = p.communicate(timeout=5)
-            self.assertEqual((len(out), err, p.returncode), (8192, b"", 0))
+        with self.shell("head -c 20480 /dev/zero", stdout=sp.PIPE, stderr=sp.PIPE,
+                        pipesize=4096, bufsize=0) as p:
+            # Progress at 1.1 s intervals outlasts the initial 4 s drain budget.
+            for _ in range(4):
+                self.assertTrue(select.select([p.stdout], [], [], 6)[0])
+                select.select([], [], [], 1.1)
+                self.assertEqual(p.stdout.read(4096), bytes(4096))
+            out, err = p.communicate(timeout=6)
+            self.assertEqual((len(out), err, p.returncode), (4096, b"", 0))
 
     def test_command_is_group_leader(self):
         script = "trap 'printf handled' TERM; kill -TERM -- -$$; printf done"
         with self.shell(script, start_new_session=True, stdout=sp.PIPE, stderr=sp.PIPE) as p:
             self.assertEqual(p.communicate(timeout=5), (b"handleddone", b""))
             self.assertEqual(p.returncode, 0)
+
+    def test_exit_trap_cleans_own_group(self):
+        script = "trap 'trap - TERM; kill -- -$$' EXIT; sleep .1 & printf x"
+        with self.shell(script, start_new_session=True, stdout=sp.PIPE, stderr=sp.PIPE) as p:
+            self.assertEqual(p.communicate(timeout=6), (b"x", b""))
+            self.assertEqual(p.returncode, -signal.SIGTERM)
 
     def test_group_signal_once(self):
         for sig in (signal.SIGINT, signal.SIGTERM):
@@ -205,6 +215,73 @@ class Jobs(unittest.TestCase):
                 self.assertEqual(os.read(read, 1), b"")
             finally:
                 p.stdin.close()
+
+    def test_provider_cleanup_after_command_exit(self):
+        # A pidfd pins the original provider group even after Popen reaps its leader.
+        for sig, redirect, draining in (
+            (signal.SIGTERM, True, False), (signal.SIGKILL, True, False),
+            (signal.SIGTERM, False, False), (signal.SIGKILL, False, False),
+            (signal.SIGTERM, False, True), (signal.SIGKILL, False, True),
+        ):
+            with self.subTest(sig=sig, redirect=redirect, draining=draining):
+                self.check_provider_cleanup(sig, redirect, draining)
+
+    def check_provider_cleanup(self, sig, redirect, draining):
+        read, release = os.pipe()
+        notice, write = os.pipe()
+        script = (f"cat <&{read}" + (" >/dev/null 2>&1" if redirect else "")
+                  + f' & echo "$$ $!" >&{write}; read -r go')
+        with self.shell(script, pass_fds=(read, write), stdin=sp.PIPE, stdout=sp.PIPE, stderr=sp.PIPE,
+                        start_new_session=True) as p:
+            os.close(read)
+            os.close(write)
+            handles = []
+            try:
+                self.assertTrue(select.select([notice], [], [], 6)[0])
+                command, child = map(int, os.read(notice, 64).split())
+                for pid in (p.pid, command, child):
+                    handles.append(os.pidfd_open(pid))
+                owner, leader, background = handles
+                p.stdin.write(b"go\n")
+                p.stdin.flush()
+                # POLLHUP requires reaping, beyond the initial exit notification.
+                reaped = select.poll()
+                reaped.register(leader, select.POLLHUP)
+                self.assertIn((leader, select.POLLHUP), reaped.poll(6000))
+                if not draining:
+                    self.assertEqual(p.wait(6), 0)
+                self.assertFalse(select.select([background], [], [], 0)[0])
+                signal.pidfd_send_signal(owner, sig, None, 4)  # PIDFD_SIGNAL_PROCESS_GROUP
+                self.assertTrue(select.select([background], [], [], 3)[0])
+            finally:
+                os.close(release)
+                os.close(notice)
+                for fd in handles:
+                    os.close(fd)
+                p.communicate(timeout=6)
+
+    def test_cancel_during_tap_start(self):
+        tap = self.root / "capture.py"
+        tap.write_text("import os, signal, sys\nif sys.argv[1] == 'stdout':\n"
+                       "    os.write(1, b'x')\n    signal.pause()\n" + tap.read_text())
+        with self.shell("touch ran", stdout=sp.PIPE, stderr=sp.PIPE) as p:
+            try:
+                self.assertTrue(select.select([p.stdout], [], [], 6)[0])
+                self.assertEqual(p.stdout.read(1), b"x")
+                p.terminate()
+                self.assertEqual(p.wait(5), -signal.SIGTERM)
+                self.assertFalse((self.root / "ran").exists())
+            finally:
+                if p.poll() is None:
+                    p.kill()
+
+    def test_slow_tap_start_precedes_command(self):
+        # Simulate both interpreters starting later than the old drain timeout.
+        tap = self.root / "capture.py"
+        tap.write_text("import time\ntime.sleep(4.2)\n" + tap.read_text())
+        with self.shell("printf out; printf err >&2", stdout=sp.PIPE, stderr=sp.PIPE) as p:
+            self.assertEqual(p.communicate(timeout=12), (b"out", b"err"))
+            self.assertEqual(p.returncode, 0)
 
     def test_foreground_terminal(self):
         import fcntl
@@ -251,24 +328,31 @@ class Jobs(unittest.TestCase):
                     self.assertIn(b"delivery incomplete", err)
                     self.assertEqual(p.returncode, status)
         (self.root / "capture.py").unlink()
-        with self.shell("printf x; exit 0", stdout=sp.PIPE, stderr=sp.PIPE) as p:
-            self.assertEqual(p.wait(5), 125)
+        with self.shell("touch ran; printf x; exit 0", stdout=sp.PIPE, stderr=sp.PIPE) as p:
+            self.assertIn(b"not run", p.communicate(timeout=6)[1])
+            self.assertEqual(p.returncode, 125)
+            self.assertFalse((self.root / "ran").exists())
 
     def test_stalled_tap(self):
         tap = self.root / "capture.py"
-        tap.write_text("import os, signal, sys\n"
-                       "if sys.argv[1] == 'stderr':\n"
-                       "    os.kill(os.getpid(), signal.SIGSTOP)\n" + tap.read_text())
+        # Stall after readiness so this still exercises the post-exit deadline.
+        tap.write_text(tap.read_text().replace(
+            "    remaining = deadline = None",
+            "    if sys.argv[1] == 'stderr':\n        import signal\n        os.kill(os.getpid(), signal.SIGSTOP)\n"
+            "    remaining = deadline = None", 1))
         with self.shell("printf ok; printf lost >&2", stdout=sp.PIPE, stderr=sp.PIPE, start_new_session=True) as p:
+            group = os.pidfd_open(p.pid)
             try:
-                self.assertEqual(p.wait(6), 125)
-                out, err = p.communicate(timeout=1)
+                self.assertEqual(p.wait(12), 125)
+                out, err = p.communicate(timeout=2)
                 self.assertEqual(out, b"ok")
+                self.assertIn(b"exited 0", err)
                 self.assertIn(b"delivery incomplete", err)
             except sp.TimeoutExpired:
-                # The pre-fix supervisor and its stopped tap both need releasing.
-                os.killpg(p.pid, signal.SIGKILL)
+                signal.pidfd_send_signal(group, signal.SIGKILL, None, 4)
                 raise
+            finally:
+                os.close(group)
 
     def test_stalled_log_does_not_block_delivery(self):
         tap = self.root / "capture.py"

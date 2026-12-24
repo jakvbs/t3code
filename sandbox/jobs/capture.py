@@ -112,6 +112,8 @@ def forward(chunk):
         if not writable and not select.select([], [1], [], WRITE_IDLE)[1]:
             return len(data)
         data = data[os.write(1, data[:select.PIPE_BUF]):]
+        if not writable:
+            os.write(3, b"+")  # Renew the drain timeout after backpressure clears.
     return 0
 
 
@@ -162,7 +164,7 @@ def enqueue(messages, batch, dropped, final, drained):
     flushed = threading.Event() if drained or final else None
     messages.put_nowait((batch, final, dropped, flushed))
     if flushed:
-        flushed.wait(0.4)
+        flushed.wait(1.0 if dropped else 0.4)
 
 
 def main():
@@ -178,6 +180,7 @@ def main():
     poll = select.poll()
     poll.register(0, select.POLLIN)
     poll.register(3, select.POLLIN)
+    os.write(3, b"1" if sys.argv[1] == "stdout" else b"2")
     remaining = deadline = None
     forwarding = True
     batch = bytearray()
