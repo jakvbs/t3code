@@ -49,7 +49,7 @@ export function assertSandbox(platform: string, env: NodeJS.ProcessEnv, host?: s
     !installed("/opt/t3/workspaces/enter.py") ||
     !NodeFS.lstatSync("/run/t3-workspaces/control.sock", { throwIfNoEntry: false })?.isSocket() ||
     env.T3CODE_JOB_RUNTIME !== "/opt/t3/jobs" ||
-    !["scope.sh", "entry.sh", "bash", "capture.py", "deadline.py"].every((file) =>
+    !["scope.sh", "entry.sh", "bash", "supervise.so", "capture.py", "deadline.py"].every((file) =>
       installed("/opt/t3/jobs/" + file),
     ) ||
     !NodeFS.existsSync("/sys/fs/cgroup/cgroup.controllers") ||

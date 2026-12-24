@@ -3,7 +3,7 @@
 t3_enter_job() {
   # The initial provider may be a Bash script or an exec wrapper. It stays in runtime.
   [[ "$BASHPID" != "${T3_PROVIDER_PID:-}" ]] || return 0
-  local line base tag dir leader
+  local line base tag dir
   read -r line < /proc/self/cgroup || return 1
   base=/sys/fs/cgroup${line#0::}
   [[ ${base##*/} == runtime ]] || return 0
@@ -32,11 +32,10 @@ t3_enter_job() {
   [[ "$tag" =~ ^[a-zA-Z0-9_:.-]{1,140}$ ]] || tag=_
   dir=$(mktemp -d "$base/job.$tag.XXXXXXXXXXXX") || return 1
   echo "$BASHPID" > "$dir/cgroup.procs" || return 1
-  leader=$BASHPID
-  # The taps stay in this cgroup. Fork so a plain "wait" never waits on its own output.
-  # Preserve real TTYs, including prompts, line discipline, colour and window resizing.
-  [[ -t 1 ]] || exec > >(/usr/bin/setsid -f /usr/bin/python3 -I /opt/t3/jobs/capture.py stdout "$leader")
-  [[ -t 2 ]] || exec 2> >(/usr/bin/setsid -f /usr/bin/python3 -I /opt/t3/jobs/capture.py stderr "$leader" >&2)
+  [[ -t 1 && -t 2 ]] && return 0
+  enable -f /opt/t3/jobs/supervise.so t3_supervise || return 1
+  t3_supervise || return 1
+  enable -d t3_supervise
 }
 t3_enter_job || exit 125
 unset -f t3_enter_job

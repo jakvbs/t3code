@@ -1,12 +1,14 @@
 """Non-PTY output tap. The provider keeps the original bytes and the command's exit status."""
 import codecs
 import ctypes
+import fcntl
 import hashlib
 import os
 import re
 import select
 import sqlite3
 import sys
+import termios
 import time
 
 # Each job retains the most recent 128 KiB / 256 chunks. Never persist argv or env.
@@ -97,33 +99,77 @@ def append(db, job, stream, body, dropped):
                        (job[0], total - MAX_BYTES, job[0], MAX_CHUNKS))
 
 
+def forward(chunk):
+    data = memoryview(chunk)
+    while data:
+        # Wait for the consumer or command exit. A consumer waiting for us
+        # before reading a full pipe must not hold the supervisor forever.
+        _, writable, _ = select.select([3], [1], [])
+        if not writable and not select.select([], [1], [], 0.5)[1]:
+            return len(data)
+        data = data[os.write(1, data[:select.PIPE_BUF]):]
+    return 0
+
+
+def batches():
+    poll = select.poll()
+    poll.register(0, select.POLLIN)
+    poll.register(3, select.POLLIN)
+    remaining = None
+    forwarding = True
+    queue = bytearray()
+    while True:
+        if remaining is None:
+            events = dict(poll.poll())
+            if 3 in events:
+                # After the leader exits, drain exactly the bytes already committed.
+                # Descendants may keep writing or hold both pipes open indefinitely.
+                remaining = int.from_bytes(fcntl.ioctl(0, termios.FIONREAD, bytes(4)), sys.byteorder)
+        chunk = os.read(0, 16384 if remaining is None else min(remaining, 16384))
+        if remaining is not None:
+            remaining -= len(chunk)
+        missed = forward(chunk) if forwarding and chunk else 0
+        queue.extend(chunk)
+        if chunk and not missed and remaining != 0:
+            if len(queue) < 16384 and (remaining is not None or poll.poll(20)):
+                continue
+            yield queue, False, 0
+        elif forwarding and (missed or remaining == 0):
+            # Report inherited writers via the existing Jobs truncation indicator.
+            if not missed and dict(poll.poll(0)).get(0) == select.POLLHUP:
+                yield queue, True, 0
+                return
+            yield queue, False, missed or 1
+            # A surviving writer keeps its reader for logging only.
+            os.close(1)
+            poll.unregister(3)
+            os.close(3)
+            forwarding = False
+            remaining = None
+        else:
+            yield queue, True, 0
+            return
+        queue.clear()
+
+
 def main():
     os.umask(0o077)
-    os.closerange(3, 1048576)
     ctypes.CDLL(None).prctl(15, b"t3-log", 0, 0, 0)
     db = None
     dropped = 0
-    queue = bytearray()
     last_try = 0
     stream = sys.argv[1]
     utf8 = codecs.getincrementaldecoder("utf-8")(errors="replace")
-    while True:
-        chunk = os.read(0, 16384)
-        if chunk:
-            data = memoryview(chunk)
-            while data:
-                data = data[os.write(1, data):]
-            queue.extend(chunk)
-            if len(queue) < 16384 and select.select([0], [], [], 0.02)[0]:
-                continue
+    for queue, final, incomplete in batches():
+        dropped += incomplete
         try:
-            if db is None and (not chunk or time.monotonic() - last_try > 0.5):
+            if db is None and (final or time.monotonic() - last_try > 0.5):
                 last_try = time.monotonic()
                 job = identity()
                 db = connect(os.environ["T3_JOB_DB"])
             # A terminal glyph may cross two writes or two browser polls.
             # Only the stored copy is decoded. The forwarded file descriptors stay byte-exact.
-            body = utf8.decode(queue, final=not chunk).encode()
+            body = utf8.decode(queue, final=final).encode()
             if db is not None:
                 append(db, job, stream, body, dropped)
                 dropped = 0
@@ -135,9 +181,6 @@ def main():
             if db is not None:
                 db.close()
                 db = None
-        queue.clear()
-        if not chunk:
-            break
     if db is not None:
         db.close()
 
