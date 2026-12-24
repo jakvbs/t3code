@@ -150,12 +150,11 @@ function ThreadLineageRowList(props: {
   };
   return (
     <>
-      {/* ScrollArea's max-height viewport measures badly inside this scrolling panel. */}
       <ul
         ref={listRef}
         tabIndex={-1}
         aria-label={gt`Related threads`}
-        className="m-0 max-h-[13.5rem] list-none overflow-y-auto p-0 outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/70 has-data-workflow-expanded:max-h-[min(28rem,55dvh)]"
+        className="m-0 list-none p-0 outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/70"
       >
         {props.children}
       </ul>
@@ -1213,16 +1212,6 @@ export const ThreadRelationshipsPanel = memo(function ThreadRelationshipsPanel(p
             runningCount > 0
               ? gt`Lineage · ${{ runningCount }} running`
               : gt({ context: "thread details section: parent and child agents" })`Lineage`
-          }
-          // A lone "Previous agents" row names itself; the heading returns for status or actions.
-          showHeading={
-            hasSubagents ||
-            runningCount > 0 ||
-            canDetach ||
-            related.length > 0 ||
-            active.length > 0 ||
-            remoteActive.length > 0 ||
-            delegatedFrom !== undefined
           }
           data-thread-relationships-panel
           actions={

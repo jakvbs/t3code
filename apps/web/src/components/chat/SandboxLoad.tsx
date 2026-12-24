@@ -90,11 +90,7 @@ export function SandboxLoad({
     }
   };
   return (
-    <ThreadDetailsSection
-      headingId="thread-details-machine-load-heading"
-      title={gt`Machine load`}
-      showHeading={false}
-    >
+    <ThreadDetailsSection headingId="thread-details-machine-load-heading" title={gt`Machine load`}>
       <div className="mx-1 mb-1 grid grid-cols-3 gap-0.5 rounded-lg bg-muted/60 p-0.5">
         {(["session", "sandbox", "host"] as const).map((key) => (
           <Button
@@ -194,7 +190,7 @@ export function SandboxLoad({
             <summary className="cursor-pointer rounded-sm py-1 text-muted-foreground focus-visible:ring-inset focus-visible:ring-2 focus-visible:ring-ring">
               {count === 1 ? gt`1 process` : gt`${{ count }} processes`}
             </summary>
-            <div className="grid max-h-44 grid-cols-[1fr_auto_auto] gap-x-2 gap-y-1 overflow-y-auto py-1 tabular-nums">
+            <div className="grid grid-cols-[1fr_auto_auto] gap-x-2 gap-y-1 py-1 tabular-nums">
               <span className="text-muted-foreground">{gt`Process`}</span>
               <span className="text-right text-muted-foreground">PID</span>
               <span

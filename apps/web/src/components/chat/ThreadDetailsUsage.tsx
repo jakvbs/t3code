@@ -158,14 +158,7 @@ export function ThreadDetailsUsage({
   if (!resolved && quotas.length === 0) return null;
 
   return (
-    <ThreadDetailsSection
-      headingId="thread-details-usage-heading"
-      title={gt`Usage limits`}
-      showHeading={false}
-      data-thread-details-compact-rows={
-        limits?.needsUsageAccess || rows.length === 0 ? true : undefined
-      }
-    >
+    <ThreadDetailsSection headingId="thread-details-usage-heading" title={gt`Usage limits`}>
       <div
         ref={limitsRef}
         className="grid grid-cols-[auto_minmax(3rem,1fr)_auto] gap-x-3 gap-y-1 text-xs"
@@ -363,12 +356,7 @@ export function ThreadDetailsContext({ usage }: { readonly usage: ContextWindowS
   const locale = useFormattingLocale();
   const usedTokens = formatContextWindowTokens(usage.usedTokens, locale);
   return (
-    <ThreadDetailsSection
-      headingId="thread-details-context-heading"
-      title={gt`Context window`}
-      showHeading={false}
-      data-thread-details-compact-rows
-    >
+    <ThreadDetailsSection headingId="thread-details-context-heading" title={gt`Context window`}>
       <div className="grid grid-cols-[auto_minmax(3rem,1fr)_auto] gap-x-3 text-xs">
         <UsageRow
           label={gt({ context: "context window row label" })`Context`}

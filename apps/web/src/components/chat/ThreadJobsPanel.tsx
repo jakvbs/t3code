@@ -157,7 +157,7 @@ export function ThreadJobsPanel({
         <p className="px-2.5 text-xs text-muted-foreground">{gt`No running jobs`}</p>
       ) : null}
       {rows.length ? (
-        <div className="max-h-96 divide-y divide-border/60 overflow-y-auto">
+        <div className="divide-y divide-border/60">
           {rows.map(({ job, label, command, background, processes, ports: jobPorts }) => (
             <div key={job.id} className="py-1">
               <div className="flex items-start gap-1">
@@ -216,7 +216,7 @@ export function ThreadJobsPanel({
         />
       ) : null}
       {historyOpen && canView ? (
-        <div className="mt-1 max-h-56 overflow-y-auto border-t border-border/60 pt-1.5">
+        <div className="mt-1 border-t border-border/60 pt-1.5">
           <div className="px-2.5 py-1 text-xs text-muted-foreground">
             {history.error
               ? gt`Could not load history`
