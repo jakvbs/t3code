@@ -1,6 +1,11 @@
 import { vi } from "vite-plus/test";
 import * as OuterSandbox from "../process/outerSandbox.ts";
-import * as SessionWorkspace from "../process/sessionWorkspace.ts";
+import {
+  prepareWorkspace,
+  restoreWorkspace,
+  restoreWorkspacePath,
+} from "../process/sessionWorkspace.ts";
+import * as Control from "../process/workspaceControl.ts";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
@@ -13,6 +18,7 @@ import {
   RunId,
   ThreadId,
 } from "@t3tools/contracts/baseSchemas";
+import { VcsProcessExitError } from "@t3tools/contracts/vcs";
 import { OrchestrationGetTurnDiffResult } from "@t3tools/contracts/checkpointDiff";
 import type {
   OrchestrationV2Checkpoint,
@@ -20,6 +26,8 @@ import type {
   OrchestrationV2Run,
 } from "@t3tools/contracts/orchestrationV2";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
+import * as Deferred from "effect/Deferred";
+import * as Fiber from "effect/Fiber";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -282,13 +290,17 @@ it.effect.each([
   },
 );
 
-it.effect("shares the turn and full-thread diff budget across real Git batches", () => {
+function gitLayer() {
   const layerVcsProcess = VcsProcess.layer.pipe(Layer.provide(NodeServices.layer));
   const layerStore = Layer.fresh(CheckpointStore.layer).pipe(
     Layer.provide(Layer.fresh(VcsDriverRegistry.layer).pipe(Layer.provide(layerVcsProcess))),
     Layer.provide(Layer.merge(NodeCrypto.layer, NodeServices.layer)),
   );
-  const layerTest = Layer.mergeAll(layerProjectionRuntime(), layerStore, layerVcsProcess);
+  return Layer.mergeAll(layerProjectionRuntime(), layerStore, layerVcsProcess);
+}
+
+it.effect("shares the turn and full-thread diff budget across real Git batches", () => {
+  const layerTest = gitLayer();
 
   return Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
@@ -390,30 +402,34 @@ it.effect("shares the turn and full-thread diff budget across real Git batches",
   }).pipe(Effect.provide(layerTest));
 });
 
-it.effect("never reads stale station or sibling scopes for a private turn", () => {
-  const calls = new Set<string>();
-  const layer = queryLayer({
-    diffCheckpoints: ({ cwd }) =>
-      Effect.sync(() => {
-        calls.add(cwd);
-        return "patch";
-      }),
-  });
-  return Effect.gen(function* () {
+it.effect("restores a cold private workspace on the first turn or full diff", () =>
+  Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
-    const home = yield* fs.makeTempDirectoryScoped();
-    using _active = vi.spyOn(OuterSandbox, "sandboxActive").mockReturnValue(true);
-    using _private = vi.spyOn(SessionWorkspace, "workspaceHome").mockReturnValue(home);
+    const tmp = yield* fs.makeTempDirectoryScoped();
+    const home = tmp + "/home";
     const root = home + "/.repos";
-    const own = root + "/web";
-    yield* fs.makeDirectory(own + "/.git", { recursive: true });
-    yield* fs.writeFileString(own + "/.git/HEAD", "ref: refs/heads/main");
+    const cwd = root + "/web";
+    yield* fs.makeDirectory(cwd, { recursive: true });
+    const vcs = yield* VcsProcess.VcsProcess;
+    const store = yield* CheckpointStore.CheckpointStore;
+    const git = (args: string[]) =>
+      vcs.run({ operation: "CheckpointDiffQuery.test.git", command: "git", cwd, args });
+    yield* git(["init"]);
+    yield* git(["config", "user.email", "test@test.com"]);
+    yield* git(["config", "user.name", "Test"]);
+    yield* fs.writeFileString(cwd + "/README.md", "old\n");
+    yield* git(["add", "."]);
+    yield* git(["commit", "-m", "initial"]);
+    const from = CheckpointRef.make("refs/t3/test/before");
+    yield* store.captureCheckpoint({ cwd, checkpointRef: from });
+    yield* fs.writeFileString(cwd + "/README.md", "private edit\n");
+    yield* store.captureCheckpoint({ cwd, checkpointRef: secondRef });
     const seed = defaultSeed();
-    const scopes = [own, "/Users/jakub/.repos/web", home + "/sibling/web"].map((cwd, index) =>
-      makeCheckpointScope(threadId, CheckpointScopeId.make("repo-" + index), NOW, {
+    const scopes = [cwd, "/Users/jakub/.repos/web", tmp + "/sibling/web"].map((path, i) =>
+      makeCheckpointScope(threadId, CheckpointScopeId.make("repo-" + i), NOW, {
         kind: "manual",
-        cwd,
-        repositoryPath: cwd,
+        cwd: path,
+        repositoryPath: path,
         advancesAppRunCount: false,
       }),
     );
@@ -423,20 +439,144 @@ it.effect("never reads stale station or sibling scopes for a private turn", () =
       checkpoints: [
         ...seed.checkpoints.map((checkpoint) => ({ ...checkpoint, status: "missing" as const })),
         ...scopes.flatMap((scope) => [
-          makeCheckpoint(threadId, scope.id, 0, NOW),
-          makeCheckpoint(threadId, scope.id, 1, NOW, { runId: firstRunId }),
+          makeCheckpoint(threadId, scope.id, 0, NOW, { ref: from }),
+          makeCheckpoint(threadId, scope.id, 1, NOW, { runId: firstRunId, ref: secondRef }),
         ]),
       ],
     });
-    const query = yield* CheckpointDiffQuery.CheckpointDiffQuery;
-    const result = yield* query.getTurnDiff({ threadId, fromTurnCount: 0, toTurnCount: 2 });
-    assert.deepEqual([...calls], [own]);
-    assert.deepEqual(
-      result.repositories?.map((repo) => repo.relativePath),
-      ["web"],
+    const query = yield* CheckpointDiffQuery.make;
+    using _active = vi.spyOn(OuterSandbox, "sandboxActive").mockReturnValue(true);
+    using _private = vi.spyOn(Control, "ownerHome").mockReturnValue(home);
+    const owner = OuterSandbox.scopeOwner(threadId);
+    const reply = JSON.stringify({
+      id: "a".repeat(32),
+      owner,
+      image: "check",
+      parent: null,
+      created: 1,
+    });
+    using manager = vi.spyOn(Control, "workspaceCommand").mockImplementation((request) => {
+      assert.deepEqual(request, { op: "restore", owner });
+      return fs.rename(tmp + "/volume", home).pipe(Effect.orDie, Effect.as(reply));
+    });
+    const input = { threadId, fromTurnCount: 0, toTurnCount: 2 };
+    for (const read of [query.getTurnDiff(input), query.getFullThreadDiff(input)]) {
+      yield* fs.rename(home, tmp + "/volume");
+      const result = yield* read;
+      assert.deepEqual(
+        result.repositories?.map((repo) => repo.relativePath),
+        ["web"],
+      );
+      assert.include(result.repositories![0]!.diff, "+private edit");
+    }
+    manager.mockReturnValue(Effect.succeed(reply));
+    {
+      const diff = store.diffCheckpoints;
+      const failure = new VcsProcessExitError({
+        operation: "diff",
+        command: "git diff",
+        cwd,
+        exitCode: 1,
+        detail: "patch failed",
+      });
+      using _patch = vi
+        .spyOn(store, "diffCheckpoints")
+        .mockImplementation((request) =>
+          request.format === "numstat" ? diff(request) : Effect.fail(failure),
+        );
+      assert.strictEqual(yield* query.getTurnDiff(input).pipe(Effect.flip), failure);
+    }
+    yield* git(["update-ref", secondRef, from]);
+    assert.deepEqual((yield* query.getTurnDiff(input)).repositories, []);
+    yield* git(["update-ref", "-d", from]);
+    const missing = yield* query.getFullThreadDiff(input).pipe(Effect.flip);
+    assert.instanceOf(missing, CheckpointRefUnavailableError);
+    assert.equal(missing.checkpoint, "from");
+    yield* git(["update-ref", from, secondRef]);
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    yield* projections.apply(
+      checkpointCapturedEvent(
+        "missing-baseline",
+        makeCheckpoint(threadId, scopes[0]!.id, 0, NOW, { ref: from, status: "missing" }),
+      ),
     );
-  }).pipe(Effect.provide(layer));
-});
+    const baseline = yield* query.getTurnDiff(input).pipe(Effect.flip);
+    assert.instanceOf(baseline, CheckpointRefUnavailableError);
+    assert.equal(baseline.checkpoint, "from");
+    yield* fs.rename(home, tmp + "/volume");
+    assert.instanceOf(
+      yield* query.getTurnDiff(input).pipe(Effect.flip),
+      Control.WorkspaceUnavailable,
+    );
+    manager.mockReturnValue(
+      Effect.fail(new Control.WorkspaceUnavailable({ message: "Owner missing" })),
+    );
+    assert.instanceOf(
+      yield* query.getFullThreadDiff(input).pipe(Effect.flip),
+      Control.WorkspaceUnavailable,
+    );
+  }).pipe(Effect.provide(gitLayer())),
+);
+
+it.effect("shares only in-flight restores of the same owner and never a run assignment", () =>
+  Effect.gen(function* () {
+    using _active = vi.spyOn(OuterSandbox, "sandboxActive").mockReturnValue(true);
+    const started = yield* Deferred.make<void>();
+    const finish = yield* Deferred.make<void>();
+    const owner = OuterSandbox.scopeOwner(threadId);
+    const row = (key: string) =>
+      JSON.stringify({ owner: key, id: "a".repeat(32), image: "check", parent: null, created: 1 });
+    using manager = vi
+      .spyOn(Control, "workspaceCommand")
+      .mockImplementation((request) =>
+        request.op === "restore" && request.owner === owner
+          ? Deferred.succeed(started, undefined).pipe(
+              Effect.andThen(Deferred.await(finish)),
+              Effect.as(row(owner)),
+            )
+          : Effect.succeed(row(request.owner!)),
+      );
+    const first = yield* restoreWorkspace(threadId).pipe(
+      Effect.forkChild({ startImmediately: true }),
+    );
+    yield* Deferred.await(started);
+    const second = yield* restoreWorkspace(threadId).pipe(
+      Effect.forkChild({ startImmediately: true }),
+    );
+    const path = Control.ownerHome(owner) + "/.repos/web";
+    const pathRead = yield* restoreWorkspacePath(path, threadId).pipe(
+      Effect.forkChild({ startImmediately: true }),
+    );
+    assert.instanceOf(
+      yield* restoreWorkspacePath(path, "other").pipe(Effect.flip),
+      Control.WorkspaceUnavailable,
+    );
+    const other = yield* restoreWorkspace("other");
+    assert.equal(other.owner, OuterSandbox.scopeOwner("other"));
+    yield* prepareWorkspace(threadId, undefined, undefined, firstRunId);
+    yield* prepareWorkspace(threadId, undefined, undefined, secondRunId);
+    yield* Deferred.succeed(finish, undefined);
+    yield* Fiber.join(pathRead);
+    assert.deepEqual(yield* Fiber.join(first), yield* Fiber.join(second));
+    assert.deepEqual(
+      manager.mock.calls.map(([request]) => request),
+      [
+        { op: "restore", owner },
+        { op: "restore", owner: other.owner },
+        { op: "prepare", owner, revision: OuterSandbox.scopeOwner(firstRunId) },
+        { op: "prepare", owner, revision: OuterSandbox.scopeOwner(secondRunId) },
+      ],
+    );
+    for (const invalid of ["{}", row(other.owner)]) {
+      manager.mockReturnValueOnce(Effect.succeed(invalid));
+      assert.instanceOf(
+        yield* restoreWorkspace(threadId).pipe(Effect.flip),
+        Control.WorkspaceUnavailable,
+      );
+    }
+    assert.equal((yield* restoreWorkspace(threadId)).owner, owner);
+  }),
+);
 
 it.effect("adds a patch for each tracked repository that changed in the range", () => {
   const seed = defaultSeed();

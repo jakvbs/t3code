@@ -2,7 +2,7 @@ import {
   jobOutputDirectory,
   prepareWorkspace,
   sessionProjectRoot,
-  workspaceHome,
+  restoreWorkspace,
 } from "./process/sessionWorkspace.ts";
 import { sandboxActive } from "./process/outerSandbox.ts";
 import { revokeHost } from "./process/hostBridge.ts";
@@ -184,6 +184,7 @@ import * as RpcGroup from "effect/rpc/RpcGroup";
 import * as RpcSerialization from "effect/rpc/RpcSerialization";
 import * as RpcServer from "effect/rpc/RpcServer";
 
+import type { CheckpointServiceError } from "./checkpointing/Errors.ts";
 import * as CheckpointDiffQuery from "./checkpointing/CheckpointDiffQuery.ts";
 import * as CheckpointStore from "./checkpointing/CheckpointStore.ts";
 import * as NativeChildWorkQuery from "./orchestration-v2/NativeChildWorkQuery.ts";
@@ -2282,6 +2283,23 @@ export const refreshGitStatus = (
     .refreshStatus(cwd)
     .pipe(Effect.ignoreCause({ log: true }), Effect.forkDetach, Effect.asVoid);
 
+function diffFailureMessage(cause: CheckpointServiceError, fallback: string) {
+  switch (cause._tag) {
+    case "WorkspaceUnavailable":
+      return "The private workspace is unavailable. Try again when it can be mounted.";
+    case "CheckpointRefUnavailableError":
+      return cause.checkpoint === "from"
+        ? "The checkpoint baseline for this diff is unavailable."
+        : "The ending checkpoint for this diff is unavailable.";
+    case "VcsProcessExitError":
+    case "VcsProcessSpawnError":
+    case "VcsProcessTimeoutError":
+      return "Git could not compare the checkpoints for this diff.";
+    default:
+      return fallback;
+  }
+}
+
 const captureBeforeCheckout = (operation: string, cwd: string) =>
   Effect.context<Effect.Services<ReturnType<typeof assertCheckoutIdle>>>().pipe(
     Effect.map((services) => assertCheckoutIdle(operation, cwd).pipe(Effect.provide(services))),
@@ -3544,18 +3562,29 @@ const layerWsRpc = (
         const prepareSessionWorkspace = Effect.fn("ws.prepareSessionWorkspace")(function* (
           threadId: ThreadId,
         ) {
-          const { thread } = yield* orchestrationEngine.getThreadRecords(threadId, []);
+          const { thread, runs } = yield* orchestrationEngine.getThreadRecords(threadId, ["runs"], {
+            latestRunLimit: 1,
+          });
           if (thread.deletedAt !== null) return null;
           const project = yield* projectService.getShell(thread.projectId);
           const cwd = thread.worktreePath ?? Option.getOrUndefined(project)?.workspaceRoot;
-          yield* prepareWorkspace(
-            threadId,
-            thread.lineage.parentThreadId,
-            thread.workspacePredecessor,
-            undefined,
-            cwd,
-          );
-          return { sessionHome: workspaceHome(threadId), workspaceRoot: cwd };
+          const latest = runs[0];
+          const newSession =
+            !latest ||
+            (latest.ordinal === 1 &&
+              (latest.status === "preparing" ||
+                latest.status === "queued" ||
+                latest.status === "starting"));
+          const workspace = yield* newSession
+            ? prepareWorkspace(
+                threadId,
+                thread.lineage.parentThreadId,
+                thread.workspacePredecessor,
+                undefined,
+                cwd,
+              )
+            : restoreWorkspace(threadId);
+          return workspace ? { sessionHome: workspace.home, workspaceRoot: cwd } : null;
         });
         const setSessionPaused = Effect.fn("ws.setSessionPaused")(
           function* (threadId: ThreadId, paused: boolean) {
@@ -3856,7 +3885,7 @@ const layerWsRpc = (
               Effect.mapError(
                 (cause) =>
                   new OrchestrationGetTurnDiffError({
-                    message: "Failed to load turn diff",
+                    message: diffFailureMessage(cause, "Failed to load turn diff"),
                     cause,
                   }),
               ),
@@ -3866,7 +3895,7 @@ const layerWsRpc = (
               Effect.mapError(
                 (cause) =>
                   new OrchestrationGetFullThreadDiffError({
-                    message: "Failed to load full thread diff",
+                    message: diffFailureMessage(cause, "Failed to load full thread diff"),
                     cause,
                   }),
               ),

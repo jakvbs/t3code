@@ -53,7 +53,7 @@ import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import * as ProjectFaviconResolver from "../project/ProjectFaviconResolver.ts";
 import * as BuiltInDrivers from "../sourceControl/builtInDrivers.ts";
-import { workspaceFilePath } from "../process/sessionWorkspace.ts";
+import { restoreWorkspacePath, workspaceFilePath } from "../process/sessionWorkspace.ts";
 import { isWithinRoot } from "../workspace/KnownWorkspaces.ts";
 import * as WorkspacePaths from "../workspace/WorkspacePaths.ts";
 import { toHostDrivePath } from "../workspace/hostDrivePath.ts";
@@ -748,6 +748,11 @@ export const issueAssetUrl = Effect.fn("AssetAccess.issueAssetUrl")(function* (i
           ? expandHomePath(input.resource.path, yield* HostProcess.HomeDirectory)
           : yield* toHostDrivePath(input.resource.path);
       if (path.isAbsolute(hostPath)) {
+        yield* restoreWorkspacePath(hostPath).pipe(
+          Effect.mapError(
+            (cause) => new AssetWorkspaceResolutionError({ resource: input.resource, cause }),
+          ),
+        );
         const finalized = yield* finalizeAbsoluteMediaFileAsset({
           requestedPath: hostPath,
           workspaceRoot: draftWorkspaceRoot,

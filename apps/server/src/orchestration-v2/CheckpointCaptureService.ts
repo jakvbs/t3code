@@ -128,7 +128,15 @@ export const layer: Layer.Layer<
       const repositoryScopes =
         sideChat || context.thread === undefined
           ? []
-          : yield* checkpoints.repositoryScopes({ rootScope: scope, ...context.thread });
+          : sessionRepositoryRoot(scope)
+            ? yield* checkpoints.repositoryScopesIfReadable({ rootScope: scope, ...context.thread })
+            : yield* checkpoints.repositoryScopes({ rootScope: scope, ...context.thread });
+      if (repositoryScopes === null) {
+        return yield* new CheckpointCaptureExecutionError({
+          ...input,
+          cause: "The private workspace could not be read.",
+        });
+      }
       const nested =
         repositoryScopes.length === 0 || sessionRepositoryRoot(scope)
           ? undefined

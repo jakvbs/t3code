@@ -1,5 +1,5 @@
 import { sandboxActive } from "../../process/outerSandbox.ts";
-import { workspaceHome } from "../../process/sessionWorkspace.ts";
+import { restoreWorkspace } from "../../process/sessionWorkspace.ts";
 import { withCodexForkHistory } from "../../provider/CodexForkHistory.ts";
 import * as CodexSampleUsage from "../../usage/CodexSampleUsage.ts";
 import {
@@ -11794,14 +11794,25 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                           input.threadId === threadInput.targetThreadId &&
                           boundary.lastTurnId !== undefined
                         ) {
-                          return withCodexForkHistory(
-                            {
-                              sourceHome: workspaceHome(source),
-                              targetHome: workspaceHome(threadInput.targetThreadId),
-                              nativeThreadId: threadId,
-                              lastTurnId: boundary.lastTurnId,
-                            },
-                            fork,
+                          const lastTurnId = boundary.lastTurnId;
+                          return Effect.all(
+                            [
+                              restoreWorkspace(source),
+                              restoreWorkspace(threadInput.targetThreadId),
+                            ],
+                            { concurrency: 2 },
+                          ).pipe(
+                            Effect.flatMap(([from, to]) =>
+                              withCodexForkHistory(
+                                {
+                                  sourceHome: from.home,
+                                  targetHome: to.home,
+                                  nativeThreadId: threadId,
+                                  lastTurnId,
+                                },
+                                fork,
+                              ),
+                            ),
                           );
                         }
                         return Effect.fail(cause);

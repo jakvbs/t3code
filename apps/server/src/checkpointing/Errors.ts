@@ -2,6 +2,7 @@ import { NonNegativeInt, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { VcsError } from "@t3tools/contracts/vcs";
 import * as Schema from "effect/Schema";
 
+import type { WorkspaceUnavailable } from "../process/workspaceControl.ts";
 import type { ProjectionRepositoryError } from "../persistence/Errors.ts";
 
 export const CheckpointDiffOperation = Schema.Literals([
@@ -72,6 +73,7 @@ export class CheckpointRefUnavailableError extends Schema.TaggedError<Checkpoint
     threadId: ThreadId,
     turnCount: NonNegativeInt,
     checkpoint: Schema.Literals(["from", "to"]),
+    cause: Schema.optional(Schema.Defect()),
   },
 ) {
   override get message(): string {
@@ -82,6 +84,7 @@ export class CheckpointRefUnavailableError extends Schema.TaggedError<Checkpoint
 export type CheckpointStoreError = VcsError;
 
 export type CheckpointServiceError =
+  | WorkspaceUnavailable
   | CheckpointStoreError
   | ProjectionRepositoryError
   | CheckpointDiffResultInvalidError

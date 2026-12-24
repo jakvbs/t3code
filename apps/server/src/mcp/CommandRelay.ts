@@ -1,3 +1,4 @@
+import { restoreWorkspacePath } from "../process/sessionWorkspace.ts";
 // Starts T3 Code's command servers for agents that connect to them over HTTP, each on its first
 // call. Claude's adapter prepares its own, since Claude's settings decide what they inherit.
 import { mcpServerVariableRecord, type ResolvedMcpServer } from "@t3tools/contracts/agentTools";
@@ -53,6 +54,7 @@ const make = Effect.gen(function* () {
     env: NodeJS.ProcessEnv,
     push: Parameters<Connect>[0],
   ) {
+    yield* restoreWorkspacePath(cwd, session.threadId);
     const command = yield* resolveSpawnCommand(transport.command, transport.args, { env });
     // Its own scope: an agent several threads share must not hold one thread's servers.
     const scoped =

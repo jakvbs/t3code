@@ -26,7 +26,7 @@ import * as DateTime from "effect/DateTime";
 import * as Option from "effect/Option";
 import * as CheckpointService from "../orchestration-v2/CheckpointService.ts";
 import * as OuterSandbox from "../process/outerSandbox.ts";
-import * as SessionWorkspace from "../process/sessionWorkspace.ts";
+import * as Control from "../process/workspaceControl.ts";
 import { workspaceFoldersTestLayer } from "../../testkit/CheckpointFixtures.ts";
 import * as Base64Url from "effect/encoding/Base64Url";
 import { parseTurnDiffFilesFromNumstat } from "./Diffs.ts";
@@ -153,7 +153,18 @@ it.layer(layerTest)("CheckpointStore.layer", (it) => {
         if ((yield* HostProcess.Platform) !== "win32")
           yield* fs.symlink(NodePath.join(tmp, "outside"), checkout("link"));
         using _active = vi.spyOn(OuterSandbox, "sandboxActive").mockReturnValue(true);
-        using _private = vi.spyOn(SessionWorkspace, "workspaceHome").mockReturnValue(home);
+        using _private = vi.spyOn(Control, "ownerHome").mockReturnValue(home);
+        using _mount = vi.spyOn(Control, "workspaceCommand").mockImplementation(({ owner }) =>
+          Effect.succeed(
+            JSON.stringify({
+              id: "a".repeat(32),
+              owner,
+              image: "check",
+              parent: null,
+              created: 1,
+            }),
+          ),
+        );
         const service = yield* CheckpointService.CheckpointServiceV2;
         const thread = { projectId: ProjectId.make("station"), worktreePath: null };
         const runId = RunId.make("run:private");

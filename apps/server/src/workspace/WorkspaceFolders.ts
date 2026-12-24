@@ -1,3 +1,4 @@
+import { restoreWorkspacePath } from "../process/sessionWorkspace.ts";
 import { graphemePrefix } from "@t3tools/shared/graphemes";
 
 import type { ProjectId } from "@t3tools/contracts/baseSchemas";
@@ -329,7 +330,8 @@ const scanFolders = Effect.fn("WorkspaceFolders.scan")(function* (
   const root = path.resolve(
     expandHomePath(input.workspaceRoot.trim(), yield* HostProcess.HomeDirectory),
   );
-  const entries = yield* readEntries(root).pipe(
+  const entries = yield* (discovery ? Effect.void : restoreWorkspacePath(root)).pipe(
+    Effect.andThen(readEntries(root)),
     Effect.mapError(
       // oxlint-disable-next-line t3code/require-error-cause -- RPC wire error with no cause field; clients show only this detail
       () => new WorkspaceFoldersError({ operation: "scan", detail: `Could not read ${root}.` }),
@@ -491,6 +493,7 @@ export const discoverFolders = Effect.fn("WorkspaceFolders.discover")(function* 
   const declaredSubmodules: DeclaredSubmodules = (filePath) => Cache.get(declarations, filePath);
   const { realPath, ownsHistory } = yield* folderProbes(declaredSubmodules);
   const root = path.resolve(expandHomePath(workspaceRoot.trim(), yield* HostProcess.HomeDirectory));
+  if (!(yield* Effect.isSuccess(restoreWorkspacePath(root)))) return [];
   const ignored = (
     parseT3ProjectFile(
       yield* readRegularFile(path.join(root, T3_PROJECT_FILE_NAME)).pipe(

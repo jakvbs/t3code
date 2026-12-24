@@ -61,7 +61,11 @@ import { decodeJsonResult } from "@t3tools/shared/schemaJson";
 import { resolveSpawnCommand, runsGitWithoutConsole } from "@t3tools/shared/shell";
 import { parseT3ProjectFile } from "@t3tools/shared/t3ProjectFile";
 import { resolveProjectFileBackedSetting } from "@t3tools/shared/projectSettings";
-import { sessionVcsHome, sessionVcsLaunch } from "../process/sessionWorkspace.ts";
+import {
+  restoreWorkspacePath,
+  sessionVcsHome,
+  sessionVcsLaunch,
+} from "../process/sessionWorkspace.ts";
 import { gitCommandDuration, gitCommandsTotal, withMetrics } from "../observability/Metrics.ts";
 import { collapseBinaryFormatPatches, isBinaryFormat } from "./binaryFormatDiff.ts";
 import { gitBool } from "./checkpointCaptureIndex.ts";
@@ -1908,6 +1912,18 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         // With allowNonZeroExit the caller classifies the failure, so it watches the hook itself.
         const prePush =
           input.pushes && !input.allowNonZeroExit ? watchPrePushHook(input.progress) : null;
+        if (input.pushes || input.progress) {
+          yield* restoreWorkspacePath(input.cwd).pipe(
+            Effect.mapError(
+              (cause) =>
+                new GitCommandError({
+                  ...gitCommandContext(commandInput),
+                  detail: "The private workspace is unavailable.",
+                  cause,
+                }),
+            ),
+          );
+        }
         const trace2Monitor = yield* createTrace2Monitor(
           commandInput,
           prePush?.progress ?? input.progress,
@@ -3327,6 +3343,18 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     cwd: string,
     needsCurrentBranch: boolean,
   ) {
+    yield* restoreWorkspacePath(cwd).pipe(
+      Effect.mapError(
+        (cause) =>
+          new GitCommandError({
+            cwd,
+            operation: "resolveReviewRepository",
+            command: "git rev-parse",
+            detail: "The private workspace is unavailable.",
+            cause,
+          }),
+      ),
+    );
     // A cached layout outlives a removed cwd, which must still read as a missing cwd.
     if (
       !needsCurrentBranch &&

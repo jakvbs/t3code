@@ -1,3 +1,4 @@
+import { restoreWorkspacePath } from "../process/sessionWorkspace.ts";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -136,6 +137,17 @@ const make = Effect.gen(function* () {
   )(function* (workspaceRoot, options) {
     const normalizedWorkspaceRoot = path.resolve(
       expandHomePath(workspaceRoot, yield* HostProcess.HomeDirectory),
+    );
+    yield* restoreWorkspacePath(normalizedWorkspaceRoot).pipe(
+      Effect.mapError(
+        (cause) =>
+          new WorkspaceRootStatFailedError({
+            workspaceRoot,
+            normalizedWorkspaceRoot,
+            phase: "validate-existing",
+            cause,
+          }),
+      ),
     );
     let workspaceStat = yield* statWorkspaceRoot(
       workspaceRoot,

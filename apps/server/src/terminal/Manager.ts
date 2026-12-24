@@ -1,3 +1,4 @@
+import { restoreWorkspacePath } from "../process/sessionWorkspace.ts";
 // oxlint-disable-next-line effecttsgo/node-builtin-import -- Effect's Crypto digest is effectful; a sync hash keeps historyPath a plain function.
 import * as NodeCrypto from "node:crypto";
 // oxlint-disable-next-line effecttsgo/node-builtin-import -- an aborted executable probe must not wait for the child to exit a stalled mount.
@@ -4041,17 +4042,21 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
     return liveSession;
   });
 
-  const openLocked = (
+  const openLocked = Effect.fnUntraced(function* (
     input: TerminalOpenInput & LaunchEnvironmentUnset,
     supportsSnapshotSequenceState?: boolean,
-  ) =>
-    withTerminalLease(
+  ) {
+    yield* restoreWorkspacePath(input.cwd, input.threadId).pipe(
+      Effect.mapError((cause) => new TerminalCwdStatError({ cwd: input.cwd, cause })),
+    );
+    return yield* withTerminalLease(
       path.resolve(input.worktreePath ?? input.cwd),
       openWithWorkspaceLease(input).pipe(
         Effect.scoped,
         Effect.map((session) => snapshot(session, supportsSnapshotSequenceState)),
       ),
     );
+  });
 
   const open: TerminalManager["Service"]["open"] = (input, options) =>
     withThreadLock(

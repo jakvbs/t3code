@@ -2,16 +2,17 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 
-import { sandboxActive } from "../process/outerSandbox.ts";
+import { ownerHome, WorkspaceUnavailable } from "../process/workspaceControl.ts";
+import { sandboxActive, scopeOwner } from "../process/outerSandbox.ts";
 import {
   logicalWorkspacePath,
   workspaceFilePath,
-  workspaceHome,
+  type PreparedWorkspace,
 } from "../process/sessionWorkspace.ts";
 
 export function sessionRepositoryRoot(scope: { readonly threadId: string; readonly cwd: string }) {
   if (!sandboxActive()) return undefined;
-  const home = workspaceHome(scope.threadId);
+  const home = ownerHome(scopeOwner(scope.threadId));
   const root = home + "/.repos";
   return scope.cwd === root || workspaceFilePath(home, logicalWorkspacePath(scope.cwd)) === root
     ? root
@@ -21,32 +22,48 @@ export function sessionRepositoryRoot(scope: { readonly threadId: string; readon
 // Only the manager's home alias is trusted. Workspace files, links and gitfiles can name
 // other checkouts when followed by the server outside the session's mount namespace.
 export const sessionRepositories = Effect.fn("CheckpointService.sessionRepositories")(function* (
-  root: string,
+  workspace: PreparedWorkspace,
   recorded?: ReadonlySet<string>,
 ) {
+  const root = workspace.home + "/.repos";
   const fs = yield* FileSystem.FileSystem;
-  if ((yield* fs.lstat(root)).type !== "Directory") return [];
-  const entries = yield* fs.readDirectoryEntries(root);
+  const unavailable = () =>
+    new WorkspaceUnavailable({ message: "Private workspace repository unavailable" });
+  if ((yield* fs.lstat(root)).type !== "Directory") return yield* unavailable();
+  const names =
+    recorded === undefined
+      ? yield* fs.readDirectory(root)
+      : [...recorded]
+          .filter((path) => path.startsWith(root + "/"))
+          .map((path) => path.slice(root.length + 1));
   const repositories = yield* Effect.forEach(
-    entries.filter(
-      ({ name, type }) =>
-        type === "Directory" &&
-        (recorded === undefined || recorded.has(root + "/" + name)) &&
+    names.filter(
+      (name) =>
+        name !== "." &&
+        name !== ".." &&
         !name.startsWith(".t3-import-") &&
         /^[a-zA-Z0-9._][a-zA-Z0-9._-]{0,199}$/.test(name),
     ),
     Effect.fnUntraced(
-      function* ({ name }) {
+      function* (name) {
         const path = root + "/" + name;
         const git = path + "/.git";
         if (
+          (yield* fs.lstat(path)).type !== "Directory" ||
           (yield* fs.lstat(git)).type !== "Directory" ||
           (yield* fs.lstat(git + "/HEAD")).type !== "File"
-        )
+        ) {
+          if (recorded) return yield* unavailable();
           return [];
+        }
         return [{ name, path, repositoryPath: path }];
       },
-      Effect.orElseSucceed(() => []),
+      Effect.catchTags({
+        PlatformError: (cause) =>
+          recorded === undefined && cause.reason._tag === "NotFound"
+            ? Effect.succeed([])
+            : Effect.fail(cause),
+      }),
     ),
     { concurrency: 6 },
   );

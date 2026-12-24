@@ -31,7 +31,7 @@ import * as Semaphore from "effect/Semaphore";
 
 import { makeIsServerInternalPath } from "../auth/serverInternalPaths.ts";
 import * as KnownWorkspaces from "./KnownWorkspaces.ts";
-import { sessionFilePath } from "../process/sessionWorkspace.ts";
+import { restoreWorkspacePath, sessionFilePath } from "../process/sessionWorkspace.ts";
 import * as WorkspaceEntries from "./WorkspaceEntries.ts";
 import * as WorkspacePaths from "./WorkspacePaths.ts";
 import { fileHeaderMimeType } from "./fileHeaderMimeType.ts";
@@ -236,7 +236,10 @@ export const make = Effect.gen(function* () {
     // Chips ask as soon as an agent's message renders, and touching a network
     // path makes Windows sign in to its host with the user's NTLM credentials.
     if (!path.isAbsolute(expandedPath) || isNetworkPath(expandedPath)) return null;
-    const stat = yield* fileSystem.stat(expandedPath).pipe(Effect.option);
+    const stat = yield* restoreWorkspacePath(expandedPath).pipe(
+      Effect.andThen(fileSystem.stat(expandedPath)),
+      Effect.option,
+    );
     // Server state files answer like missing paths, as readFile refuses them.
     if (stat._tag === "None" || (yield* isServerInternalPath(expandedPath))) return null;
     if (stat.value.type === "Directory") return { kind: "directory" } as const;
@@ -334,6 +337,20 @@ export const make = Effect.gen(function* () {
         relativePath: input.relativePath,
       });
     }
+    const requestedRoot = path.isAbsolute(hostPath) ? hostPath : input.cwd;
+    yield* restoreWorkspacePath(requestedRoot).pipe(
+      Effect.mapError(
+        (cause) =>
+          new WorkspaceFileSystemOperationError({
+            workspaceRoot: input.cwd,
+            relativePath: input.relativePath,
+            resolvedPath: requestedRoot,
+            operationPath: requestedRoot,
+            operation: "realpath-target",
+            cause,
+          }),
+      ),
+    );
     if (path.isAbsolute(hostPath)) {
       // Native realpath hands Windows a `\\?\` path as written, `..` included,
       // so a network path must be the resolved one the check above approved.
@@ -777,6 +794,11 @@ export const make = Effect.gen(function* () {
   const writeFile: WorkspaceFileSystem["Service"]["writeFile"] = Effect.fn(
     "WorkspaceFileSystem.writeFile",
   )(function* (input) {
+    yield* restoreWorkspacePath(input.cwd).pipe(
+      Effect.mapError(
+        (cause) => new KnownWorkspaces.UnknownWorkspaceError({ cwd: input.cwd, cause }),
+      ),
+    );
     yield* knownWorkspaces.assertContains(input.cwd);
     const target = yield* resolveWriteTarget(input);
     const save = writeLocks.withLock(target.realTargetPath, saveTarget(input, target));

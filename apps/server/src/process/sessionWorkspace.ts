@@ -2,57 +2,69 @@
 import * as NodeCrypto from "node:crypto";
 // oxlint-disable-next-line effecttsgo/node-builtin-import -- Trusted short volume owner record for fully resolved paths.
 import * as NodeFS from "node:fs";
-import * as NodeNet from "node:net";
+import * as Deferred from "effect/Deferred";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { scopeOwner, sandboxActive } from "./outerSandbox.ts";
+import { ownerHome, workspaceCommand, WorkspaceUnavailable } from "./workspaceControl.ts";
 
 export const sessionProjectRoot = Effect.gen(function* () {
   if (!sandboxActive()) return undefined;
   return (yield* HostProcess.HomeDirectory) + "/.repos";
 });
 
-class WorkspaceUnavailable extends Schema.TaggedError<WorkspaceUnavailable>()(
-  "WorkspaceUnavailable",
-  { message: Schema.String, cause: Schema.optional(Schema.Unknown) },
-) {}
-const isWorkspaceUnavailable = Schema.is(WorkspaceUnavailable);
-const directory = "/run/t3-workspaces";
-const Reply = Schema.Struct({ error: Schema.optional(Schema.String) });
-const decode = Schema.decodeUnknownSync(Schema.fromJsonString(Reply));
+const identifier = Schema.String.check(Schema.isPattern(/^[a-f0-9]{32}$/));
+const decodeMount = Schema.decodeUnknownEffect(
+  Schema.fromJsonString(
+    Schema.Struct({
+      id: identifier,
+      owner: identifier,
+      image: Schema.NonEmptyString,
+      parent: Schema.NullOr(identifier),
+      created: Schema.Int,
+    }),
+  ),
+);
 
-const workspaceCommand = (input: Record<string, string>) =>
-  Effect.tryPromise({
-    try: (signal) =>
-      new Promise<string>((resolve, reject) => {
-        const connection = NodeNet.createConnection({ path: directory + "/control.sock", signal });
-        let result = "";
-        connection.on("error", reject);
-        connection.setTimeout(250000, () =>
-          connection.destroy(new WorkspaceUnavailable({ message: "Workspace manager timed out" })),
-        );
-        connection.on("data", (chunk: Buffer) => {
-          result += chunk.toString();
-          if (result.length > 65536)
-            connection.destroy(new WorkspaceUnavailable({ message: "Invalid workspace response" }));
-        });
-        connection.on("end", () => {
-          try {
-            const value = decode(result);
-            if (value.error) reject(new WorkspaceUnavailable({ message: value.error }));
-            else resolve(result);
-          } catch (error) {
-            reject(error);
-          }
-        });
-        connection.end(JSON.stringify(input) + "\n");
-      }),
-    catch: (cause) =>
-      isWorkspaceUnavailable(cause)
-        ? cause
-        : new WorkspaceUnavailable({ message: "Linux workspace not available", cause }),
-  });
+const mount = Effect.fn("SessionWorkspace.mount")(function* (
+  request: {
+    readonly op: "prepare" | "restore";
+    readonly owner: string;
+  } & Record<string, string>,
+) {
+  const reply = yield* workspaceCommand(request);
+  const row = yield* decodeMount(reply).pipe(
+    Effect.mapError(
+      (cause) => new WorkspaceUnavailable({ message: "Invalid workspace response", cause }),
+    ),
+  );
+  if (row.owner !== request.owner) {
+    return yield* new WorkspaceUnavailable({ message: "Workspace owner mismatch" });
+  }
+  return { owner: row.owner, id: row.id, home: ownerHome(row.owner) } as const;
+});
+
+export type PreparedWorkspace = Effect.Success<ReturnType<typeof mount>>;
+
+// The manager owns the mount lifetime. Share only overlapping reads, independently of
+// each reader's cancellation. A run assignment must always reach the manager itself.
+const restoring = new Map<string, Deferred.Deferred<PreparedWorkspace, WorkspaceUnavailable>>();
+const restoreOwner = (owner: string) =>
+  Effect.suspend(() => {
+    const current = restoring.get(owner);
+    if (current) return Effect.succeed(current);
+    const pending = Deferred.makeUnsafe<PreparedWorkspace, WorkspaceUnavailable>();
+    restoring.set(owner, pending);
+    return mount({ op: "restore", owner }).pipe(
+      Effect.ensuring(Effect.sync(() => restoring.delete(owner))),
+      Deferred.into(pending),
+      Effect.forkDetach,
+      Effect.as(pending),
+    );
+  }).pipe(Effect.uninterruptible, Effect.flatMap(Deferred.await));
+
+export const restoreWorkspace = (threadId: string) => restoreOwner(scopeOwner(threadId));
 
 export const prepareWorkspace = (
   threadId: string,
@@ -62,7 +74,7 @@ export const prepareWorkspace = (
   cwd?: string,
 ) =>
   sandboxActive()
-    ? workspaceCommand({
+    ? mount({
         op: "prepare",
         ...(cwd ? { cwd } : {}),
         ...(runId ? { revision: scopeOwner(runId) } : {}),
@@ -71,10 +83,9 @@ export const prepareWorkspace = (
           ? { parent: scopeOwner(parentThreadId) }
           : {}),
         ...(predecessor ? { predecessor: scopeOwner(predecessor) } : {}),
-      }).pipe(Effect.asVoid)
-    : Effect.void;
+      })
+    : Effect.undefined;
 
-export const workspaceHome = (threadId: string) => directory + "/" + scopeOwner(threadId) + "/home";
 export const jobOutputDirectory = (threadId: string) =>
   "/var/lib/t3-workspaces/output/" + scopeOwner(threadId);
 
@@ -136,11 +147,40 @@ export function sessionVcsHome(cwd: string) {
   return sandboxActive() ? view.exec(cwd)?.[0] : undefined;
 }
 
+function viewOwner(match: RegExpExecArray) {
+  const owner = match[2] ?? NodeFS.readFileSync(match[1] + "/owner", "utf8");
+  if (!/^[a-f0-9]{32}$/.test(owner)) throw new Error("Unowned workspace");
+  return owner;
+}
+
+// Some RPCs carry an existing path, not a thread id. Only the manager's aliases can
+// request a remount. Logical provider paths are prepared by enter.py.
+export const restoreWorkspacePath = Effect.fn("SessionWorkspace.restorePath")(function* (
+  path: string,
+  threadId?: string,
+) {
+  if (!sandboxActive()) return;
+  const match =
+    view.exec(path) ?? /^(\/run\/t3-workspaces\/([a-f0-9]{32}))\/(?:tmp|data)(?=\/|$)/.exec(path);
+  if (!match) return;
+  const owner = yield* Effect.try({
+    try: () => viewOwner(match),
+    catch: (cause) =>
+      new WorkspaceUnavailable({ message: "Cannot resolve workspace owner", cause }),
+  });
+  if (threadId !== undefined && owner !== scopeOwner(threadId)) {
+    return yield* new WorkspaceUnavailable({ message: "Workspace owner mismatch" });
+  }
+  const workspace = yield* restoreOwner(owner);
+  if (match[3] && match[3] !== workspace.id) {
+    return yield* new WorkspaceUnavailable({ message: "Workspace volume mismatch" });
+  }
+});
+
 export function sessionVcsLaunch(cwd: string, command: string, args: readonly string[]) {
   const match = view.exec(cwd);
   if (!match || !sandboxActive()) return undefined;
-  const owner = match[2] ?? NodeFS.readFileSync(match[1] + "/owner", "utf8");
-  if (!/^[a-f0-9]{32}$/.test(owner)) throw new Error("Unowned workspace");
+  const owner = viewOwner(match);
   const unit = "t3code-vcs-owner" + owner + "-" + NodeCrypto.randomUUID().slice(0, 8) + ".scope";
   return {
     command: "/usr/bin/systemd-run",

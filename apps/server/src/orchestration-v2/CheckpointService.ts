@@ -39,6 +39,7 @@ import {
 } from "../checkpointing/sessionRepositories.ts";
 import { isGitImport, parseTurnDiffFilesFromNumstat } from "../checkpointing/Diffs.ts";
 import type { CheckpointStoreError } from "../checkpointing/Errors.ts";
+import { restoreWorkspace } from "../process/sessionWorkspace.ts";
 import * as CheckpointStore from "../checkpointing/CheckpointStore.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import { CHECKPOINT_REFS_PREFIX } from "../vcs/VcsDriver.ts";
@@ -1090,7 +1091,7 @@ export const layer: Layer.Layer<
     ) {
       const root = sessionRepositoryRoot(input.rootScope);
       if (root)
-        return yield* sessionRepositories(root).pipe(
+        return yield* sessionRepositories(yield* restoreWorkspace(input.rootScope.threadId)).pipe(
           Effect.provideService(FileSystem.FileSystem, fileSystem),
         );
       const workspace = yield* workspaceFolders.forThread(input);
