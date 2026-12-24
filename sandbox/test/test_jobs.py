@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 import select
 import signal
+import socket
 import sqlite3
 import subprocess as sp
 import tempfile
@@ -41,8 +42,28 @@ class Jobs(unittest.TestCase):
                    T3_JOB_DB=str(self.db), CODEX_TOOL_CALL_ID="test", CLAUDE_CODE_SESSION_ID="session")
         if wrapper:
             del env["BASH_ENV"]
+        # A Node runner can give us a socket on stdin. Plain bash -c treats
+        # that as a remote shell and skips BASH_ENV. Model the provider's fds.
+        kwargs.setdefault("stdin", sp.DEVNULL)
         return sp.Popen([self.root / "bash" if wrapper else "/bin/bash", flags, script, "tool", "arg"],
                         cwd=self.root, env=env, **kwargs)
+
+    def test_provider_socket_input(self):
+        for provider in ("codex", "claude"):
+            client, server = socket.socketpair()
+            with self.subTest(provider=provider), client, server, tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+                # Codex uses a login shell. Claude selects the wrapper explicitly
+                # and the shell must not consume the SDK's own RPC input.
+                client.sendall(b"input")
+                client.shutdown(socket.SHUT_WR)
+                claude = provider == "claude"
+                with self.shell("cat; printf result", provider=provider, wrapper=claude,
+                                flags="-c" if claude else "-lc", stdin=server, stdout=out, stderr=err) as p:
+                    self.assertEqual(p.wait(5), 0)
+                    self.assertEqual(os.pread(out.fileno(), 16, 0), b"result" if claude else b"inputresult")
+                if claude:
+                    self.assertEqual(server.recv(5), b"input")
+                self.assertIn("/job.", self.group.read_text())
 
     def test_file_ready_at_exit(self):
         for provider in ("claude", "codex", "pi", "acp", "opencode"):
