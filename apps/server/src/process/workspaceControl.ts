@@ -2,13 +2,14 @@ import * as NodeNet from "node:net";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
+const unavailableReason = Schema.optionalKey(Schema.Literal("unassigned"));
 export class WorkspaceUnavailable extends Schema.TaggedError<WorkspaceUnavailable>()(
   "WorkspaceUnavailable",
-  { message: Schema.String, cause: Schema.optional(Schema.Unknown) },
+  { message: Schema.String, cause: Schema.optional(Schema.Unknown), reason: unavailableReason },
 ) {}
 const isWorkspaceUnavailable = Schema.is(WorkspaceUnavailable);
 const directory = "/run/t3-workspaces";
-const Reply = Schema.Struct({ error: Schema.optional(Schema.String) });
+const Reply = Schema.Struct({ error: Schema.optional(Schema.String), reason: unavailableReason });
 const decode = Schema.decodeUnknownSync(Schema.fromJsonString(Reply));
 
 export const workspaceCommand = (input: Record<string, string>) =>
@@ -34,6 +35,7 @@ export const workspaceCommand = (input: Record<string, string>) =>
                 new WorkspaceUnavailable({
                   message: "Workspace manager rejected request",
                   cause: value.error,
+                  ...(value.reason === undefined ? {} : { reason: value.reason }),
                 }),
               );
             else resolve(result);

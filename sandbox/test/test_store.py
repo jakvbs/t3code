@@ -135,6 +135,21 @@ class Workspaces(unittest.TestCase):
             for key, message in ((retired, "transferred"), ("e" * 32, "Unknown"), ("?", "Invalid")):
                 with self.assertRaisesRegex(ValueError, message):
                     await control(None, dict(request, owner=key))
+                # Only a conversation predating this registry can use its image history.
+                # A retired or invalid owner must never look like an unassigned one.
+                client, server = socket.socketpair()
+                reader, writer = await asyncio.open_connection(sock=client)
+                try:
+                    writer.write(json.dumps(dict(request, owner=key)).encode() + b"\n")
+                    writer.write_eof()
+                    with patch.object(manager, "peer", return_value=None):
+                        await self.service().handle(*await asyncio.open_connection(sock=server))
+                    reply = json.loads(await reader.readline())
+                    self.assertIn(message, reply["error"])
+                    self.assertEqual(reply.get("reason"), "unassigned" if key == "e" * 32 else None)
+                finally:
+                    writer.close()
+                    await writer.wait_closed()
             with (patch.object(self.store, "volume", side_effect=AssertionError),
                   patch.object(manager.catalog, "primary", side_effect=AssertionError),
                   patch.object(manager.catalog, "bring", side_effect=AssertionError)):

@@ -22,7 +22,7 @@ import catalog
 from changes import inbox, publish, current
 from history import directory
 from network import Forward, Network, listeners, socks
-from store import HOME, SCOPES, SCOPE, RUN, Store, active, identifier, run
+from store import HOME, SCOPES, SCOPE, RUN, Store, UnassignedWorkspace, active, identifier, run
 
 BRIDGE_UID = 0
 
@@ -305,6 +305,8 @@ class Manager:
             reply = {"error": "Caller disconnected"}
         except KeyError:
             reply = {"error":"Invalid or expired request"}
+        except UnassignedWorkspace as exc:
+            reply = {"error": str(exc), "reason": "unassigned"}
         except Exception as exc:
             if not isinstance(exc, (PermissionError, ValueError)):
                 traceback.print_exc()

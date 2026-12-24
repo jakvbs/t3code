@@ -42,6 +42,10 @@ PRIVATE_PATHS = {Path(name) for name in (
 PRIVATE_PARENTS = {parent for path in PRIVATE_PATHS for parent in path.parents}
 
 
+class UnassignedWorkspace(ValueError):
+    """No volume has ever been assigned to this owner in this registry."""
+
+
 class Source(NamedTuple):
     owner: str
     id: str
@@ -323,7 +327,7 @@ class Store:
     def restore(self, owner):
         current = self.resumable(owner)
         if not current:
-            raise ValueError("Unknown workspace owner")
+            raise UnassignedWorkspace("Unknown workspace owner")
         return self.mount(current)
 
     def source(self, parent):
