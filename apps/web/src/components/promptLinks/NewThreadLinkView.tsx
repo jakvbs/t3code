@@ -38,6 +38,7 @@ import { useComposerDraftStore } from "~/composerDraftStore";
 import { isElectron } from "~/env";
 import { useNewThreadHandler } from "~/hooks/useHandleNewThread";
 import { useScratchProject } from "~/hooks/useScratchProject";
+import { sessionProjectId } from "~/lib/station";
 import { readNewThreadProject } from "~/lib/newThreadProject";
 import { newProjectId } from "~/lib/utils";
 import { readThreadShells, useProjects, waitForProject } from "~/state/entities";
@@ -318,10 +319,22 @@ export function NewThreadLinkView({ link }: { readonly link: NewThreadLink }) {
       repository === null
         ? undefined
         : findPromptLinkProjects(recentProjects(decisionThreads), repository)[0];
+    const environmentId = recentProject?.environmentId ?? lastActiveEnvironmentId();
+    const stationId = sessionProjectId(
+      environments.find((entry) => entry.environmentId === environmentId)?.serverConfig,
+    );
+    const stationProject =
+      stationId === undefined
+        ? undefined
+        : projects.find(
+            (candidate) => candidate.environmentId === environmentId && candidate.id === stationId,
+          );
     const project = recentProject && readNewThreadProject(recentProject);
     if (pullRequestThread !== undefined) {
       setState({ status: "opened" });
       setLaunch({ kind: "thread", thread: pullRequestThread });
+    } else if (stationProject) {
+      setLaunch({ kind: "draft", project: stationProject });
     } else if (repository === null) {
       setLaunch({ kind: "scratch" });
     } else if (project === undefined) {
@@ -350,7 +363,10 @@ export function NewThreadLinkView({ link }: { readonly link: NewThreadLink }) {
         void openScratchDraft();
         return;
       case "draft":
-        void openDraft(next.project);
+        void openDraft(
+          next.project,
+          link.kind === "pull-request" ? link.pullRequest.url : undefined,
+        );
         return;
     }
   });

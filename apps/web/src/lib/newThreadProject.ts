@@ -8,6 +8,7 @@ import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 import { AuthOrchestrationOperateScope } from "@t3tools/contracts/auth";
 import type { ScopedProjectRef } from "@t3tools/contracts/environment";
 
+import { sessionProjectId } from "./station";
 import { getClientSettings } from "../hooks/useSettings";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { readProject, readProjects } from "../state/entities";
@@ -18,6 +19,10 @@ import { readEnvironmentScope } from "../state/session";
 /** Where a new thread opens when the user named `project` but not a machine. */
 export function readNewThreadProject(project: EnvironmentProject): EnvironmentProject {
   const configs = appAtomRegistry.get(environmentServerConfigsAtom);
+  const stationId = sessionProjectId(configs.get(project.environmentId));
+  if (stationId !== undefined) {
+    return readProject(scopeProjectRef(project.environmentId, stationId)) ?? project;
+  }
   const connectedIds = appAtomRegistry.get(environmentSummaries.connectedEnvironmentIdsAtom);
   return resolveNewThreadProject({
     project,
@@ -25,7 +30,8 @@ export function readNewThreadProject(project: EnvironmentProject): EnvironmentPr
     settings: selectProjectGroupingSettings(getClientSettings()),
     hasReadyProvider: ({ environmentId, id }) =>
       projectHasReadyProvider(
-        connectedIds.includes(environmentId) &&
+        sessionProjectId(configs.get(environmentId)) === undefined &&
+          connectedIds.includes(environmentId) &&
           readEnvironmentScope(environmentId, AuthOrchestrationOperateScope),
         configs.get(environmentId),
         id,

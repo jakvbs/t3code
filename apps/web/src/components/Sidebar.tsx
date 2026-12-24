@@ -149,6 +149,7 @@ import { isCommandPaletteOpen, openCommandPalette } from "../commandPaletteBus";
 import { registerAdvanceToNextThread } from "../advanceToNextThread";
 import { registerSettleAndAdvance, registerSnoozeAndAdvance } from "../settleAndAdvance";
 import { resolveThreadActionProjectRef, startNewThreadFromContext } from "../lib/chatThreadActions";
+import { sessionProjectId, stationTarget } from "../lib/station";
 import { readNewThreadProjectRef } from "../lib/newThreadProject";
 import { useClientSettings } from "../hooks/useSettings";
 import { useCopyToClipboard } from "../hooks/useCopyToClipboard";
@@ -165,6 +166,7 @@ import {
   useDelegatedUnderParent,
   useProjects,
   useServerConfigEnvironmentIds,
+  useServerConfigs,
   useQuietThreadShells,
   readEnvironmentThreadGroupsEnabled,
 } from "../state/entities";
@@ -1100,7 +1102,12 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       );
     },
   });
-  const boringSidebarEnabled = useClientSettings((settings) => settings.boringSidebarEnabled);
+  const configs = useServerConfigs();
+  const stationOnly =
+    serverConfigs.size > 0 &&
+    [...serverConfigs].every((id) => sessionProjectId(configs.get(id)) !== undefined);
+  const boringSidebarEnabled =
+    useClientSettings((settings) => settings.boringSidebarEnabled) && !stationOnly;
   const manualProjectOrder = useClientSettings(
     (settings) => settings.sidebarProjectSortOrder === "manual",
   );
@@ -1229,7 +1236,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       settings: projectGroupingSettings,
       canClearMissingScope: allProjectSnapshotsReady && allProjectConfigsReady,
     });
-  const chosenProjectScope = resolveProjectScope(persistedProjectScopeKeys);
+  const chosenProjectScope = resolveProjectScope(stationOnly ? [] : persistedProjectScopeKeys);
   const isSearchingThreads = threadSearchQuery.trim().length > 0;
   const showRecentSearches = searchFocused && !isSearchingThreads && recentSearches.length > 0;
   const showThreadList = !isSearchingThreads && !showRecentSearches;
@@ -3409,6 +3416,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
           projectByKey.get(`${thread.environmentId}:${thread.projectId}`)?.workspaceRoot ??
           null;
         const configLoaded = serverConfigs.has(thread.environmentId);
+        const stationThread = sessionProjectId(configs.get(thread.environmentId)) !== undefined;
         const isRegeneratingTitle = thread.titleRegeneration != null;
         const isSettled = settledThreadKeysRef.current.has(threadKey);
         const isSnoozed = snoozedThreadKeysRef.current.has(threadKey);
@@ -3444,11 +3452,11 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                 canShareWithGuest: appAtomRegistry.get(
                   canShareWithGuestAtom(threadRef.environmentId),
                 ),
-                canMoveWorkspace: canMoveThreadWorkspace(thread),
+                canMoveWorkspace: !stationThread && canMoveThreadWorkspace(thread),
                 canContinueElsewhere:
                   threadCanStartHandoff(thread.handoff) &&
                   readCanMoveThreads(threadRef.environmentId),
-                canTurnIntoProject: canTurnThreadIntoProject(threadRef),
+                canTurnIntoProject: !stationThread && canTurnThreadIntoProject(threadRef),
                 canRename: !fromSearch,
                 // With Labs off, an open window still offers its way back.
                 canPopout: threadPopoutsSupported && (threadPopoutWindowsEnabled || wasPoppedOut),
@@ -3736,22 +3744,31 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
 
   const viewed = newThreadContext.activeThread ?? newThreadContext.activeDraftThread;
   const hasEnvironmentFilter = excludedEnvironmentIds.size > 0;
-  const canReuseCurrentProject = shouldCreateNewThreadInCurrentProject(
-    hasEnvironmentFilter,
-    scopeGroups.length,
-    projectGroups.length,
+  const station = stationTarget(
+    configs,
+    viewed?.environmentId ?? newThreadContext.defaultProjectRef?.environmentId,
+    excludedEnvironmentIds,
   );
+  const canReuseCurrentProject =
+    station !== null ||
+    shouldCreateNewThreadInCurrentProject(
+      hasEnvironmentFilter,
+      scopeGroups.length,
+      projectGroups.length,
+    );
   const handleNewThreadClick = (event?: ReactMouseEvent) => {
-    const scopedProjectRef = resolveScopedNewThreadProjectRef({
-      shiftKey: event?.shiftKey ?? false,
-      scopedProjectGroups:
-        hasEnvironmentFilter && scopeGroups.length === 1
-          ? scopeGroups
-          : boringSidebarEnabled
-            ? []
-            : scopedProjectGroups,
-      viewed,
-    });
+    const scopedProjectRef =
+      station ??
+      resolveScopedNewThreadProjectRef({
+        shiftKey: event?.shiftKey ?? false,
+        scopedProjectGroups:
+          hasEnvironmentFilter && scopeGroups.length === 1
+            ? scopeGroups
+            : boringSidebarEnabled
+              ? []
+              : scopedProjectGroups,
+        viewed,
+      });
     if (scopedProjectRef) {
       if (isMobile) setOpenMobile(false);
       void handleNewThread(readNewThreadProjectRef(scopedProjectRef));
@@ -3809,7 +3826,11 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
             }}
           >
             <SidebarThreadHeader
-              hasProjects={projects.length > 0 || excludedIds.length > 0}
+              hasProjects={
+                (!stationOnly && projects.length > 0) ||
+                excludedIds.length > 0 ||
+                environments.length > 1
+              }
               projectScope={
                 <SidebarProjectScopeMenu
                   triggerRef={projectScopeTriggerRef}
@@ -3830,7 +3851,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                 />
               }
               onNewThread={handleNewThreadClick}
-              newThreadDisabled={projects.length === 0}
+              newThreadDisabled={projects.length === 0 && !station}
               newThreadShortcutLabel={newThreadShortcutLabel}
               newThreadInProjectShortcutLabel={newThreadInProjectShortcutLabel}
               showNewThreadInProjectHint={!canReuseCurrentProject}
@@ -3956,7 +3977,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
           {/* A scope can hide every active thread; say so even when its project still has settled ones. */}
           {showEmptyState ? (
             <div className="flex flex-col items-center gap-2 px-2 py-6 text-center text-xs text-muted-foreground/60">
-              {projects.length === 0 ? (
+              {station && projects.length === 0 ? (
+                <T>No threads yet</T>
+              ) : projects.length === 0 ? (
                 <>
                   <span>
                     <T>No projects yet</T>
@@ -4246,9 +4269,16 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                             }}
                             newThreadDestinations={() =>
                               threadGroupDestinations({
-                                members: threads.filter(
-                                  (t) => t.group?.id === outline.group.id && t.archivedAt === null,
-                                ),
+                                members: threads
+                                  .filter(
+                                    (t) =>
+                                      t.group?.id === outline.group.id && t.archivedAt === null,
+                                  )
+                                  .map(({ environmentId, projectId }) => ({
+                                    environmentId,
+                                    projectId:
+                                      sessionProjectId(configs.get(environmentId)) ?? projectId,
+                                  })),
                                 projectLabel: (projectRef) => {
                                   const key =
                                     `${projectRef.environmentId}:${projectRef.projectId}` as const;

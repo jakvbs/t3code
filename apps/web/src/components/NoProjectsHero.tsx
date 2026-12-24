@@ -4,6 +4,9 @@ import { MessageSquareDashedIcon, PlusIcon } from "lucide-react";
 
 import { openCommandPalette } from "../commandPaletteBus";
 import { isElectron } from "../env";
+import { useNewThreadHandler } from "../hooks/useHandleNewThread";
+import { stationTarget } from "../lib/station";
+import { useServerConfigs } from "../state/entities";
 import { useScratchProject } from "../hooks/useScratchProject";
 import { usePrimaryEnvironmentId } from "../state/environments";
 import { Button } from "./ui/button";
@@ -15,6 +18,8 @@ export function NoProjectsHero() {
   const gt = useGT();
   const contentArea = workspaceAreaProps("home", 1, gt`Home`);
   const primaryEnvironmentId = usePrimaryEnvironmentId();
+  const station = stationTarget(useServerConfigs(), primaryEnvironmentId ?? undefined);
+  const handleNewThread = useNewThreadHandler();
   const { scratchEnvironmentId, startScratchThread } = useScratchProject();
   const scratchTargetEnvironmentId = scratchEnvironmentId(primaryEnvironmentId);
 
@@ -33,27 +38,36 @@ export function NoProjectsHero() {
               <EmptyTitle>
                 <T>What should we work on?</T>
               </EmptyTitle>
-              <EmptyDescription>
-                {scratchTargetEnvironmentId === null
-                  ? gt`Add a project to start your first thread.`
-                  : gt`Add a project, or start without one.`}
-              </EmptyDescription>
-              <div className="mt-6 flex justify-center gap-2">
-                <Button size="sm" onClick={() => openCommandPalette({ open: "add-project" })}>
+              {station ? (
+                <Button size="sm" onClick={() => void handleNewThread(station)}>
                   <PlusIcon className="size-4" />
-                  <T>Add project</T>
+                  <T>New thread</T>
                 </Button>
-                {scratchTargetEnvironmentId === null ? null : (
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    onClick={() => void startScratchThread(scratchTargetEnvironmentId)}
-                  >
-                    <MessageSquareDashedIcon className="size-4" />
-                    <T>Start without a project</T>
-                  </Button>
-                )}
-              </div>
+              ) : (
+                <>
+                  <EmptyDescription>
+                    {scratchTargetEnvironmentId === null
+                      ? gt`Add a project to start your first thread.`
+                      : gt`Add a project, or start without one.`}
+                  </EmptyDescription>
+                  <div className="mt-6 flex justify-center gap-2">
+                    <Button size="sm" onClick={() => openCommandPalette({ open: "add-project" })}>
+                      <PlusIcon className="size-4" />
+                      <T>Add project</T>
+                    </Button>
+                    {scratchTargetEnvironmentId === null ? null : (
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        onClick={() => void startScratchThread(scratchTargetEnvironmentId)}
+                      >
+                        <MessageSquareDashedIcon className="size-4" />
+                        <T>Start without a project</T>
+                      </Button>
+                    )}
+                  </div>
+                </>
+              )}
             </EmptyHeader>
           </div>
         </Empty>

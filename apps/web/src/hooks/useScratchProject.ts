@@ -19,6 +19,8 @@ import {
   useEnvironments,
   usePrimaryEnvironmentId,
 } from "~/state/environments";
+import { sessionProjectId } from "../lib/station";
+import { readProject } from "../state/entities";
 import { projectEnvironment } from "~/state/projects";
 import { type NewThreadHandler, useNewThreadHandler } from "./useHandleNewThread";
 
@@ -66,6 +68,11 @@ export function createScratchProjectActions(input: {
     environmentId: EnvironmentId,
     failureTitle?: string,
   ): Promise<EnvironmentProject | null> => {
+    const config = [...input.environments()].find(
+      (entry) => entry.environmentId === environmentId,
+    )?.serverConfig;
+    const root = sessionProjectId(config);
+    if (root !== undefined) return readProject(scopeProjectRef(environmentId, root));
     const command = projectEnvironment.openScratch;
     const result = await runAtomCommand(
       input.registry,

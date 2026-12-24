@@ -61,6 +61,7 @@ interface ChatHeaderProps {
   activeThreadLinkOrigin?: string | null | undefined;
   isServerThread: boolean;
   activeProject: EnvironmentProject | null;
+  station?: boolean;
   /** Where the thread came from: its parent, the thread it was forked from or that launched it. */
   originTitle: string | null;
   /** How it came from there, for the link's tooltip and accessible name. */
@@ -90,6 +91,7 @@ export const ChatHeader = memo(function ChatHeader({
   activeThreadLinkOrigin,
   isServerThread,
   activeProject,
+  station,
   originTitle,
   originDescription,
   onOpenOrigin,
@@ -228,6 +230,7 @@ export const ChatHeader = memo(function ChatHeader({
   };
   const { openMenu, closeMenu } = useThreadActionMenu({
     threadRef: isServerThread ? activeThreadRef : null,
+    station: station === true,
     projectCwd: activeProjectCwd,
     onStartRename: startRename,
     onFind: onFindInThread,
@@ -307,7 +310,19 @@ export const ChatHeader = memo(function ChatHeader({
         ariaLabel={gt`Thread breadcrumb`}
         className="flex-1 overflow-clip [overflow-clip-margin:2px]"
       >
-        {activeProject ? (
+        {station && isServerThread && onNewThreadInProject ? (
+          <WorkspaceBreadcrumbItem>
+            <button
+              type="button"
+              onClick={onNewThreadInProject}
+              data-abandons-rename
+              className="cursor-pointer rounded-sm text-muted-foreground hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+            >
+              {gt`New thread`}
+            </button>
+          </WorkspaceBreadcrumbItem>
+        ) : null}
+        {activeProject && !station ? (
           <>
             <WorkspaceBreadcrumbItem className="shrink">
               {onNewThreadInProject === undefined ? (

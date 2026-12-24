@@ -1,4 +1,8 @@
-import { scopeThreadRef } from "@t3tools/client-runtime/environment";
+import {
+  scopedProjectKey,
+  scopeProjectRef,
+  scopeThreadRef,
+} from "@t3tools/client-runtime/environment";
 import {
   deriveLogicalProjectKeyFromSettings,
   selectProjectGroupingSettings,
@@ -14,6 +18,8 @@ import { hasPendingKeys } from "./components/chat/pendingKeys";
 import { sortScopedProjectsForSidebar } from "./components/Sidebar.logic";
 import { composerDraftHasUserContent, useComposerDraftStore } from "./composerDraftStore";
 import { getClientSettings } from "./hooks/useSettings";
+import { sessionProjectId } from "./lib/station";
+import { environmentServerConfigsAtom } from "./state/server";
 import { readNewThreadProject } from "./lib/newThreadProject";
 import { appAtomRegistry } from "./rpc/atomRegistry";
 import { readProjects, readThreadShell, readVisibleThreadShells } from "./state/entities";
@@ -63,10 +69,14 @@ export function isHomeDraftOpen(router: AnyRouter): boolean {
   const project = readNewThreadProject(homeProject);
   const { getComposerDraft, getDraftSessionByLogicalProjectKey } = useComposerDraftStore.getState();
   const draft = getDraftSessionByLogicalProjectKey(
-    deriveLogicalProjectKeyFromSettings(
-      project,
-      selectProjectGroupingSettings(getClientSettings()),
-    ),
+    sessionProjectId(
+      appAtomRegistry.get(environmentServerConfigsAtom).get(project.environmentId),
+    ) === undefined
+      ? deriveLogicalProjectKeyFromSettings(
+          project,
+          selectProjectGroupingSettings(getClientSettings()),
+        )
+      : scopedProjectKey(scopeProjectRef(project.environmentId, project.id)),
   );
   return (
     draft?.draftId === target.draftId &&

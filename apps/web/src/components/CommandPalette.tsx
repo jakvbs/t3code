@@ -170,6 +170,7 @@ import {
   startNewThreadFromContext,
   threadHasStarted,
 } from "../lib/chatThreadActions";
+import { sessionProjectId, stationTarget } from "../lib/station";
 import { readNewThreadProjectRef } from "../lib/newThreadProject";
 import {
   appendBrowsePathSegment,
@@ -788,6 +789,10 @@ function OpenCommandPaletteDialog(props: {
     defaultProjectRef,
     handleNewThread,
   });
+  const station = stationTarget(serverConfigs, contextualProjectRef?.environmentId);
+  const stationOnly =
+    environments.length > 0 &&
+    environments.every((entry) => sessionProjectId(entry.serverConfig) !== undefined);
   const providersByEnvironment = useEnvironmentProviders();
   const connectedEnvironmentIds = new Set(
     environments.flatMap(({ connection, environmentId }) =>
@@ -807,10 +812,15 @@ function OpenCommandPaletteDialog(props: {
       );
     },
   });
-  const pickerProjects = projectPickerEntries.map(({ group, targetProject }) => ({
-    ...targetProject,
-    displayName: group.displayName,
-  }));
+  const pickerProjects = projectPickerEntries
+    .filter(
+      ({ targetProject }) =>
+        sessionProjectId(serverConfigs.get(targetProject.environmentId)) === undefined,
+    )
+    .map(({ group, targetProject }) => ({
+      ...targetProject,
+      displayName: group.displayName,
+    }));
   const projectGroupByTargetKey = new Map(
     projectPickerEntries.map(({ group, targetProject }) => [
       `${targetProject.environmentId}:${targetProject.id}`,
@@ -847,7 +857,11 @@ function OpenCommandPaletteDialog(props: {
   };
   const addProjectEnvironmentOptions = (() => {
     const options = environments
-      .filter((environment) => canCreateProjectInEnvironment(environment.connection.phase))
+      .filter(
+        (environment) =>
+          sessionProjectId(environment.serverConfig) === undefined &&
+          canCreateProjectInEnvironment(environment.connection.phase),
+      )
       .map((environment): AddProjectEnvironmentOption => {
         const isPrimary = environment.entry.target._tag === "PrimaryConnectionTarget";
         return {
@@ -972,7 +986,9 @@ function OpenCommandPaletteDialog(props: {
   const currentProjectEnvironmentId =
     activeThread?.environmentId ?? activeDraftThread?.environmentId ?? null;
   const currentProjectId = activeThread?.projectId ?? activeDraftThread?.projectId ?? null;
-  const scratchTargetEnvironmentId = scratchEnvironmentId(currentProjectEnvironmentId);
+  const scratchTargetEnvironmentId = station
+    ? null
+    : scratchEnvironmentId(currentProjectEnvironmentId);
   const supportsTriage = (environmentId: EnvironmentId | null) =>
     environments.find((environment) => environment.environmentId === environmentId)?.serverConfig
       ?.environment.capabilities.triage === true;
@@ -1612,7 +1628,19 @@ function OpenCommandPaletteDialog(props: {
 
   const actionItems: Array<CommandPaletteActionItem | CommandPaletteSubmenuItem> = [];
 
-  if (projects.length > 0) {
+  if (station) {
+    actionItems.push({
+      kind: "action",
+      value: "action:new-thread",
+      searchTerms: ["new thread", "new chat", "create", "draft"],
+      title: gt`New thread`,
+      icon: <SquarePenIcon className={ITEM_ICON_CLASS} />,
+      shortcutCommand: "chat.new",
+      run: async () => {
+        await handleNewThread(station);
+      },
+    });
+  } else if (projects.length > 0) {
     const activeProjectTitle =
       projectPickerEntries.find((entry) => entry.isPreferred)?.group.displayName ??
       currentProject?.title ??
@@ -2003,7 +2031,7 @@ function OpenCommandPaletteDialog(props: {
       openAddProjectFlow();
     },
   };
-  actionItems.push(addProjectAction);
+  if (!stationOnly) actionItems.push(addProjectAction);
 
   if (wslAddProjectEnvironmentOption) {
     actionItems.push({
@@ -2178,7 +2206,7 @@ function OpenCommandPaletteDialog(props: {
           ),
         )
       : null) ?? null;
-  if (currentProjectGroup && canPinProjectGroup(currentProjectGroup)) {
+  if (!station && currentProjectGroup && canPinProjectGroup(currentProjectGroup)) {
     actionItems.push({
       kind: "action",
       value: "action:project-pin",
@@ -2194,7 +2222,7 @@ function OpenCommandPaletteDialog(props: {
     });
   }
   const contextualProjectGroup = currentProjectGroup ?? projectGroups[0] ?? null;
-  if (contextualProjectGroup) {
+  if (contextualProjectGroup && !station) {
     actionItems.push({
       kind: "action",
       value: "action:project-settings",
@@ -3260,6 +3288,13 @@ function OpenCommandPaletteDialog(props: {
       (command === "chat.new" ||
         command === "chat.newLocal" ||
         command === "chat.newWithoutProject");
+    if (isNewThread && station) {
+      event.preventDefault();
+      event.stopPropagation();
+      setOpen(false);
+      void handleNewThread(station);
+      return;
+    }
     const matchingItem =
       isJump || isNewThread
         ? displayedGroups

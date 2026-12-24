@@ -12,6 +12,7 @@ import {
   useClientSettings,
   useClientSettingsHydrationStatus,
 } from "../../hooks/useSettings";
+import { sessionProjectId } from "../../lib/station";
 import { completeOnboarding } from "../../onboarding/firstRun";
 import {
   isFirstRunWorkspaceProvenanceAuthoritative,
@@ -168,7 +169,7 @@ export function FirstRunGate({
   const { decision: nextDecision, persistCompletion } = hostedStatic
     ? resolveHostedFirstRunDecision(hydrated)
     : resolveFirstRunDecision({
-        enabled,
+        enabled: enabled && sessionProjectId(serverConfig) === undefined,
         hydrated,
         completed: onboardingCompletedAt !== null,
         bootstrapped,

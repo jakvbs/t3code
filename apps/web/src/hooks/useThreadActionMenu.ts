@@ -77,6 +77,7 @@ function failureToast(title: string, error: unknown, m: M) {
 }
 
 export function useThreadActionMenu(input: {
+  readonly station?: boolean;
   readonly threadRef: ScopedThreadRef | null;
   readonly projectCwd: string | null;
   /** Omitted where no inline title editor is rendered; the rename item is then disabled. */
@@ -151,6 +152,7 @@ export function useThreadActionMenu(input: {
       {
         canOperate: readEnvironmentScope(threadRef.environmentId, AuthOrchestrationOperateScope),
         canTriage: threadTriagePermitted(threadRef.environmentId),
+        station: input.station === true,
         canFind: onFind !== undefined,
         // With Labs off, an open window still offers its way back.
         canPopout: threadPopoutsSupported && (threadPopoutWindowsEnabled || wasPoppedOut),
@@ -169,10 +171,10 @@ export function useThreadActionMenu(input: {
         supports,
         snoozePresets,
         canShareWithGuest,
-        canMoveWorkspace: canMoveThreadWorkspace(thread),
+        canMoveWorkspace: !input.station && canMoveThreadWorkspace(thread),
         canContinueElsewhere:
           threadCanStartHandoff(thread.handoff) && readCanMoveThreads(threadRef.environmentId),
-        canTurnIntoProject: canTurnThreadIntoProject(threadRef),
+        canTurnIntoProject: !input.station && canTurnThreadIntoProject(threadRef),
         ...(shortcutLabel ? { shortcutLabel } : {}),
       },
       m,

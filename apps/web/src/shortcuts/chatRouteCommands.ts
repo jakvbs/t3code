@@ -23,6 +23,7 @@ import {
 import { createScratchProjectActions } from "../hooks/useScratchProject";
 import { getClientSettings } from "../hooks/useSettings";
 import { startNewThreadFromContext } from "../lib/chatThreadActions";
+import { stationTarget } from "../lib/station";
 import { readNewThreadProjectRef } from "../lib/newThreadProject";
 import {
   pickableProjectGroups,
@@ -128,6 +129,18 @@ export function installChatRouteCommands(router: AnyRouter, m: M = mSource): () 
     event.stopPropagation();
   };
 
+  const startStationThread = (event: KeyboardEvent) => {
+    const station = stationTarget(
+      appAtomRegistry.get(environmentPresentations.serverConfigsAtom),
+      readRouteEnvironmentId() ?? readThreadContext().defaultProjectRef?.environmentId,
+      new Set(useUiStateStore.getState().sidebarExcludedEnvironmentIds),
+    );
+    if (!station) return false;
+    claim(event);
+    void handleNewThread(station);
+    return true;
+  };
+
   const startNewLocal: CommandHandler = (event) => {
     claim(event);
     // With no current or open project, such as when every project is archived, pick one.
@@ -149,6 +162,7 @@ export function installChatRouteCommands(router: AnyRouter, m: M = mSource): () 
     {
       "chat.newLocal": startNewLocal,
       "chat.newWithoutProject": (event) => {
+        if (startStationThread(event)) return;
         const { activeThread, activeDraftThread } = readThreadContext();
         const environmentId = scratch.scratchEnvironmentId(
           activeThread?.environmentId ?? activeDraftThread?.environmentId ?? null,
@@ -158,6 +172,7 @@ export function installChatRouteCommands(router: AnyRouter, m: M = mSource): () 
         void scratch.startScratchThread(environmentId);
       },
       "chat.new": (event) => {
+        if (startStationThread(event)) return;
         const { sidebarExcludedEnvironmentIds, sidebarProjectScopeKeys } =
           useUiStateStore.getState();
         const excludedEnvironmentIds = new Set(sidebarExcludedEnvironmentIds);

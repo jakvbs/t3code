@@ -43,6 +43,7 @@ import {
   useProjects,
   useQuietThreadShells,
   useServerConfigEnvironmentIds,
+  useServerConfigs,
 } from "../state/entities";
 import { projectFaviconUrlAtom } from "../state/assets";
 import { useEnvironmentIdentities } from "../state/environments";
@@ -111,6 +112,7 @@ function project(id: string): Project {
 describe("sidebar header new thread", () => {
   it.each([
     { mode: "normal", count: 2, shift: false, picker: true },
+    { mode: "station", count: 2, shift: false, picker: false },
     { mode: "boring", count: 1, shift: false, picker: false },
   ] as const)("$mode sidebar, $count projects, shift=$shift: picker=$picker", async (scenario) => {
     using stack = new DisposableStack();
@@ -125,6 +127,17 @@ describe("sidebar header new thread", () => {
       environmentId: projects[0]!.environmentId,
       projectId: projects[0]!.id,
     };
+    const root = { ...currentProjectRef, projectId: projects.at(-1)!.id };
+    if (scenario.mode === "station") {
+      vi.mocked(useServerConfigs).mockReturnValue(
+        new Map([[root.environmentId, { sessionProjectId: root.projectId } as never]]),
+      );
+      vi.mocked(useServerConfigEnvironmentIds).mockReturnValue(new Set([root.environmentId]));
+      stack.defer(() => {
+        vi.mocked(useServerConfigs).mockReset();
+        vi.mocked(useServerConfigEnvironmentIds).mockReset();
+      });
+    }
     const startThread = vi.fn().mockResolvedValue(null);
     vi.mocked(useProjects).mockReturnValue(projects);
     vi.mocked(useHandleNewThread).mockReturnValue({
@@ -152,7 +165,9 @@ describe("sidebar header new thread", () => {
       expect(startThread).not.toHaveBeenCalled();
     } else {
       expect(openCommandPalette).not.toHaveBeenCalled();
-      expect(startThread).toHaveBeenCalledExactlyOnceWith(currentProjectRef);
+      expect(startThread).toHaveBeenCalledExactlyOnceWith(
+        scenario.mode === "station" ? root : currentProjectRef,
+      );
     }
   });
 });

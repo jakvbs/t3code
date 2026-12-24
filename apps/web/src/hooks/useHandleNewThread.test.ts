@@ -159,6 +159,7 @@ const testServerConfigs = () =>
       },
     ],
     ["environment-ssh", { settings: testState.targetSettings }],
+    ["station", { settings: testState.targetSettings, sessionProjectId: "root" }],
   ]);
 
 vi.mock("../rpc/atomRegistry", () => ({
@@ -326,6 +327,25 @@ describe.each([
 });
 
 describe("useNewThreadHandler", () => {
+  it("drops the previous checkout when starting from an old station thread", async () => {
+    testState.reset(null, { envMode: "worktree", startFromOrigin: true });
+    const opened = await useNewThreadHandler()(
+      { environmentId: "station", projectId: "legacy" } as never,
+      { branch: "feature", worktreePath: "/checkout", envMode: "worktree", startFromOrigin: true },
+    );
+    expect(testState.draftStore.setLogicalProjectDraftThreadId).toHaveBeenCalledWith(
+      "station:root",
+      { environmentId: "station", projectId: "root" },
+      opened?.draftId,
+      expect.objectContaining({
+        envMode: "local",
+        branch: null,
+        worktreePath: null,
+        startFromOrigin: false,
+      }),
+    );
+  });
+
   it("seeds the prompt into the empty draft that is already open", async () => {
     testState.reset(null);
     testState.openEmptyDraft("draft-open");

@@ -104,6 +104,7 @@ export function buildDraftActionMenuItems(
 }
 
 export interface ThreadActionMenuState {
+  readonly station?: boolean;
   readonly canOperate: boolean;
   /** Settle, snooze and their undo stay available until the host denies the operate scope. */
   readonly canTriage?: boolean;
@@ -562,11 +563,13 @@ export function buildThreadActionMenuItems(
           },
         ]
       : []),
-    ...(state.branch
+    ...(state.station || state.branch
       ? [
           {
             id: "new-thread-on-branch" as const,
-            label: resolve(msg`New thread on ${{ branch: state.branch }}`),
+            label: state.station
+              ? resolve(msg("New thread"))
+              : resolve(msg`New thread on ${{ branch: state.branch }}`),
             icon: "message-square-plus",
           },
         ]
@@ -694,7 +697,15 @@ export function buildThreadActionMenuItems(
       icon: "copy",
       children: copyChildren(state.branch, resolve),
     },
-    { id: "project-settings", label: resolve(msg("Project settings")), icon: "settings" },
+    ...(state.station
+      ? []
+      : [
+          {
+            id: "project-settings" as const,
+            label: resolve(msg("Project settings")),
+            icon: "settings",
+          },
+        ]),
     {
       id: "archive",
       label: resolve(msg("Archive thread")),

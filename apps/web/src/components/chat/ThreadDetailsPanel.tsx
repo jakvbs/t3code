@@ -77,6 +77,7 @@ interface ThreadDetailsPanelProps extends Pick<
   gitCwd: string | null;
   workspaceMutationId: string | null;
   isGitRepo: boolean;
+  station?: boolean;
   /** False when no worktree can come from this folder, so it offers no workspace modes. */
   offersWorkspaceModes: boolean;
   envLocked: boolean;
@@ -177,12 +178,12 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
   // Section flags follow the rows that will render, so no empty section steals the divider rule.
   const show = {
     environment: visible.environment,
-    workspace: visible.workspace,
+    workspace: !props.station && visible.workspace,
     openIn: visible.openIn && props.showOpenInPicker,
     scripts: visible.scripts && props.activeProjectScripts !== undefined,
-    branch: offersGit && folderIsRepo && visible.branch,
+    branch: !props.station && offersGit && folderIsRepo && visible.branch,
     // Without a branch selector, linked pull requests and issues still need somewhere to show.
-    pullRequests: !(offersGit && folderIsRepo) && visible.branch,
+    pullRequests: (props.station || !(offersGit && folderIsRepo)) && visible.branch,
     // A plain folder that tracks repositories is not asked to become one itself.
     git:
       offersGit &&
