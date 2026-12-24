@@ -14,6 +14,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
+import { sessionRepositoryRoot } from "../checkpointing/sessionRepositories.ts";
 import * as CheckpointService from "./CheckpointService.ts";
 import * as EventSink from "./EventSink.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
@@ -129,7 +130,7 @@ export const layer: Layer.Layer<
           ? []
           : yield* checkpoints.repositoryScopes({ rootScope: scope, ...context.thread });
       const nested =
-        repositoryScopes.length === 0
+        repositoryScopes.length === 0 || sessionRepositoryRoot(scope)
           ? undefined
           : yield* checkpoints.nestedScopePaths([scope, ...repositoryScopes]);
       const excluded = (target: OrchestrationV2CheckpointScope) => {

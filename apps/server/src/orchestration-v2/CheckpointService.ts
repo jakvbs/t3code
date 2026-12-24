@@ -32,6 +32,11 @@ import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 
+import {
+  importedHead,
+  sessionRepositories,
+  sessionRepositoryRoot,
+} from "../checkpointing/sessionRepositories.ts";
 import { isGitImport, parseTurnDiffFilesFromNumstat } from "../checkpointing/Diffs.ts";
 import type { CheckpointStoreError } from "../checkpointing/Errors.ts";
 import * as CheckpointStore from "../checkpointing/CheckpointStore.ts";
@@ -345,7 +350,7 @@ const makeRootRunScope = Effect.fn("CheckpointService.makeRootRunScope")(functio
     kind: "root_run",
     ordinalWithinParent: 0,
     advancesAppRunCount: true,
-    cwd: input.cwd,
+    cwd: sessionRepositoryRoot(input) ?? input.cwd,
     createdAt: input.createdAt,
   } satisfies OrchestrationV2CheckpointScope;
 });
@@ -499,17 +504,19 @@ export const layer: Layer.Layer<
 
     // A failed probe is an operational error, not proof that the workspace has no repository.
     const probeRepository = (scope: OrchestrationV2CheckpointScope) =>
-      checkpointStore.isGitRepository(scope.cwd).pipe(
-        Effect.map((isRepository) =>
-          isRepository ? ("repository" as const) : ("missing" as const),
-        ),
-        Effect.catch((cause) =>
-          Effect.logWarning("orchestration V2 checkpoint repository probe failed", {
-            scopeId: scope.id,
-            cause: String(cause),
-          }).pipe(Effect.as("error" as const)),
-        ),
-      );
+      sessionRepositoryRoot(scope)
+        ? Effect.succeed("missing" as const)
+        : checkpointStore.isGitRepository(scope.cwd).pipe(
+            Effect.map((isRepository) =>
+              isRepository ? ("repository" as const) : ("missing" as const),
+            ),
+            Effect.catch((cause) =>
+              Effect.logWarning("orchestration V2 checkpoint repository probe failed", {
+                scopeId: scope.id,
+                cause: String(cause),
+              }).pipe(Effect.as("error" as const)),
+            ),
+          );
 
     // What this process knows of each repository scope's folder as of a run ordinal. With
     // `cleanHead` the folder matched that commit exactly, and no snapshot ref need exist until a
@@ -1073,42 +1080,56 @@ export const layer: Layer.Layer<
       Effect.scoped,
     );
 
+    const sessionStarts = yield* Cache.make<RunId, ReadonlySet<CheckpointScopeId> | null>({
+      capacity: 128,
+      lookup: () => Effect.succeed(null),
+    });
+
+    const repositoriesForThread = Effect.fnUntraced(function* (
+      input: Parameters<CheckpointServiceV2Shape["repositoryScopes"]>[0],
+    ) {
+      const root = sessionRepositoryRoot(input.rootScope);
+      if (root)
+        return yield* sessionRepositories(root).pipe(
+          Effect.provideService(FileSystem.FileSystem, fileSystem),
+        );
+      const workspace = yield* workspaceFolders.forThread(input);
+      const submodules = yield* workspaceFolders.submodules({
+        ...input,
+        folders: workspace.folders,
+      });
+      return [...workspace.folders.filter((folder) => folder.isGitRepository), ...submodules];
+    });
+
     const repositoryScopesIfReadable: CheckpointServiceV2Shape["repositoryScopesIfReadable"] =
       Effect.fn("CheckpointService.repositoryScopes")(
         function* (input) {
-          const workspace = yield* workspaceFolders.forThread(input);
-          const submodules = yield* workspaceFolders.submodules({
-            ...input,
-            folders: workspace.folders,
-          });
-          return yield* Effect.forEach(
-            [...workspace.folders.filter((folder) => folder.isGitRepository), ...submodules],
-            (folder) =>
-              idAllocator.allocate
-                .checkpointScope({
-                  threadId: input.rootScope.threadId,
-                  name: `repository:${folder.repositoryPath ?? folder.path}`,
-                })
-                .pipe(
-                  Effect.map(
-                    (id) =>
-                      ({
-                        id,
-                        threadId: input.rootScope.threadId,
-                        runId: input.rootScope.runId,
-                        nodeId: input.rootScope.nodeId,
-                        parentScopeId: input.rootScope.id,
-                        providerThreadId: input.rootScope.providerThreadId,
-                        kind: "manual",
-                        ordinalWithinParent: 1,
-                        advancesAppRunCount: false,
-                        cwd: folder.path,
-                        label: folder.name,
-                        repositoryPath: folder.repositoryPath ?? folder.path,
-                        createdAt: input.rootScope.createdAt,
-                      }) satisfies OrchestrationV2CheckpointScope,
-                  ),
+          return yield* Effect.forEach(yield* repositoriesForThread(input), (folder) =>
+            idAllocator.allocate
+              .checkpointScope({
+                threadId: input.rootScope.threadId,
+                name: `repository:${folder.repositoryPath ?? folder.path}`,
+              })
+              .pipe(
+                Effect.map(
+                  (id) =>
+                    ({
+                      id,
+                      threadId: input.rootScope.threadId,
+                      runId: input.rootScope.runId,
+                      nodeId: input.rootScope.nodeId,
+                      parentScopeId: input.rootScope.id,
+                      providerThreadId: input.rootScope.providerThreadId,
+                      kind: "manual",
+                      ordinalWithinParent: 1,
+                      advancesAppRunCount: false,
+                      cwd: folder.path,
+                      label: folder.name,
+                      repositoryPath: folder.repositoryPath ?? folder.path,
+                      createdAt: input.rootScope.createdAt,
+                    }) satisfies OrchestrationV2CheckpointScope,
                 ),
+              ),
           );
         },
         (effect, input) =>
@@ -1213,6 +1234,24 @@ export const layer: Layer.Layer<
                   seenAt: known.seenAt,
                 })
                 .pipe(Effect.ignore);
+            } else if (
+              known === undefined &&
+              (yield* Cache.get(sessionStarts, input.runId))?.has(id) === false
+            ) {
+              const head = yield* importedHead(cwd).pipe(
+                Effect.provideService(FileSystem.FileSystem, fileSystem),
+              );
+              if (cleanHead !== null && (head === cleanHead || head === "HEAD")) return unchanged;
+              if (head !== null) {
+                yield* checkpointStore
+                  .captureHeadCheckpoint({
+                    cwd,
+                    checkpointRef: baselineRef,
+                    head,
+                    seenAt: DateTime.toEpochSeconds(input.baselineCapturedAt),
+                  })
+                  .pipe(Effect.ignore);
+              }
             } else if (cleanHead !== null) {
               // How the turn started is unknown and nothing is uncommitted: nothing to show.
               return unchanged;
@@ -1294,6 +1333,24 @@ export const layer: Layer.Layer<
     const captureBaseline: CheckpointServiceV2Shape["captureBaseline"] = Effect.fn(
       "CheckpointService.captureBaseline",
     )(function* (input) {
+      if (sessionRepositoryRoot(input.scope)) {
+        if (!input.thread || !input.scope.runId) return;
+        const scopes = yield* repositoryScopesIfReadable({
+          rootScope: input.scope,
+          ...input.thread,
+        });
+        if (scopes === null) return;
+        yield* Cache.set(
+          sessionStarts,
+          input.scope.runId,
+          new Set(scopes.map((scope) => scope.id)),
+        );
+        return yield* captureRepositoryBaselines({
+          scopes,
+          ordinalWithinScope: input.ordinalWithinScope,
+          nested: new Map(),
+        });
+      }
       const repositories =
         input.thread === undefined
           ? []

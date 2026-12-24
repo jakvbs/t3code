@@ -1,4 +1,5 @@
 // oxlint-disable effecttsgo/node-builtin-import -- realpathSync.native resolves Windows 8.3 short names, which the Effect realPath does not.
+import * as SessionWorkspace from "../process/sessionWorkspace.ts";
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodeModule from "node:module";
@@ -3346,6 +3347,33 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
 
         const result = yield* driver.getReviewBranchCommits({ cwd, baseRef: initialBranch });
         assert.strictEqual(result.commits[0]?.subject, "café");
+      }),
+    );
+
+    it.effect("keeps commit previews in the session alias without rewriting patch text", () =>
+      Effect.gen(function* () {
+        const cwd = yield* makeTmpDir();
+        const alias = yield* makeTmpDir();
+        yield* initRepoWithCommit(cwd);
+        yield* writeTextFile(cwd, "README.md", cwd + "/literal\n");
+        yield* git(cwd, ["commit", "-am", "change"]);
+        const commitSha = yield* git(cwd, ["rev-parse", "HEAD"]);
+        using _launch = vi
+          .spyOn(SessionWorkspace, "sessionVcsLaunch")
+          .mockImplementation((path, command, args) => {
+            if (path !== alias) throw new Error("Left the private checkout");
+            return {
+              cwd,
+              command,
+              args: [...args],
+              paths: (stdout: string) =>
+                args.includes("rev-parse") ? stdout.replaceAll(cwd, alias) : stdout,
+            };
+          });
+        const driver = yield* GitVcsDriver.GitVcsDriver;
+        const preview = yield* driver.getReviewDiffPreview({ cwd: alias, commitSha });
+        assert.equal(preview.cwd, alias);
+        assert.include(preview.sources[0]?.diff ?? "", "+" + cwd + "/literal");
       }),
     );
 

@@ -146,6 +146,7 @@ import {
   repositorySectionForPath,
   threadChangedRepositories,
   threadGitRepositories,
+  turnChanges,
   turnDiffSections,
   type TurnDiffSection,
 } from "@t3tools/client-runtime/state/thread-repositories";
@@ -348,11 +349,18 @@ export default function DiffPanel({
       : null,
   );
   const sessionPath = useSessionPath(threadRef);
-  const activeCwd = sessionPath(activeThread?.worktreePath ?? activeProject?.workspaceRoot);
-  const availableEditors = useAtomValue(
+  const config = useAtomValue(
     serverEnvironment.configValueAtom(activeThread?.environmentId ?? null),
-    (config) => config?.availableEditors,
   );
+  const sessionRepositories =
+    config?.sessionWorkspaces === true &&
+    activeThread?.worktreePath == null &&
+    activeProject?.workspaceRoot === config.homeDirectory + "/.repos";
+  const activeCwd =
+    config == null || (config.sessionWorkspaces && threadRef === null)
+      ? undefined
+      : sessionPath(activeThread?.worktreePath ?? activeProject?.workspaceRoot);
+  const availableEditors = config?.availableEditors;
   const onFileContextMenu = useFileContextMenuHandler(activeThread?.environmentId ?? null);
   const openInPreferredEditor = useOpenInPreferredEditor(
     activeThread?.environmentId ?? null,
@@ -365,7 +373,11 @@ export default function DiffPanel({
       ? JSON.stringify([activeThread.environmentId, activeCwd])
       : null;
   const gitStatusQuery = useEnvironmentQuery(
-    visible && activeThread !== null && activeThread !== undefined && activeCwd != null
+    visible &&
+      !sessionRepositories &&
+      activeThread !== null &&
+      activeThread !== undefined &&
+      activeCwd != null
       ? vcsEnvironment.status({
           environmentId: activeThread.environmentId,
           input: { cwd: activeCwd },
@@ -375,17 +387,20 @@ export default function DiffPanel({
   const gitStatusData = useRetainedScopedValue(gitStatusScopeKey, gitStatusQuery.data, !visible);
   const activeRepositoryRoot =
     gitStatusData?.workingTree.rootPath ??
-    (activeThread?.worktreePath ? undefined : activeProject?.repositoryIdentity?.rootPath);
+    (activeThread?.worktreePath
+      ? undefined
+      : sessionPath(activeProject?.repositoryIdentity?.rootPath));
   const storedDiffSelection = useDiffPanelStore((state) =>
     selectThreadDiffPanelSelection(state, panelThreadRef),
   );
-  const threadFolderIsRepo = gitStatusData?.isRepo ?? true;
+  const threadFolderIsRepo = !sessionRepositories && (gitStatusData?.isRepo ?? true);
   // The checkout the Git scopes read: the thread's folder, or a repository the thread changed.
   // A plain folder has no history of its own, so it starts on the latest one changed.
   const repositoryStructure = useQuietThreadProjection(
     visible || storedDiffSelection.kind === "tool-call" ? threadRef : null,
   );
-  const tracksFolders = (activeProject?.trackedFolders?.length ?? 0) > 0;
+  const tracksFolders =
+    config != null && !sessionRepositories && (activeProject?.trackedFolders?.length ?? 0) > 0;
   const threadWorktreePath = activeThread?.worktreePath ?? null;
   // Unchanged repositories are listed too: work done outside a turn only shows in these scopes.
   const taskFolderScopeKey =
@@ -431,9 +446,12 @@ export default function DiffPanel({
     taskFolder: taskFolderData?.taskFolder ?? null,
     folders: projectFoldersData?.folders ?? null,
     threadCwd: activeCwd ?? null,
+    sessionRepositories,
   });
   const gitRepositoryPath = useDiffPanelStore((state) =>
-    selectThreadGitRepositoryPath(state, panelThreadRef),
+    sessionRepositories && storedDiffSelection.kind === "turn" && storedDiffSelection.repository
+      ? storedDiffSelection.repository
+      : selectThreadGitRepositoryPath(state, panelThreadRef),
   );
   const savedGitRepository = gitRepositories.find(
     (repository) => repository.repositoryPath === gitRepositoryPath,
@@ -442,10 +460,19 @@ export default function DiffPanel({
   const gitRepositoryResolving =
     gitRepositoryPath !== null &&
     savedGitRepository === undefined &&
-    (taskFolderQuery.isPending || projectFoldersQuery.isPending);
+    (taskFolderQuery.isPending ||
+      projectFoldersQuery.isPending ||
+      (sessionRepositories && storedDiffSelection.kind === "commit"));
   const gitRepository =
     savedGitRepository ?? (threadFolderIsRepo ? null : (gitRepositories[0] ?? null));
-  const gitCwd = gitRepositoryResolving ? null : (sessionPath(gitRepository?.cwd) ?? activeCwd);
+  const gitCwd =
+    gitRepositoryResolving || !activeCwd
+      ? null
+      : gitRepository !== null
+        ? sessionPath(gitRepository.cwd)
+        : threadFolderIsRepo
+          ? activeCwd
+          : null;
   const isGitRepo = threadFolderIsRepo || gitRepository !== null;
   const turnDiffSummaries = useThreadCheckpointSummaries(threadRef);
   const orderedTurnDiffSummaries = turnDiffSummaries.toSorted((left, right) => {
@@ -467,6 +494,11 @@ export default function DiffPanel({
   const diffSelection: DiffPanelSelection =
     latestTurn !== undefined &&
     (storedDiffSelection.kind === "latest-turn" ||
+      (sessionRepositories &&
+        hasRepositoryChanges &&
+        gitRepositoryPath === null &&
+        storedDiffSelection.kind === "branch" &&
+        storedDiffSelection.baseRef === null) ||
       (turnDiffsOnly &&
         storedDiffSelection.kind !== "turn" &&
         storedDiffSelection.kind !== "tool-call"))
@@ -568,8 +600,9 @@ export default function DiffPanel({
       : selectedCommitSha !== null
         ? `commit:${selectedCommitSha}`
         : selectedGitScope;
+  const repositoryKey = isGitSelection && gitRepository ? ":" + gitRepository.repositoryPath : "";
   const collapseScopeKey = panelThreadRef
-    ? `${panelThreadRef.environmentId}:${panelThreadRef.threadId}:${reviewSectionId}`
+    ? `${panelThreadRef.environmentId}:${panelThreadRef.threadId}:${reviewSectionId}${repositoryKey}`
     : null;
   const codeViewMountKey = collapseScopeKey ?? reviewSectionId;
   const selectedCheckpointRange =
@@ -785,6 +818,17 @@ export default function DiffPanel({
   const selectedSection =
     repositorySections.find((section) => section.key === repositoryFilter) ?? null;
   const shownSections = selectedSection ? [selectedSection] : repositorySections;
+  const repositoryTotals =
+    sessionRepositories && selectedTurn?.repositories
+      ? turnChanges({
+          files: [],
+          repositories: selectedTurn.repositories.filter((repository) =>
+            repositorySections.some(
+              (section) => section.repositoryPath === repository.repositoryPath,
+            ),
+          ),
+        }).totals
+      : null;
   const selectedPatch = toolCallSelection
     ? toolCallPreview?.patch
     : selectedTurn
@@ -1155,9 +1199,11 @@ export default function DiffPanel({
     return {
       path: match.path,
       threadPath: isRelativePathInsideFolder(match.section.relativePath) ? filePath : null,
-      cwd: selectedTurn?.repositories?.find(
-        (repository) => repository.repositoryPath === match.section.repositoryPath,
-      )?.cwd,
+      cwd: sessionPath(
+        selectedTurn?.repositories?.find(
+          (repository) => repository.repositoryPath === match.section.repositoryPath,
+        )?.cwd,
+      ),
     };
   };
   // Only uncommitted and branch changes end at the working tree, the one version that can be shown.
@@ -1280,6 +1326,11 @@ export default function DiffPanel({
   };
   const selectGitScope = (scope: "branch" | "unstaged") => {
     if (!panelThreadRef) return;
+    if (sessionRepositories && gitRepository) {
+      useDiffPanelStore
+        .getState()
+        .selectGitRepository(panelThreadRef, gitRepository.repositoryPath);
+    }
     useDiffPanelStore.getState().selectGitScope(panelThreadRef, scope);
   };
   const selectBranchBaseRef = (baseRef: string | null) => {
@@ -1612,8 +1663,15 @@ export default function DiffPanel({
                 onValueChange={selectRepository}
               >
                 <DropdownMenuRadioItem value={ALL_REPOSITORIES} closeOnClick>
-                  <span>
+                  <span className="flex items-center gap-3">
                     <T>All repositories</T>
+                    {repositoryTotals && (
+                      <DiffStatLabel
+                        additions={repositoryTotals.additions}
+                        deletions={repositoryTotals.deletions}
+                        layout="inline"
+                      />
+                    )}
                   </span>
                 </DropdownMenuRadioItem>
                 {repositorySections.map((section) => (

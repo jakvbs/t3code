@@ -32,6 +32,7 @@ import {
   type CheckpointServiceError,
 } from "./Errors.ts";
 import * as CheckpointStore from "./CheckpointStore.ts";
+import { sessionRepositories, sessionRepositoryRoot } from "./sessionRepositories.ts";
 import { collapseBinaryFormatPatches } from "../vcs/binaryFormatDiff.ts";
 import { isGitImport, parseTurnDiffFilesFromNumstat, type TurnDiffFileSummary } from "./Diffs.ts";
 
@@ -374,32 +375,53 @@ export const make = Effect.gen(function* () {
         });
       }
 
-      const nested = hasRepositories
-        ? yield* nestedScopePaths([
-            toScope,
-            // A folder that became a repository after the range still belongs to the thread's patch.
-            ...projection.checkpointScopes.filter(
-              (scope) =>
-                typeof scope.repositoryPath === "string" &&
-                projection.checkpoints.some(
-                  (checkpoint) =>
-                    checkpoint.scopeId === scope.id &&
-                    checkpoint.runId !== null &&
-                    checkpoint.ordinalWithinScope <= input.toTurnCount,
-                ),
-            ),
-          ]).pipe(
-            Effect.provideService(FileSystem.FileSystem, fileSystem),
-            Effect.provideService(Path.Path, path),
-          )
-        : undefined;
+      const sessionRoot = sessionRepositoryRoot({ threadId: input.threadId, cwd: toScope.cwd });
+      let diffProjection = projection;
+      if (sessionRoot && hasRepositories) {
+        const recorded = projection.checkpointScopes.filter(
+          (scope) => scope.cwd === scope.repositoryPath,
+        );
+        const current = yield* sessionRepositories(
+          sessionRoot,
+          new Set(recorded.map((scope) => scope.cwd)),
+        ).pipe(
+          Effect.provideService(FileSystem.FileSystem, fileSystem),
+          Effect.orElseSucceed(() => []),
+        );
+        const paths = new Set(current.map((folder) => folder.path));
+        diffProjection = {
+          ...projection,
+          checkpointScopes: recorded.filter((scope) => paths.has(scope.cwd)),
+        };
+      }
+      const nested = sessionRoot
+        ? new Map<string, ReadonlyArray<string>>()
+        : hasRepositories
+          ? yield* nestedScopePaths([
+              toScope,
+              // A folder that became a repository after the range still belongs to the thread's patch.
+              ...projection.checkpointScopes.filter(
+                (scope) =>
+                  typeof scope.repositoryPath === "string" &&
+                  projection.checkpoints.some(
+                    (checkpoint) =>
+                      checkpoint.scopeId === scope.id &&
+                      checkpoint.runId !== null &&
+                      checkpoint.ordinalWithinScope <= input.toTurnCount,
+                  ),
+              ),
+            ]).pipe(
+              Effect.provideService(FileSystem.FileSystem, fileSystem),
+              Effect.provideService(Path.Path, path),
+            )
+          : undefined;
       const withRepositories = Effect.fnUntraced(function* (diff: string) {
         const withTracked =
           nested === undefined
             ? undefined
             : yield* repositoryDiffs({
-                projection,
-                threadCwd: toScope.cwd,
+                projection: diffProjection,
+                threadCwd: sessionRoot ?? toScope.cwd,
                 fromTurnCount: input.fromTurnCount,
                 toTurnCount: input.toTurnCount,
                 ignoreWhitespace,
@@ -419,7 +441,7 @@ export const make = Effect.gen(function* () {
         }
         return turnDiff;
       });
-      if (toCheckpoint.status === "missing") return yield* withRepositories("");
+      if (sessionRoot || toCheckpoint.status === "missing") return yield* withRepositories("");
 
       const hasRef = (checkpointRef: CheckpointRef) =>
         checkpointStore

@@ -43,7 +43,10 @@ const state = vi.hoisted(() => ({
     trackedFolders?: ReadonlyArray<unknown>;
   },
   toolCallItem: null as unknown,
-  config: null as unknown as Atom.Atom<null>,
+  config: null as unknown as Atom.Atom<object | null>,
+  sessionHome: null as unknown as ResultAtom<string>,
+  structure: null as unknown,
+  previewCwds: [] as string[],
   status: null as unknown as ResultAtom<VcsStatusResult>,
   statusByCwd: new Map<string, ResultAtom<VcsStatusResult>>(),
   taskFolder: null as ResultAtom<unknown> | null,
@@ -58,12 +61,14 @@ const state = vi.hoisted(() => ({
 }));
 
 vi.mock("~/state/server", () => ({
-  serverEnvironment: { configValueAtom: () => state.config },
+  serverEnvironment: { configValueAtom: () => state.config, sessionHome: () => state.sessionHome },
 }));
 vi.mock("~/state/review", () => ({
   reviewEnvironment: {
-    diffPreview: ({ input }: { input: { baseRef?: string } }) =>
-      state.previews.get(input.baseRef ?? null)!,
+    diffPreview: ({ input }: { input: { cwd: string; baseRef?: string } }) => {
+      state.previewCwds.push(input.cwd);
+      return state.previews.get(input.baseRef ?? null)!;
+    },
     branchCommits: () => state.commits,
     diffFilePatch: () => state.patch,
     diffFileContents: {},
@@ -85,7 +90,7 @@ vi.mock("~/state/entities", () => ({
   useProject: () => state.project,
   useThreadCheckpointSummaries: () => state.checkpoints,
   useQuietThreadVisibleTurnItems: () => [],
-  useQuietThreadProjection: () => null,
+  useQuietThreadProjection: () => state.structure,
   useEnvironmentSupportsReviewFileGroups: () => true,
 }));
 vi.mock("~/state/filesystem", () => ({
@@ -250,7 +255,9 @@ function setup(failedBaseRef: string | null) {
   state.previews.set(null, Atom.make(AsyncResult.success(preview())));
   state.previews.set("main", Atom.make(AsyncResult.success(preview())));
   state.previews.set(failedBaseRef, Atom.make(AsyncResult.fail(new Error(errorMessage))));
-  state.config = Atom.make(null);
+  state.config = Atom.make({});
+  state.structure = null;
+  state.previewCwds = [];
   state.status = Atom.make(
     AsyncResult.success({
       isRepo: true,
@@ -551,6 +558,83 @@ it("copies a selection whose first row has scrolled out of the mounted rows", as
     expect(diff.row(1)).toBeNull();
   });
   expect(await diff.copiedRows()).toEqual(longFileLines.slice(0, 20));
+});
+
+it("starts a private multi-repository turn together and keeps commit reads in the selected checkout", async () => {
+  using context = setup(null);
+  const home = "/run/t3-workspaces/" + "a".repeat(32) + "/home";
+  const root = home + "/.repos";
+  state.thread = { ...state.thread!, worktreePath: null };
+  state.project = { workspaceRoot: "/Users/jakub/.repos", repositoryIdentity: null };
+  state.config = Atom.make({ sessionWorkspaces: true, homeDirectory: "/Users/jakub" });
+  state.sessionHome = Atom.make(AsyncResult.success(home));
+  const repositories = ["api", "web"].map((name) => ({
+    name,
+    cwd: root + "/" + name,
+    repositoryPath: root + "/" + name,
+    relativePath: name,
+    files: [{ path: "README.md", kind: "modified", additions: 1, deletions: 1 }],
+    diff: `diff --git a/README.md b/README.md\n--- a/README.md\n+++ b/README.md\n@@ -1 +1 @@\n-before\n+${name} edit\n`,
+  }));
+  state.structure = {
+    projection: {
+      checkpoints: [],
+      checkpointScopes: [
+        { id: "root", cwd: root },
+        ...repositories.map((repo) => ({
+          ...repo,
+          id: repo.name,
+          parentScopeId: "root",
+          label: repo.name,
+        })),
+      ],
+    },
+  };
+  state.checkpoints = [
+    {
+      runId: "run",
+      checkpointTurnCount: 1,
+      checkpointRef: "ref",
+      status: "missing",
+      files: [],
+      repositories,
+      completedAt: "2026-01-01T00:00:00Z",
+    },
+  ];
+  state.checkpointDiff = { diff: "", repositories };
+  state.commits = Atom.make(
+    AsyncResult.success({
+      commits: [
+        { sha: "a".repeat(40), subject: "Update web", committedAt: "2026-01-01T00:00:00Z" },
+      ],
+      truncated: false,
+    }),
+  );
+  useDiffPanelStore.getState().selectDefaultScope(context.threadRef);
+  await using screen = await render(
+    <RegistryContext.Provider value={context.registry}>
+      <div style={{ height: 600, display: "flex", flexDirection: "column" }}>
+        <DiffPanel
+          threadRef={context.threadRef}
+          composerDraftTarget={context.threadRef}
+          workspaceMutationId={null}
+          visible
+        />
+      </div>
+    </RegistryContext.Provider>,
+  );
+  await expect.element(screen.getByText("api edit", { exact: true })).toBeVisible();
+  await expect.element(screen.getByText("web edit", { exact: true })).toBeVisible();
+  await userEvent.click(screen.getByRole("button", { name: "Repository: All repositories" }));
+  await expect.element(page.getByRole("menu").getByText("+2", { exact: true })).toBeVisible();
+  await expect.element(page.getByRole("menu").getByText("-2", { exact: true })).toBeVisible();
+  await userEvent.click(page.getByRole("menuitemradio", { name: "web", exact: true }));
+  await expect.element(screen.getByText("api edit", { exact: true })).not.toBeInTheDocument();
+  expect(state.previewCwds).toEqual([]);
+  await userEvent.click(screen.getByRole("button", { name: "Diff scope: Latest turn" }));
+  await userEvent.hover(page.getByText("Commits", { exact: true }));
+  await userEvent.click(page.getByText("Update web", { exact: true }));
+  await vi.waitFor(() => expect(new Set(state.previewCwds)).toEqual(new Set([root + "/web"])));
 });
 
 it("says a turn diff cut off at the server's size limit is incomplete", async () => {

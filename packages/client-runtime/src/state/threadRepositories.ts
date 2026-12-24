@@ -458,7 +458,17 @@ export function threadGitRepositories(input: {
   /** The project's folders, for a thread in the project folder itself; null otherwise. */
   readonly folders: ReadonlyArray<Pick<WorkspaceFolder, "path" | "name" | "state">> | null;
   readonly threadCwd: string | null;
+  /** A private session's project folders describe the station, outside this thread's mount. */
+  readonly sessionRepositories?: boolean;
 }): ReadonlyArray<ThreadGitRepository> {
+  if (input.sessionRepositories) {
+    const root = input.threadCwd;
+    if (root === null) return [];
+    return input.changed.filter(({ cwd, repositoryPath }) => {
+      const name = fileBasename(cwd);
+      return cwd === repositoryPath && name !== "." && name !== ".." && cwd === root + "/" + name;
+    });
+  }
   const reached: ReadonlyArray<ThreadGitRepository> =
     input.taskFolder !== null
       ? input.taskFolder.repositories.map((repository) => ({

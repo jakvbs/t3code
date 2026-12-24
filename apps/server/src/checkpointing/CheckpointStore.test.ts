@@ -4,7 +4,14 @@ import * as NodePath from "node:path";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { it } from "@effect/vitest";
-import { CheckpointRef, ThreadId } from "@t3tools/contracts/baseSchemas";
+import {
+  CheckpointRef,
+  ThreadId,
+  NodeId,
+  ProjectId,
+  ProviderThreadId,
+  RunId,
+} from "@t3tools/contracts/baseSchemas";
 import type { VcsError } from "@t3tools/contracts/vcs";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
@@ -12,8 +19,15 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as PlatformError from "effect/PlatformError";
 import * as Scope from "effect/Scope";
-import { describe, expect } from "vite-plus/test";
+import { describe, expect, vi } from "vite-plus/test";
 
+import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
+import * as DateTime from "effect/DateTime";
+import * as Option from "effect/Option";
+import * as CheckpointService from "../orchestration-v2/CheckpointService.ts";
+import * as OuterSandbox from "../process/outerSandbox.ts";
+import * as SessionWorkspace from "../process/sessionWorkspace.ts";
+import { workspaceFoldersTestLayer } from "../../testkit/CheckpointFixtures.ts";
 import * as Base64Url from "effect/encoding/Base64Url";
 import { parseTurnDiffFilesFromNumstat } from "./Diffs.ts";
 import * as CheckpointStore from "./CheckpointStore.ts";
@@ -120,6 +134,83 @@ it.layer(layerTest)("CheckpointStore.layer", (it) => {
       const checkpointStore = yield* CheckpointStore.CheckpointStore;
       expect(yield* checkpointStore.isGitRepository(nested)).toBe(true);
     }),
+  );
+  it.effect(
+    "captures same-named files only in the session, including a checkout opened mid-turn",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const tmp = yield* makeTmpDir();
+        const home = tmp + "/home";
+        const root = home + "/.repos";
+        const checkout = (name: string) => root + "/" + name;
+        yield* fs.makeDirectory(checkout("api"), { recursive: true });
+        yield* initRepoWithCommit(checkout("api"));
+        yield* fs.makeDirectory(checkout("notes"));
+        yield* fs.makeDirectory(NodePath.join(tmp, "outside"));
+        yield* initRepoWithCommit(NodePath.join(tmp, "outside"));
+        if ((yield* HostProcess.Platform) !== "win32")
+          yield* fs.symlink(NodePath.join(tmp, "outside"), checkout("link"));
+        using _active = vi.spyOn(OuterSandbox, "sandboxActive").mockReturnValue(true);
+        using _private = vi.spyOn(SessionWorkspace, "workspaceHome").mockReturnValue(home);
+        const service = yield* CheckpointService.CheckpointServiceV2;
+        const thread = { projectId: ProjectId.make("station"), worktreePath: null };
+        const runId = RunId.make("run:private");
+        const createdAt = yield* DateTime.now;
+        const scope = yield* service.prepareRootRunScope({
+          threadId: ThreadId.make("session"),
+          runId,
+          rootNodeId: NodeId.make("node"),
+          providerThreadId: ProviderThreadId.make("provider"),
+          cwd: "/Users/jakub/.repos",
+          createdAt,
+        });
+        expect(scope.cwd).toBe(root);
+        yield* service.captureBaseline({ scope, ordinalWithinScope: 0, thread });
+        for (const name of ["web", "docs"]) {
+          yield* fs.makeDirectory(checkout(name));
+          yield* initRepoWithCommit(checkout(name));
+          yield* fs.remove(NodePath.join(checkout(name), ".git/logs"), { recursive: true });
+        }
+        for (const name of ["web", "docs", "api"]) {
+          yield* writeTextFile(NodePath.join(checkout(name), "README.md"), name + "\n");
+        }
+        yield* git(checkout("web"), ["commit", "-am", "session edit"]);
+        const scopes = yield* service.repositoryScopes({ ...thread, rootScope: scope });
+        expect(scopes.map((entry) => entry.cwd).sort()).toEqual([
+          checkout("api"),
+          checkout("docs"),
+          checkout("web"),
+        ]);
+        const store = yield* CheckpointStore.CheckpointStore;
+        for (const repository of scopes) {
+          const { baseline, checkpoint } = Option.getOrThrow(
+            yield* service.captureRepository({
+              scope: repository,
+              runId,
+              nodeId: scope.nodeId,
+              ordinalWithinScope: 1,
+              capturedAt: createdAt,
+              baselineCapturedAt: createdAt,
+              baselineRecorded: false,
+            }),
+          );
+          expect(checkpoint.files.map((file) => file.path)).toEqual(["README.md"]);
+          const diff = yield* store.diffCheckpoints({
+            cwd: repository.cwd,
+            fromCheckpointRef: baseline!.ref,
+            toCheckpointRef: checkpoint.ref,
+            ignoreWhitespace: false,
+          });
+          expect(diff).toContain("+" + repository.label);
+        }
+      }).pipe(
+        Effect.provide(
+          CheckpointService.layer.pipe(
+            Layer.provide(Layer.mergeAll(IdAllocator.layer, workspaceFoldersTestLayer())),
+          ),
+        ),
+      ),
   );
   describe("diffCheckpoints", () => {
     it.effect("returns full oversized checkpoint diffs without truncation", () =>

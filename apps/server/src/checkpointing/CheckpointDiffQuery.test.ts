@@ -1,3 +1,6 @@
+import { vi } from "vite-plus/test";
+import * as OuterSandbox from "../process/outerSandbox.ts";
+import * as SessionWorkspace from "../process/sessionWorkspace.ts";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
@@ -385,6 +388,54 @@ it.effect("shares the turn and full-thread diff budget across real Git batches",
       10_000_001,
     );
   }).pipe(Effect.provide(layerTest));
+});
+
+it.effect("never reads stale station or sibling scopes for a private turn", () => {
+  const calls = new Set<string>();
+  const layer = queryLayer({
+    diffCheckpoints: ({ cwd }) =>
+      Effect.sync(() => {
+        calls.add(cwd);
+        return "patch";
+      }),
+  });
+  return Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const home = yield* fs.makeTempDirectoryScoped();
+    using _active = vi.spyOn(OuterSandbox, "sandboxActive").mockReturnValue(true);
+    using _private = vi.spyOn(SessionWorkspace, "workspaceHome").mockReturnValue(home);
+    const root = home + "/.repos";
+    const own = root + "/web";
+    yield* fs.makeDirectory(own + "/.git", { recursive: true });
+    yield* fs.writeFileString(own + "/.git/HEAD", "ref: refs/heads/main");
+    const seed = defaultSeed();
+    const scopes = [own, "/Users/jakub/.repos/web", home + "/sibling/web"].map((cwd, index) =>
+      makeCheckpointScope(threadId, CheckpointScopeId.make("repo-" + index), NOW, {
+        kind: "manual",
+        cwd,
+        repositoryPath: cwd,
+        advancesAppRunCount: false,
+      }),
+    );
+    yield* seedCheckpointThread({
+      runs: seed.runs,
+      scopes: [...seed.scopes.map((scope) => ({ ...scope, cwd: root })), ...scopes],
+      checkpoints: [
+        ...seed.checkpoints.map((checkpoint) => ({ ...checkpoint, status: "missing" as const })),
+        ...scopes.flatMap((scope) => [
+          makeCheckpoint(threadId, scope.id, 0, NOW),
+          makeCheckpoint(threadId, scope.id, 1, NOW, { runId: firstRunId }),
+        ]),
+      ],
+    });
+    const query = yield* CheckpointDiffQuery.CheckpointDiffQuery;
+    const result = yield* query.getTurnDiff({ threadId, fromTurnCount: 0, toTurnCount: 2 });
+    assert.deepEqual([...calls], [own]);
+    assert.deepEqual(
+      result.repositories?.map((repo) => repo.relativePath),
+      ["web"],
+    );
+  }).pipe(Effect.provide(layer));
 });
 
 it.effect("adds a patch for each tracked repository that changed in the range", () => {

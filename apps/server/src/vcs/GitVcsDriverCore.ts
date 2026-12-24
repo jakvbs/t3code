@@ -61,6 +61,7 @@ import { decodeJsonResult } from "@t3tools/shared/schemaJson";
 import { resolveSpawnCommand, runsGitWithoutConsole } from "@t3tools/shared/shell";
 import { parseT3ProjectFile } from "@t3tools/shared/t3ProjectFile";
 import { resolveProjectFileBackedSetting } from "@t3tools/shared/projectSettings";
+import { sessionVcsLaunch } from "../process/sessionWorkspace.ts";
 import { gitCommandDuration, gitCommandsTotal, withMetrics } from "../observability/Metrics.ts";
 import { collapseBinaryFormatPatches, isBinaryFormat } from "./binaryFormatDiff.ts";
 import { gitBool } from "./checkpointCaptureIndex.ts";
@@ -1946,10 +1947,14 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
                 ["-c", `${RAISE_OOM_SCORE_LINE}\nexec "$@"`, "git", executable, ...spawnArgs],
               ]
             : [executable, spawnArgs];
+        const session = yield* Effect.try({
+          try: () => sessionVcsLaunch(commandInput.cwd, "git", spawnArgs),
+          catch: spawnError,
+        });
         const child = yield* commandSpawner
           .spawn(
-            ChildProcess.make(spawnCommand, spawnCommandArgs, {
-              cwd: commandInput.cwd,
+            ChildProcess.make(session?.command ?? spawnCommand, session?.args ?? spawnCommandArgs, {
+              cwd: session?.cwd ?? commandInput.cwd,
               env: spawnEnv,
               // SIGTERM first lets git remove its lock files; SIGKILL ends one that ignores it.
               forceKillAfter: "1 second",
@@ -2062,7 +2067,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
 
         return {
           exitCode,
-          stdout: stdout.text,
+          stdout: session ? session.paths(stdout.text) : stdout.text,
           stderr: stderr.text,
           stdoutTruncated: stdout.truncated,
           stderrTruncated: stderr.truncated,
