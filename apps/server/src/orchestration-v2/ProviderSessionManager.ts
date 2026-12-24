@@ -281,6 +281,10 @@ export type ProviderSessionManagerV2Error = typeof ProviderSessionManagerV2Error
 
 export interface ProviderSessionManagerV2Shape {
   readonly shutdown: Effect.Effect<void>;
+  /** Resolve a stored thread before selecting a runtime or its saved session snapshot. */
+  readonly resolveThreadSession: (
+    thread: OrchestrationV2ProviderThread,
+  ) => Effect.Effect<OrchestrationV2ProviderThread, ProviderSessionOpenError>;
   readonly open: (input: {
     readonly threadId: ThreadId;
     readonly providerSessionId: ProviderSessionId;
@@ -1166,7 +1170,10 @@ export const layerWithOptions = (
 
       const makeDetachEvent = Effect.fn("ProviderSessionManager.makeDetachEvent")(
         function* (input: {
-          readonly runtime: ProviderAdapter.ProviderAdapterSessionRuntime;
+          readonly runtime: Pick<
+            ProviderAdapter.ProviderAdapterSessionRuntime,
+            "providerSessionId" | "driver" | "instanceId"
+          >;
           readonly threadId: ThreadId;
           readonly reason?: string;
         }) {
@@ -3915,8 +3922,100 @@ export const layerWithOptions = (
           ),
         );
 
+      const resolveThreadSession = Effect.fn("ProviderSessionManagerV2.resolveThreadSession")(
+        function* (saved: OrchestrationV2ProviderThread) {
+          const { appThreadId: threadId, providerInstanceId, providerSessionId } = saved;
+          // The derived id survives a detach and even an open that replaced the stored capabilities.
+          if (threadId === null || providerSessionId !== idAllocator.derive.providerSession(saved))
+            return saved;
+
+          const session = {
+            providerSessionId,
+            instanceId: providerInstanceId,
+            driver: saved.driver,
+          };
+          const adapter = yield* lookupAdapter(session);
+          yield* checkDriver(
+            { ...session, expectedDriver: saved.nativeThreadRef?.driver ?? saved.driver },
+            adapter.driver,
+          );
+          const openError = (cause: unknown) =>
+            new ProviderSessionOpenError({
+              instanceId: providerInstanceId,
+              providerSessionId,
+              cause,
+            });
+          const capabilities = yield* adapter.getCapabilities().pipe(Effect.mapError(openError));
+          if (capabilities.sessions.supportsMultipleProviderThreadsPerSession) return saved;
+
+          // Recovery and rollback can open a thread without going through a new dispatch.
+          // Re-read under the command lock so simultaneous attempts reuse one durable id.
+          const migrate = Effect.gen(function* () {
+            const { thread, providerThreads, providerSessions } =
+              yield* projectionStore.getThreadRecords(
+                threadId,
+                ["providerThreads", "providerSessions"],
+                { providerThreadIds: [saved.id] },
+              );
+            const current = providerThreads[0];
+            if (
+              thread.deletedAt !== null ||
+              thread.activeProviderThreadId !== saved.id ||
+              current?.providerInstanceId !== providerInstanceId ||
+              current.driver !== saved.driver
+            ) {
+              return yield* openError(
+                "The active provider thread changed before its session opened.",
+              );
+            }
+            if (current.providerSessionId !== providerSessionId) return current;
+            const live = (yield* Ref.get(sessions)).get(sessionKey(providerSessionId));
+            if (live?.attachedThreadIds.has(threadId)) {
+              return yield* openError("The previous session still owns this provider thread.");
+            }
+            const now = yield* DateTime.now;
+            const updated = {
+              ...current,
+              providerSessionId: yield* idAllocator.allocate.providerSession({
+                providerInstanceId,
+                threadId,
+              }),
+              updatedAt: now,
+            };
+            const events: OrchestrationV2DomainEvent[] = [];
+            if (providerSessions.some((bound) => bound.id === providerSessionId)) {
+              events.push(yield* makeDetachEvent({ runtime: session, threadId }));
+            }
+            events.push({
+              id: yield* idAllocator.allocate.event({
+                threadId,
+                providerSessionId: updated.providerSessionId,
+              }),
+              type: "provider-thread.updated",
+              threadId,
+              driver: current.driver,
+              providerInstanceId,
+              occurredAt: now,
+              payload: updated,
+            });
+            const committed = yield* eventSink.write({ unlessNativeThreadOwned: current, events });
+            if (committed.length === 0)
+              return yield* openError("Another thread owns this native conversation.");
+            return updated;
+          });
+          return yield* threadCommands
+            .withLock(threadId, migrate)
+            .pipe(
+              Effect.mapError((cause) =>
+                cause._tag === "ProviderSessionOpenError" ? cause : openError(cause),
+              ),
+            );
+        },
+      );
+
       return ProviderSessionManagerV2.of({
         shutdown,
+        resolveThreadSession,
         checkCompatible: Effect.fn("ProviderSessionManagerV2.checkCompatible")(function* (input) {
           const live = (yield* Ref.get(sessions)).get(sessionKey(input.providerSessionId));
           yield* checkDriver(input, live?.runtime.driver ?? (yield* lookupAdapter(input)).driver);

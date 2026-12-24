@@ -1036,9 +1036,13 @@ export const layer: Layer.Layer<
       captureStartingRun(run);
       const rootNode = projection.nodes.find((candidate) => candidate.id === run.rootNodeId);
       const attempt = projection.attempts.find((candidate) => candidate.id === run.activeAttemptId);
-      const providerThread = projection.providerThreads.find(
+      const savedProviderThread = projection.providerThreads.find(
         (candidate) => candidate.id === run.providerThreadId,
       );
+      const providerThread =
+        savedProviderThread === undefined
+          ? undefined
+          : yield* providerSessions.resolveThreadSession(savedProviderThread);
       const message = projection.messages.find((candidate) => candidate.id === run.userMessageId);
       const checkpointScope = projection.checkpointScopes.find(
         (candidate) => candidate.id === rootNode?.checkpointScopeId,

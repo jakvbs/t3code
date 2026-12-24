@@ -1,5 +1,7 @@
 import { assert, it } from "@effect/vitest";
 import {
+  ChatAttachmentId,
+  ChatFileAttachment,
   CommandId,
   ContextTransferId,
   EventId,
@@ -24,6 +26,10 @@ import * as DateTime from "effect/DateTime";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import { ServerActivation } from "../serverActivation.ts";
+import {
+  type CapturedTurn,
+  makeCapturingCodexAdapter,
+} from "../../testkit/CapturingCodexAdapter.ts";
 import * as ProviderReplayHarness from "../../testkit/ProviderReplayHarness.ts";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import * as Option from "effect/Option";
@@ -32,6 +38,7 @@ import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAda
 import * as Effect from "effect/Effect";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as Layer from "effect/Layer";
+import * as Ref from "effect/Ref";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
@@ -1572,7 +1579,29 @@ const makeStartupWakeLayer = (
   ).pipe(Layer.provide(Layer.succeed(ServerActivation, Deferred.await(signals.activated))));
 };
 
-const startThread = Effect.fnUntraced(function* (threadId: ThreadId) {
+const sendMessage = Effect.fnUntraced(function* (
+  threadId: ThreadId,
+  text: string,
+  attachments: ReadonlyArray<ChatFileAttachment> = [],
+) {
+  const orchestrator = yield* Orchestrator.OrchestratorV2;
+  yield* orchestrator.dispatch({
+    type: "message.dispatch",
+    commandId: CommandId.make(`send:${threadId}:${text}`),
+    threadId,
+    messageId: MessageId.make(`message:${threadId}:${text}`),
+    text,
+    attachments,
+    dispatchMode: { type: "start_immediately" },
+    createdBy: "user",
+    creationSource: "web",
+  });
+});
+
+const startThread = Effect.fnUntraced(function* (
+  threadId: ThreadId,
+  attachments: ReadonlyArray<ChatFileAttachment> = [],
+) {
   const orchestrator = yield* Orchestrator.OrchestratorV2;
   yield* orchestrator.dispatch({
     type: "thread.create",
@@ -1588,18 +1617,171 @@ const startThread = Effect.fnUntraced(function* (threadId: ThreadId) {
     createdBy: "user",
     creationSource: "web",
   });
-  yield* orchestrator.dispatch({
-    type: "message.dispatch",
-    commandId: CommandId.make(`send:${threadId}`),
-    threadId,
-    messageId: MessageId.make(`message:${threadId}`),
-    text: "start",
-    attachments: [],
-    dispatchMode: { type: "start_immediately" },
-    createdBy: "user",
-    creationSource: "web",
-  });
+  yield* sendMessage(threadId, "start", attachments);
 });
+
+it.effect(
+  "resumes shared provider sessions in separate threads after an exclusive adapter upgrade",
+  () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const turns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
+      const codex = makeCapturingCodexAdapter(turns, { response: "done", modelSelection });
+      const shared = {
+        ...CodexProviderCapabilities,
+        sessions: {
+          ...CodexProviderCapabilities.sessions,
+          supportsMultipleProviderThreadsPerSession: true,
+        },
+      };
+      const boot = (adapter: ProviderAdapter.ProviderAdapter["Service"]) =>
+        ProviderReplayHarness.layerWithRegistry(
+          { name: "shared-to-exclusive" },
+          ProviderAdapterRegistry.layerSingle(adapter),
+          { databaseLayer: Layer.succeed(SqlClient.SqlClient, sql), runEffectWorker: false },
+        );
+      const first = ThreadId.make("first");
+      const second = ThreadId.make("second");
+      const notes = ChatFileAttachment.make({
+        type: "file",
+        id: ChatAttachmentId.make("notes-12345678-1234-1234-1234-123456789abc"),
+        name: "notes.txt",
+        mimeType: "text/plain",
+        sizeBytes: 1,
+      });
+      const finish = Effect.fnUntraced(function* (threadId: ThreadId) {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+        const run = (yield* orchestrator.getThreadProjection(threadId)).runs.at(-1)!;
+        const before = yield* Ref.get(turns);
+        yield* worker.drain();
+        assert.lengthOf(yield* Ref.get(turns), before.length + 1, `start ${run.id}`);
+        yield* orchestrator.streamDomainEventsFrom(0).pipe(
+          Stream.filter(
+            (event) =>
+              event.type === "run.updated" &&
+              event.payload.id === run.id &&
+              event.payload.status === "completed",
+          ),
+          Stream.take(1),
+          Stream.runDrain,
+        );
+        yield* worker.drain();
+        return yield* orchestrator.getThreadProjection(threadId);
+      });
+
+      const [a, b] = yield* Effect.gen(function* () {
+        yield* startThread(first, [notes]);
+        const a = yield* finish(first);
+        yield* startThread(second);
+        const b = yield* finish(second);
+        // A shutdown between commit and delivery leaves the second thread's prompt in the queue.
+        yield* sendMessage(second, "queued");
+        return [a, b] as const;
+      }).pipe(
+        Effect.provide(
+          boot({
+            ...codex,
+            getCapabilities: () => Effect.succeed(shared),
+            openSession: (input) =>
+              codex.openSession(input).pipe(
+                Effect.map((runtime) => ({
+                  ...runtime,
+                  providerSession: { ...runtime.providerSession, capabilities: shared },
+                })),
+              ),
+          }),
+        ),
+      );
+      const sharedId = IdAllocator.derive.providerSession({ providerInstanceId });
+      assert.deepEqual(a.messages[0]?.attachments, [notes]);
+      assert.equal(a.providerThreads[0]?.providerSessionId, sharedId);
+      assert.equal(b.providerThreads[0]?.providerSessionId, sharedId);
+
+      const opened: Array<{ nativeId: string | null; resumed: ProviderSessionId | null }> = [];
+      const exclusive = boot({
+        ...codex,
+        openSession: (input) => {
+          opened.push({
+            nativeId: input.initialNativeThreadId ?? null,
+            resumed: input.resumeFromSession?.id ?? null,
+          });
+          return codex.openSession(input).pipe(
+            Effect.map((runtime) => ({
+              ...runtime,
+              ensureThread: () => Effect.die("A saved native conversation must be resumed."),
+            })),
+          );
+        },
+      });
+      const migratedSessionId = yield* Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        yield* (yield* ProviderRuntimeRecovery.ProviderRuntimeRecoveryService).recover;
+        yield* sendMessage(first, "continue");
+        const resumedA = yield* finish(first);
+        const pending = yield* orchestrator.getThreadProjection(second);
+        assert.equal(pending.runs.at(-1)?.status, "queued");
+        assert.equal(pending.providerThreads[0]?.providerSessionId, sharedId);
+        yield* orchestrator.dispatch({
+          type: "queue.resume",
+          threadId: second,
+          commandId: CommandId.make("resume"),
+        });
+        const resumedB = yield* finish(second);
+        const sessionA = resumedA.providerThreads[0]!.providerSessionId;
+        const sessionB = resumedB.providerThreads[0]!.providerSessionId;
+        assert.notEqual(sessionA, sessionB);
+        assert.notEqual(sessionA, sharedId);
+        assert.notEqual(sessionB, sharedId);
+        for (const [before, after] of [
+          [a, resumedA],
+          [b, resumedB],
+        ] as const) {
+          assert.equal(after.thread.id, before.thread.id);
+          assert.equal(after.thread.activeProviderThreadId, before.thread.activeProviderThreadId);
+          assert.deepEqual(
+            after.providerSessions.map((session) => session.id),
+            [after.providerThreads[0]!.providerSessionId],
+          );
+          assert.equal(after.providerThreads.length, 1);
+          assert.isEmpty(after.contextHandoffs);
+          assert.deepEqual(
+            after.providerThreads[0]!.nativeThreadRef,
+            before.providerThreads[0]!.nativeThreadRef,
+          );
+          assert.deepEqual(after.thread.modelSelection, before.thread.modelSelection);
+          assert.equal(after.thread.runtimeMode, before.thread.runtimeMode);
+          assert.equal(after.thread.interactionMode, before.thread.interactionMode);
+          assert.deepEqual(after.messages.slice(0, before.messages.length), before.messages);
+          assert.deepEqual(
+            after.runs.map((run) => run.status),
+            ["completed", "completed"],
+          );
+        }
+        yield* sendMessage(first, "again");
+        assert.equal((yield* finish(first)).providerThreads[0]?.providerSessionId, sessionA);
+        return sessionA;
+      }).pipe(Effect.provide(exclusive));
+      // A new server must reuse the persisted exclusive id, even with no live runtime.
+      yield* Effect.gen(function* () {
+        yield* (yield* ProviderRuntimeRecovery.ProviderRuntimeRecoveryService).recover;
+        yield* sendMessage(first, "after restart");
+        assert.equal(
+          (yield* finish(first)).providerThreads[0]?.providerSessionId,
+          migratedSessionId,
+        );
+      }).pipe(Effect.provide(exclusive));
+      const firstNativeId = a.providerThreads[0]!.nativeThreadRef!.nativeId;
+      const secondNativeId = b.providerThreads[0]!.nativeThreadRef!.nativeId;
+      assert.isString(firstNativeId);
+      assert.isString(secondNativeId);
+      assert.deepEqual(opened, [
+        { nativeId: firstNativeId, resumed: null },
+        { nativeId: secondNativeId, resumed: null },
+        { nativeId: firstNativeId, resumed: migratedSessionId },
+      ]);
+    }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
 
 const delegate = Effect.fnUntraced(function* (parentThreadId: ThreadId) {
   const orchestrator = yield* Orchestrator.OrchestratorV2;

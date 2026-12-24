@@ -274,12 +274,12 @@ const layerGatedToolCallSweepProjectionStore = (sweeps: ToolCallSweepGate) =>
     }),
   ).pipe(Layer.provide(layerTestStores));
 
-const CodexCapabilities: OrchestrationV2ProviderCapabilities = CodexProviderCapabilities;
-const ExclusiveCapabilities: OrchestrationV2ProviderCapabilities = {
-  ...CodexCapabilities,
+const ExclusiveCapabilities: OrchestrationV2ProviderCapabilities = CodexProviderCapabilities;
+const SharedCapabilities: OrchestrationV2ProviderCapabilities = {
+  ...CodexProviderCapabilities,
   sessions: {
-    ...CodexCapabilities.sessions,
-    supportsMultipleProviderThreadsPerSession: false,
+    ...CodexProviderCapabilities.sessions,
+    supportsMultipleProviderThreadsPerSession: true,
   },
 };
 
@@ -329,7 +329,7 @@ function makeProviderSession(input: {
     status: "ready",
     cwd: input.cwd,
     model: "gpt-5.4",
-    capabilities: input.capabilities ?? CodexCapabilities,
+    capabilities: input.capabilities ?? SharedCapabilities,
     createdAt: input.now,
     updatedAt: input.now,
     lastError: null,
@@ -505,7 +505,7 @@ const makeProviderAdapter = Effect.fnUntraced(function* (
     driver: CODEX_DRIVER,
     viewedIdlePolicy: codexViewedIdlePolicy,
     requiresInstallationWhileRunning: true,
-    getCapabilities: () => Effect.succeed(options.capabilities ?? CodexCapabilities),
+    getCapabilities: () => Effect.succeed(options.capabilities ?? SharedCapabilities),
     planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" }),
     openSession: (input) =>
       Effect.gen(function* () {
@@ -1994,12 +1994,12 @@ it.effect.each([
     Effect.gen(function* () {
       const state = yield* Ref.make(emptyState);
       const capabilities = {
-        ...CodexCapabilities,
+        ...SharedCapabilities,
         sessions: {
-          ...CodexCapabilities.sessions,
+          ...SharedCapabilities.sessions,
           supportsMultipleProviderThreadsPerSession: shared,
         },
-        turns: { ...CodexCapabilities.turns, supportsNativeResume },
+        turns: { ...SharedCapabilities.turns, supportsNativeResume },
       };
       yield* Effect.gen(function* () {
         const eventSink = yield* EventSink.EventSinkV2;
@@ -2942,7 +2942,7 @@ it.effect(
 
 it.effect.each([
   { kind: "exclusive", capabilities: ExclusiveCapabilities, reopen: true },
-  { kind: "shared", capabilities: CodexCapabilities, reopen: false },
+  { kind: "shared", capabilities: SharedCapabilities, reopen: false },
 ])("handles a workspace change for $kind sessions", ({ capabilities, reopen }) =>
   Effect.gen(function* () {
     const state = yield* Ref.make(emptyState);

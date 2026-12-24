@@ -207,7 +207,8 @@ export const layer: Layer.Layer<
           checkpointId: input.checkpointId,
         });
       }
-      const { providerThread, checkpoint, scope, targetAttempt, runsToRollback } = context;
+      const { checkpoint, scope, targetAttempt, runsToRollback } = context;
+      let { providerThread } = context;
       const restoreFiles = input.restoreFiles !== false;
       const { worktreePath, branch } = context.thread;
       const taskFolder = worktreePath === null ? null : yield* taskFolders.find(worktreePath);
@@ -448,6 +449,8 @@ export const layer: Layer.Layer<
         thread: context.thread,
         modelSelection,
       });
+      providerThread = yield* sessions.resolveThreadSession(providerThread);
+      if (providerThread.providerSessionId === null) return yield* invalidTarget();
       const existingSession = context.providerSession;
       const session = yield* sessions.open({
         threadId: input.threadId,
@@ -455,7 +458,9 @@ export const layer: Layer.Layer<
         modelSelection,
         runtimePolicy: resolvedRuntimePolicy,
         expectedDriver,
-        ...(existingSession === undefined ? {} : { resumeFromSession: existingSession }),
+        ...(existingSession?.id === providerThread.providerSessionId
+          ? { resumeFromSession: existingSession }
+          : {}),
         ...(providerThread.nativeThreadRef?.nativeId == null
           ? {}
           : { initialNativeThreadId: providerThread.nativeThreadRef.nativeId }),
