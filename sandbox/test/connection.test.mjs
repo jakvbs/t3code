@@ -146,6 +146,26 @@ NodeTest.test("one slow orb info gets a retry within the trust check budget", as
   NodeAssert.equal(host.report.mock.calls.at(-1).arguments[0], "orb info unavailable");
 });
 
+NodeTest.test("report one line per outage reason and recover only when control is ready", async (t) => {
+  const { host, refresh } = setup(t);
+  host.mounts = "/unexpected";
+  await refresh();
+  await refresh();
+  host.mounts = "";
+  for (let i = 0; i < 3; i++) {
+    await refresh();
+    host.relays.at(-1).relay.emit("exit", 1);
+  }
+  await refresh();
+  const { receive } = host.relays.at(-1);
+  receive({ type: "ready" });
+  await refresh();
+  NodeAssert.deepEqual(
+    host.report.mock.calls.map((c) => c.arguments[0]),
+    ["machine verification failed", "relay disconnected", "connection restored"],
+  );
+});
+
 NodeTest.test("a slow first probe and its retry can each win and cancel their peer", async (t) => {
   const { host, refresh, access } = setup(t);
   await refresh();

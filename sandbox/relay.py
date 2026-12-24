@@ -33,6 +33,7 @@ class Relay(asyncio.Protocol):
         self.clients = {}
         self.control = None
         self.pending = {}
+        self.draining = set()
         self.closing = False
         self.pump = asyncio.create_task(self.receive(reader))
 
@@ -152,16 +153,19 @@ class Relay(asyncio.Protocol):
                     for task, client in self.clients.items():
                         if client is writer:
                             continue
-                        if client.is_closing():
-                            # The final reply is already queued. Let a slow reader
-                            # finish it, with the same bound as relay shutdown.
-                            timer = asyncio.get_running_loop().call_later(1, client.transport.abort)
+                        if client in self.draining:
+                            # The relay is still running. Give queued final replies
+                            # longer than a full relay shutdown would allow.
+                            timer = asyncio.get_running_loop().call_later(10, client.transport.abort)
                             task.add_done_callback(lambda _, handle=timer: handle.cancel())
                         else:
                             client.transport.abort()
                             task.cancel()
-            if self.pending.pop(key, None) and session and not writer.is_closing():
+            # A reset also closes the writer. Only a terminal reply from the
+            # bridge proves the host no longer has a running command to cancel.
+            if self.pending.pop(key, None) and session and writer not in self.draining:
                 self.emit({"type": "cancel", "id": key})
+            self.draining.discard(writer)
             writer.close()
             with suppress(OSError):
                 await writer.wait_closed()
@@ -184,6 +188,7 @@ class Relay(asyncio.Protocol):
                 client = self.pending[msg["id"]][0]
                 client.write(line)
                 if "code" in msg:
+                    self.draining.add(client)
                     client.close()
 
 

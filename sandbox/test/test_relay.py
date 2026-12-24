@@ -105,18 +105,34 @@ class Relay(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await proc.wait(), 0, await proc.stderr.read())
             self.assertFalse(self.path.exists())
 
-    async def test_control_loss_drains_a_completed_reply(self):
-        async with asyncio.timeout(5):
-            proc, control = await self.start()
-            client, writer = await self.connect()
-            writer.write(b'{"op":"exec"}\n')
-            key = json.loads(await control.readline())["id"]
-            self.control.write(json.dumps(dict(type="authorized", id=key, threadId="test")).encode() + b"\n")
+    async def streaming(self):
+        proc, control = await self.start()
+        client, writer = await self.connect()
+        writer.write(b'{"op":"exec"}\n')
+        key = json.loads(await control.readline())["id"]
+        self.control.write(json.dumps(dict(type="authorized", id=key, threadId="test")).encode() + b"\n")
+        message = json.loads(await proc.stdout.readline())
+        while message["type"] == "client":
             message = json.loads(await proc.stdout.readline())
-            while message["type"] == "client":
-                message = json.loads(await proc.stdout.readline())
-            self.assertEqual((message["type"], message["id"]), ("request", key))
-            packet = json.dumps(dict(type="reply", id=key, out="x" * 3000000)).encode() + b"\n"
+        self.assertEqual((message["type"], message["id"]), ("request", key))
+        packet = json.dumps(dict(type="reply", id=key, out="x" * 3000000)).encode() + b"\n"
+        return proc, control, client, writer, key, packet
+
+    async def test_client_reset_with_unread_output_cancels_the_command(self):
+        async with asyncio.timeout(5):
+            proc, control, _, writer, key, packet = await self.streaming()
+            writer.transport.pause_reading()
+            proc.stdin.write(packet + b'{"type":"set","id":"sent"}\n')
+            await proc.stdin.drain()
+            self.assertEqual(json.loads(await control.readline())["id"], "sent")
+            writer.transport.abort()
+            self.assertEqual(json.loads(await proc.stdout.readline()), {"type": "cancel", "id": key})
+            proc.stdin.close()
+            self.assertEqual(await proc.wait(), 0)
+
+    async def test_control_loss_drains_a_completed_reply(self):
+        async with asyncio.timeout(6):
+            proc, control, client, writer, key, packet = await self.streaming()
             end = json.dumps(dict(type="reply", id=key, code=0)).encode() + b"\n"
             # The next control message proves both frames reached the relay first.
             proc.stdin.write(packet + end + b'{"type":"set","id":"sent"}\n')
@@ -124,11 +140,14 @@ class Relay(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(json.loads(await control.readline())["id"], "sent")
             self.control.close()
             self.assertEqual(json.loads(await proc.stdout.readline())["type"], "offline")
+            # A paused recipient outlives the short shutdown budget. The relay is still running.
+            await asyncio.sleep(1.5)
             data = await client.read()
             self.assertEqual(len(data), len(packet) + len(end))
             self.assertTrue(data.endswith(end))
             proc.stdin.close()
             self.assertEqual(await proc.wait(), 0)
+            self.assertEqual(await proc.stdout.read(), b"")
 
     async def test_metrics_write_failure_keeps_control(self):
         async with asyncio.timeout(3):

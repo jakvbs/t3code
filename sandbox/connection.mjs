@@ -50,6 +50,16 @@ export function createBridge({ inspect, openRelay, sample, startCommand, report 
   let online = false;
   let generation = 0;
   let connection;
+  let outage;
+  function reportOutage(reason) {
+    if (stopped || reason === outage) return;
+    outage = reason;
+    report(reason);
+  }
+  function unavailable(reason) {
+    if (connection) connection.disconnect(reason);
+    else reportOutage(reason);
+  }
   const send = (msg) => connection?.write(msg) ?? true;
   const reply = (id, fields) => send({ type: "reply", id, ...fields });
   function cancel(id) {
@@ -130,7 +140,7 @@ export function createBridge({ inspect, openRelay, sample, startCommand, report 
       lines.close();
       relay.stdin.destroy();
       relay.kill();
-      if (!stopped) report(typeof reason === "string" ? reason : "relay disconnected");
+      reportOutage(typeof reason === "string" ? reason : "relay disconnected");
     }
     function write(msg) {
       try {
@@ -163,6 +173,8 @@ export function createBridge({ inspect, openRelay, sample, startCommand, report 
       case "ready":
         reset();
         online = true;
+        if (outage) report("connection restored");
+        outage = undefined;
         break;
       case "offline":
         reset();
@@ -196,15 +208,13 @@ export function createBridge({ inspect, openRelay, sample, startCommand, report 
       obj = await inspect();
       if (stopped) return;
       if (!obj) {
-        connection?.disconnect("machine stopped");
+        unavailable("machine stopped");
         return;
       }
       if (previous !== generation) return;
       if (!connection) connectRelay();
     } catch (error) {
-      connection?.disconnect(
-        error instanceof ProbeError ? error.message : "machine verification failed",
-      );
+      unavailable(error instanceof ProbeError ? error.message : "machine verification failed");
       return;
     } finally {
       checking = false;
