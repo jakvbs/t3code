@@ -51,15 +51,22 @@ Run `vp run check:changed <base>` before publishing. On Linux, `bash sandbox/tes
 
 For a code-only update keep the registry, volumes and image in place. Stage both releases and the following helpers from the same commit. Keep the prior helpers, modes and release links together for rollback.
 
-1. Stage the tracked contents of `sandbox/jobs/` on the guest. Make `bash` and `scope.sh` executable. In that directory build and load the builtin with the guest's Bash 5 before installing the directory contents at `/opt/t3/jobs`.
+1. Stage the tracked contents of `sandbox/jobs/` on the guest. Build the builtin with the guest's Bash 5 and make the runtime readable by UID 1000.
 
    ```bash
    cc -shared -fPIC -O2 -Wl,-z,now supervise.c -o supervise.so
-   /bin/bash --noprofile --norc -ec 'enable -f "$PWD/supervise.so" t3_supervise; enable -d t3_supervise'
+   chmod 755 bash scope.sh
+   chmod -R a+rX .
    ```
 
-2. Stage the changed helpers in `sandbox/workspaces/` for `/opt/t3/workspaces` and `sandbox/relay.py` for `/opt/t3/relay.py`. Install the same `t3-env` and `t3_upstream.py` together in `/usr/local/bin`. Keep both copies of `t3-env` executable.
-3. Use `bash sandbox/stage-bridge.sh "$id"` on the Mac. Once all sessions are idle, back up SQLite state and switch the guest helpers, Linux release and Mac bridge together. Verify the environment ID, served assets, authenticated WebSocket, bridge connection and default-off grants before resuming work.
+2. Stage the changed helpers under `/opt/t3` in the same layout as `sandbox/`. Include the Edge tunnel in the workspace helpers. After any toolchain update install the matching `host`, `browse`, `t3-env` executables and the adjacent `t3_upstream.py` in `/usr/local/bin`. Use `bash sandbox/stage-bridge.sh "$id"` on the Mac.
+3. Wait until sessions are idle and back up SQLite state. Stop the bridge, the user service `t3-work.service` and then the system service `t3-workspaces.service`. Install the staged guest helpers and switch both release links. Check the installed Bash builtin as the service user before starting anything.
+
+   ```bash
+   runuser -u jakub -- /bin/bash --noprofile --norc -ec 'enable -f /opt/t3/jobs/supervise.so t3_supervise; enable -d t3_supervise'
+   ```
+
+4. Start the workspace manager first, then the server, then the bridge. Verify the environment ID, served assets, authenticated WebSocket, bridge connection and default-off grants. Read a Diff in an inactive session before opening its terminal. Run a captured Bash command and `node sandbox/test/edge-live.mjs` with Agent Edge connected and Host Access off. To roll back, follow the same stop and start order with the previous helpers and both previous releases. Preserve the current databases and workspaces.
 
 ### Fresh machine or cold migration
 
