@@ -1,4 +1,5 @@
-import type { EnvironmentId, ThreadId, SandboxJob } from "@t3tools/contracts";
+import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { SandboxJob } from "@t3tools/contracts/resourceTelemetry";
 import {
   normalizeTerminalOutput,
   TERMINAL_PALETTES,

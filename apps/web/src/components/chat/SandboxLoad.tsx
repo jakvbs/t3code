@@ -2,9 +2,9 @@ import {
   AuthEnvironmentMaintainScope,
   AuthOrchestrationOperateScope,
   AuthTerminalOperateScope,
-  type EnvironmentId,
-  type SandboxResources,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/auth";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { SandboxResources } from "@t3tools/contracts/resourceTelemetry";
 import { useGT } from "gt-react";
 import { useState } from "react";
 import { formatBytes, formatFixed } from "../../lib/formatBytes";

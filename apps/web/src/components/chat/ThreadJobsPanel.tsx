@@ -8,12 +8,10 @@ import {
   AuthOrchestrationReadScope,
   AuthTerminalOperateScope,
   AuthTerminalReadScope,
-  type EnvironmentId,
-  type ThreadId,
-  type SandboxResources,
-  type SandboxJob,
-  type DiscoveredLocalServer,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/auth";
+import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { DiscoveredLocalServer } from "@t3tools/contracts/preview";
+import type { SandboxResources, SandboxJob } from "@t3tools/contracts/resourceTelemetry";
 import { useGT } from "gt-react";
 import { HistoryIcon, TerminalIcon } from "lucide-react";
 import { useState } from "react";

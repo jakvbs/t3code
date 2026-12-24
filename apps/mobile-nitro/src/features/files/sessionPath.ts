@@ -1,6 +1,6 @@
-import type { ServerConfig } from "@t3tools/contracts";
+import type { ServerConfig } from "@t3tools/contracts/server";
 import { isHostPath, workspaceRelativeFilePath } from "@t3tools/shared/path";
-import type { AsyncResult } from "effect/reactivity";
+import type * as AsyncResult from "effect/reactivity/AsyncResult";
 
 export function sessionPath(
   config: Pick<ServerConfig, "sessionWorkspaces" | "homeDirectory"> | null | undefined,

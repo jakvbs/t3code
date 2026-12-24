@@ -1,4 +1,4 @@
-import { RunId, ThreadId, TurnItemId } from "@t3tools/contracts";
+import { RunId, ThreadId, TurnItemId } from "@t3tools/contracts/baseSchemas";
 import { expect, it } from "vite-plus/test";
 import { groupJobPorts, linkSandboxJob } from "./sandboxJobLink";
 

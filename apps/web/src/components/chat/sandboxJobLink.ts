@@ -1,4 +1,5 @@
-import type { OrchestrationV2PendingBackgroundTask, SandboxJob } from "@t3tools/contracts";
+import type { OrchestrationV2PendingBackgroundTask } from "@t3tools/contracts/orchestrationV2";
+import type { SandboxJob } from "@t3tools/contracts/resourceTelemetry";
 
 type Command = {
   readonly id: string;
