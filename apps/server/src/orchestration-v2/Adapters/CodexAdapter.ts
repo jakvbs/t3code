@@ -11784,7 +11784,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                 // Only a parent never assigned a workspace can still live in the migrated image.
                 const restoreSource = restoreWorkspace(source).pipe(
                   Effect.catchIf(
-                    (error) => "reason" in error && error.reason === "unassigned",
+                    (error) => error.reason === "unassigned",
                     () => Effect.undefined,
                   ),
                 );

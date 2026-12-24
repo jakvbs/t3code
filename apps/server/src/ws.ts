@@ -2291,6 +2291,8 @@ function diffFailureMessage(cause: CheckpointServiceError, fallback: string) {
       if (cause.reason === "unassigned")
         return "This thread has no private workspace for the selected diff.";
       return "The private workspace is unavailable. Try again when it can be mounted.";
+    case "CheckpointRepositoryMissingError":
+      return cause.message;
     case "CheckpointRefUnavailableError":
       return cause.checkpoint === "from"
         ? "The checkpoint baseline for this diff is unavailable."
