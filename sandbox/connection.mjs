@@ -44,7 +44,7 @@ export async function inspectMachine(orb, machine, machineId) {
   return state === "running" ? obj : null;
 }
 
-export function createBridge({ inspect, openRelay, sample, startCommand, report = () => {} }) {
+export function createBridge({ inspect, openRelay, sample, startCommand, edge, report = () => {} }) {
   const grants = new SessionGrants();
   const calls = new Map();
   const pending = new Map();
@@ -67,15 +67,16 @@ export function createBridge({ inspect, openRelay, sample, startCommand, report 
     const call = calls.get(id);
     if (!call) return;
     calls.delete(id);
-    call.stop();
+    call.stop?.();
     const error =
-      call.op === "browse"
-        ? "Agent Edge call cancelled."
-        : "Host access revoked or client disconnected.";
+      call.op === "exec"
+        ? "Host access revoked or client disconnected."
+        : "Agent Edge call cancelled.";
     reply(id, { code: 126, error });
   }
   function revoke(threadId, sessionEnded = false) {
     const changed = grants.revoke(threadId);
+    if (sessionEnded) edge.revoke(threadId);
     for (const [id, job] of calls)
       if (job.threadId === threadId && (sessionEnded || job.op === "exec")) cancel(id);
     return changed;
@@ -84,10 +85,28 @@ export function createBridge({ inspect, openRelay, sample, startCommand, report 
     generation++;
     online = false;
     grants.reset();
+    edge.reset();
     for (const id of calls.keys()) cancel(id);
     for (const item of pending.values()) item.done(false);
   }
-  function launch({ id, threadId, op, args, input }) {
+  async function preview({ id, threadId, op, action, port }) {
+    const current = generation;
+    const call = { threadId, op };
+    calls.set(id, call);
+    let result;
+    try {
+      const owner = NodeCrypto.createHash("sha256").update(threadId).digest("hex").slice(0, 32);
+      result = await edge.handle({ threadId, owner, action, port });
+    } catch {
+      result = { code: 1, out: "", error: "Preview unavailable." };
+    }
+    if (generation !== current || calls.get(id) !== call) return;
+    calls.delete(id);
+    reply(id, result);
+  }
+
+  function launch(msg) {
+    const { id, threadId, op } = msg;
     if (
       !online ||
       typeof threadId !== "string" ||
@@ -101,12 +120,14 @@ export function createBridge({ inspect, openRelay, sample, startCommand, report 
         code: 0,
         out: Buffer.from(grants.status(threadId).enabled ? "ON\n" : "OFF\n").toString("base64"),
       });
-    if (op !== "exec" && op !== "browse")
+    if (op !== "exec" && op !== "browse" && op !== "edge")
       return reply(id, { code: 126, error: "Unknown bridge operation." });
     if (op === "exec" && !grants.status(threadId).enabled)
       return reply(id, { code: 126, error: "Host access OFF. Continue in Linux." });
     if (calls.has(id) || calls.size >= 32)
       return reply(id, { code: 125, error: "Invalid arguments or too many commands." });
+    if (op === "edge") return preview(msg);
+    let { args, input } = msg;
     if (op === "browse") {
       const request = input == null && browseRequest(args);
       if (!request)

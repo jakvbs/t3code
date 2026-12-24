@@ -22,6 +22,8 @@ root mkdir -p /opt/t3
   root tar --no-same-owner -xf - -C /opt/t3
 root bash -se < bootstrap.sh
 root tar --zstd -xf - -C / < "$bundle"
+# The toolchain can contain an older browse wrapper.
+root install -m 755 /opt/t3/host /opt/t3/browse /usr/local/bin/
 root chmod -R a+rX /opt/t3
 root systemctl daemon-reload
 root systemctl enable --now nftables t3-keys.socket t3-workspaces.service

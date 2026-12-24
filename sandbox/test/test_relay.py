@@ -121,14 +121,72 @@ class Relay(unittest.IsolatedAsyncioTestCase):
                     cli.kill()
                 await cli.wait()
 
-    async def test_browse_requires_the_same_registered_peer_after_authorization(self):
+    async def test_edge_forwards_only_the_authorized_thread_and_preview_fields(self):
+        async with asyncio.timeout(5):
+            proc, control, server = await self.start()
+            for fields in ({"action": "open", "port": 5173}, {"action": "list"},
+                           {"action": "close", "port": 5173}):
+                client, writer = await self.connect()
+                request = {"op": "edge", **fields}
+                writer.write(json.dumps(request).encode() + b"\n")
+                self.assertEqual(json.loads(await proc.stdout.readline())["type"], "client")
+                check = json.loads(await control.readline())
+                key = check["id"]
+                self.assertEqual(check, {"type": "check", "unit": UNIT, "id": key})
+                server.write(json.dumps({"type": "authorized", "id": key,
+                                         "threadId": "child"}).encode() + b"\n")
+                self.assertEqual(json.loads(await proc.stdout.readline())["type"], "client")
+                self.assertEqual(json.loads(await proc.stdout.readline()), {
+                    "type": "request", "id": key, "threadId": "child", **request,
+                })
+                reply = json.dumps({"type": "reply", "id": key, "code": 0, "out": "b2sK"}).encode() + b"\n"
+                proc.stdin.write(reply)
+                self.assertEqual(await client.read(), reply)
+            server.close()
+            self.assertEqual(json.loads(await proc.stdout.readline()), {"type": "offline"})
+
+    async def test_revoke_before_peer_recheck_invalidates_authorization(self):
+        async with asyncio.timeout(5):
+            proc, control, server = await self.start()
+            client, writer = await self.connect()
+            writer.write(b'{"op":"edge","action":"open","port":5173}\n')
+            self.assertEqual(json.loads(await proc.stdout.readline())["type"], "client")
+            check = json.loads(await control.readline())
+            auth = {"type": "authorized", "id": check["id"], "threadId": "child"}
+            revoke = {"type": "revoke", "threadId": "child"}
+            server.write((json.dumps(auth) + "\n" + json.dumps(revoke) + "\n").encode())
+            self.assertEqual(json.loads(await proc.stdout.readline()), revoke)
+            self.assertEqual(await client.read(), b"")
+
+    async def test_edge_rejects_malformed_requests_before_authorization(self):
+        async with asyncio.timeout(5):
+            proc, control, _ = await self.start()
+            opening = {"action": "open", "port": 5173}
+            for fields in (
+                {}, {"action": "other", "port": 5173}, {"action": "close"},
+                {"action": "list", "port": None}, {**opening, "owner": "0" * 32},
+                {**opening, "input": ""}, {**opening, "args": []},
+                *({**opening, "port": value} for value in (True, "5173", 1.5, 0, 65536)),
+            ):
+                client, writer = await self.connect()
+                writer.write(json.dumps({"op": "edge", **fields}).encode() + b"\n")
+                self.assertEqual(json.loads(await proc.stdout.readline())["type"], "client")
+                self.assertEqual(await client.read(), b"", fields)
+            proc.stdin.write(b'{"type":"set","id":"still-live"}\n')
+            self.assertEqual(json.loads(await control.readline())["id"], "still-live")
+
+    async def test_browser_requests_require_the_same_registered_peer_after_authorization(self):
+        for request in ({"op": "browse", "args": ["tabs"]}, {"op": "edge", "action": "list"}):
+            await self.check_peer(request)
+
+    async def check_peer(self, request):
         async with asyncio.timeout(5):
             proc, control, server = await self.start()
             group = self.base / "group"
             for case in ("unscoped", "unknown", "spoof", "denied", "moved"):
                 group.write_text("0::/other.scope" if case == "unscoped" else GROUP)
                 client, writer = await self.connect()
-                data = {"op": "other" if case == "unknown" else "browse", "args": ["tabs"]}
+                data = {"op": "other"} if case == "unknown" else request.copy()
                 if case == "spoof":
                     data["threadId"] = "parent"
                 if case != "unscoped":
@@ -145,6 +203,8 @@ class Relay(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(await client.read(), b"", case)
             server.close()
             self.assertEqual(json.loads(await proc.stdout.readline()), {"type": "offline"})
+            proc.stdin.close()
+            self.assertEqual(await proc.wait(), 0)
 
     async def test_shutdown_releases_listener_with_control_and_unauthorized_client(self):
         for action in ("eof", "term", "invalid"):

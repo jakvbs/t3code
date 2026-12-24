@@ -6,6 +6,7 @@ import * as NodeOS from "node:os";
 import * as NodeUtil from "node:util";
 import { startCommand } from "./command.mjs";
 import { createBridge, inspectMachine } from "./connection.mjs";
+import { createEdge } from "./edge.mjs";
 
 const profile = JSON.parse(NodeFS.readFileSync(new URL("./profile.json", import.meta.url), "utf8"));
 const machine = profile.name;
@@ -95,19 +96,25 @@ await run(
   30000,
 );
 
-function openRelay() {
+function guestPython(...args) {
   return NodeChildProcess.spawn(
     orb,
-    ["run", "-m", machineId, "-u", "root", "-w", "/", "/usr/bin/python3", "-I", "/opt/t3/relay.py"],
+    ["run", "-m", machineId, "-u", "root", "-w", "/", "/usr/bin/python3", "-I", ...args],
     { stdio: ["pipe", "pipe", "inherit"] },
   );
 }
 
+const openRelay = () => guestPython("/opt/t3/relay.py");
+const edge = createEdge({
+  openTunnel: (scopeOwner, port) =>
+    guestPython("-B", "/opt/t3/workspaces/edge.py", scopeOwner, String(port)),
+});
 const bridge = createBridge({
   inspect,
   openRelay,
   sample,
   startCommand,
+  edge,
   report: (reason) => console.warn("T3 Host Bridge", reason),
 });
 function stop() {

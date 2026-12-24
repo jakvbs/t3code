@@ -4,7 +4,7 @@ The web fork runs inside one enrolled Ubuntu machine. macOS runs Tailscale Serve
 
 ## Runtime
 
-- The server, terminals, projects, provider state and browsers live on the Linux filesystem. The OrbStack profile disables host mounts, SSH forwarding and shared networking. The user manager depends on the outbound firewall. Private network destinations are blocked except for the machine DNS resolver and DHCP.
+- The server, terminals, projects, provider state and session browsers live on the Linux filesystem. The OrbStack profile disables host mounts, SSH forwarding and shared networking. The user manager depends on the outbound firewall. Private network destinations are blocked except for the machine DNS resolver and DHCP.
 - Each provider scope and terminal belongs to a thread. Separate job cgroups identify provider shell commands. Stops check current ownership and identity before writing to `cgroup.kill`. A terminal or a process outside an instrumented job can have a port without a job log.
 - For captured Bash commands, the supervisor waits for both output streams. A writer that stays open beyond the grace period triggers a warning directing the caller to Jobs for later output. Incomplete delivery changes a zero exit status to 125 and preserves a nonzero exit status or signal. Check side effects before retrying. A busy history database can lose history independently of command output.
 - The Jobs panel groups ports by process. The output viewer reads captured stdout and stderr. It never writes terminal input. History shows the latest 40 jobs with output in that thread. The private SQLite store retains at most 512 jobs with up to 128 KiB and 256 chunks per job. TTYs, private provider streams and files redirected by the command are outside that tap. Commands that print secrets can leave them in history.
@@ -30,6 +30,14 @@ The login list covers Claude (`~/.claude/.credentials.json`), Codex (`~/.codex/a
 - Open a port from Jobs for a browser in that session. To share it with another session, run `t3-env share 3000` and use the returned connect command within five minutes. The single-use code preserves port 3000 by default. Pass `--port 3030` if needed. Apps may restrict the origin. `t3-env revoke 3000` closes the route and connections.
 - `t3-env test -- COMMAND` uses loopback only. `t3-env test --online -- COMMAND` allows public networking. Ordinary development commands retain public networking. Commit in the child's private checkout. Run `t3-env publish` there and give the token to its parent. Specify `--base REV` for additional repositories. Use `t3-env integrate --branch main TOKEN -- COMMAND` in the clean parent checkout. It replays against the current head in a fresh checkout, verifies the assignment and runs the command before a fast-forward. Use `--verify-only` for review. SQL migrations require `--migrate FILE` and run against a fresh database. No integration writes to the Mac.
 - Pause holds automated follow-ups across restarts. Stop also terminates owned processes. Resume releases the queue. A developer can run another server on 127.0.0.1 inside a session with its own `--base-dir`. That preview cannot create other sessions.
+
+## Preview a session app in Agent Edge
+
+Start an HTTP app in your Linux session. Run `t3-env edge PORT` with its listening port, for example `t3-env edge 5173`. Give the owner the printed URL to open on the Mac. To show the app in Agent Edge yourself, substitute that URL in `browse navigate URL --keepVisible`.
+
+Each app gets a distinct Mac loopback origin. Run `t3-env edge --list` to see this session's links and `t3-env edge --close PORT` to close one. Stopping the session stops the app. Losing the bridge also closes the links. An open tab may still show the last page, but the link no longer serves a live app.
+
+Both commands work with Host Access off and grant no Mac shell. Authenticated sessions share the Agent Edge profile, including its tabs and sign-ins. `browse --help` lists the browser-only allowlist. Close only tabs you opened.
 
 ## Host access
 

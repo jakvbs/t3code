@@ -4,6 +4,7 @@ import * as NodeOS from "node:os";
 import * as NodeStream from "node:stream";
 import * as NodeTest from "node:test";
 import { createBridge, inspectMachine } from "../connection.mjs";
+import { createEdge } from "../edge.mjs";
 
 const machineId = "A".repeat(26);
 function processWithPipes() {
@@ -31,14 +32,23 @@ function setup(t) {
     info: t.mock.fn(async () => JSON.stringify({ record })),
     relays: [],
     jobs: [],
+    tunnels: [],
   };
   function orb(args, timeout, signal) {
     if (args[0] === "info" && args[3] === machineId) return host.info(timeout, signal);
     if (args.join(" ") === "config get machine.t3-work.mounts") return host.config(timeout, signal);
     throw new Error("Unexpected OrbStack command");
   }
+  const edge = createEdge({
+    openTunnel(owner, port) {
+      const child = processWithPipes();
+      host.tunnels.push({ owner, port, child });
+      return child;
+    },
+  });
   const bridge = createBridge({
     report: host.report,
+    edge,
     inspect: () => inspectMachine(orb, "t3-work", machineId),
     openRelay() {
       const relay = processWithPipes();
@@ -60,7 +70,7 @@ function setup(t) {
     },
   });
   t.after(bridge.stop);
-  return { ...bridge, host };
+  return { ...bridge, host, edge };
 }
 
 async function grant(bridge, threadId = "thread") {
@@ -176,6 +186,106 @@ NodeTest.test(
     receive(browse);
     NodeAssert.equal(sent.at(-1).code, 126);
     NodeAssert.equal(host.jobs.length, 4);
+  },
+);
+
+const preview = {
+  type: "request",
+  op: "edge",
+  id: "3",
+  threadId: "thread",
+  action: "open",
+  port: 5173,
+};
+
+NodeTest.test("a session can manage its own preview with host execution off", async (t) => {
+  const bridge = setup(t);
+  const { host } = bridge;
+  await bridge.refresh();
+  const { receive, sent, relay } = host.relays[0];
+  receive(preview);
+  NodeAssert.equal(sent.at(-1).code, 126);
+  receive({ type: "ready" });
+  receive({ ...preview, threadId: "" });
+  NodeAssert.equal(sent.at(-1).code, 126);
+  NodeAssert.equal(host.tunnels.length, 0);
+
+  const before = sent.length;
+  const opened = NodeEvents.once(relay.stdin, "data");
+  receive(preview);
+  const [{ owner, port, child }] = host.tunnels;
+  NodeAssert.equal(owner, "39200d1e8a8dbbb6d7bcea51e02b99f0");
+  NodeAssert.equal(port, 5173);
+  NodeAssert.equal(child.stdin.read().toString(), "watch\n");
+  NodeAssert.equal(sent.length, before);
+  child.stdout.write("42:40000:12345\n");
+  await opened;
+  const url = Buffer.from(sent.at(-1).out, "base64").toString();
+  NodeAssert.match(url, /^http:\/\/[0-9a-f]{32}\.localhost:\d+\/\n$/);
+  NodeAssert.deepEqual(sent.slice(before), [
+    { type: "reply", id: preview.id, code: 0, out: Buffer.from(url).toString("base64") },
+  ]);
+  receive({ type: "cancel", id: preview.id });
+  receive(command);
+  NodeAssert.equal(sent.at(-1).code, 126);
+  NodeAssert.equal(host.jobs.length, 0);
+
+  async function request(fields) {
+    const reply = NodeEvents.once(relay.stdin, "data");
+    receive({ ...preview, ...fields });
+    await reply;
+    return sent.at(-1);
+  }
+  const list = { action: "list", port: undefined };
+  NodeAssert.equal((await request({ ...list, threadId: "child" })).out, "");
+  NodeAssert.equal((await request({ action: "close", threadId: "child" })).code, 1);
+  await grant(bridge);
+  const off = bridge.access("thread", false);
+  receive({ type: "state", id: sent.at(-1).id, accepted: true });
+  NodeAssert.equal((await off).value.enabled, false);
+  NodeAssert.equal(Buffer.from((await request(list)).out, "base64").toString(), "5173\t" + url);
+  NodeAssert.equal((await request({ action: "close" })).code, 0);
+  NodeAssert.equal(child.kill.mock.callCount(), 1);
+  NodeAssert.equal((await request(list)).out, "");
+});
+
+NodeTest.test(
+  "session end and bridge loss cancel pending previews without late replies",
+  async (t) => {
+    const bridge = setup(t);
+    await bridge.refresh();
+    const first = bridge.host.relays[0];
+    first.receive({ type: "ready" });
+    first.receive(preview);
+    first.receive({ ...preview, threadId: "child", id: "4" });
+    const [parent, child] = bridge.host.tunnels;
+    first.receive({ type: "revoke", threadId: "thread" });
+    NodeAssert.equal(parent.child.kill.mock.callCount(), 1);
+    NodeAssert.equal(child.child.kill.mock.callCount(), 0);
+    first.relay.emit("exit");
+    NodeAssert.equal(child.child.kill.mock.callCount(), 1);
+    await bridge.refresh();
+    const next = bridge.host.relays[1];
+    next.receive({ type: "ready" });
+    const codes = ({ sent }) => sent.filter((msg) => msg.type === "reply").map((msg) => msg.code);
+    NodeAssert.deepEqual(codes(next), []);
+    NodeAssert.deepEqual(codes(first), [126]);
+
+    const stale = Promise.withResolvers();
+    const handle = t.mock.method(bridge.edge, "handle");
+    handle.mock.mockImplementationOnce(() => stale.promise);
+    next.receive({ ...preview, action: "close" });
+    next.receive({ type: "offline" });
+    next.receive({ type: "ready" });
+    stale.resolve({ code: 0, out: "b2xk" });
+    handle.mock.mockImplementationOnce(async () => {
+      throw new Error("private error");
+    });
+    const reply = NodeEvents.once(next.relay.stdin, "data");
+    next.receive(preview);
+    await reply;
+    NodeAssert.deepEqual(codes(next), [126, 1]);
+    NodeAssert.equal(next.sent.at(-1).error, "Preview unavailable.");
   },
 );
 

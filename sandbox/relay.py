@@ -28,6 +28,29 @@ def caller(writer):
     return Path(f"/proc/{pid}/cgroup").read_text().strip()
 
 
+def client_request(data):
+    op = data.get("op")
+    if op == "edge":
+        if data.get("action") == "list" and data.keys() == {"op", "action"}:
+            return data
+        if (data.get("action") in ("open", "close") and data.keys() == {"op", "action", "port"}
+                and type(data["port"]) is int and 1 <= data["port"] <= 65535):
+            return data
+        return None
+    if op not in ("status", "exec", "browse"):
+        return None
+    if op == "browse" and data.keys() != {"op", "args"}:
+        return None
+    return {"op": op, "args": data.get("args"), "input": data.get("input")}
+
+
+class Pending:
+    def __init__(self, writer):
+        self.writer = writer
+        self.checked = asyncio.Event()
+        self.thread_id = None
+
+
 class Relay(asyncio.Protocol):
     def __init__(self, reader):
         self.clients = {}
@@ -115,9 +138,16 @@ class Relay(asyncio.Protocol):
                     data = json.loads(line)
                     if data["type"] == "authorized":
                         active = self.pending.get(data["id"])
-                        if active is not None and not active[1].done():
-                            active[1].set_result(data["threadId"])
-                    elif data["type"] in ("state", "revoke"):
+                        if active is not None and not active.checked.is_set():
+                            active.thread_id = data["threadId"]
+                            active.checked.set()
+                    elif data["type"] == "revoke":
+                        # Both lines can arrive before the authorized client resumes.
+                        for active in self.pending.values():
+                            if active.thread_id == data["threadId"]:
+                                active.thread_id = None
+                        self.emit(data)
+                    elif data["type"] == "state":
                         self.emit(data)
                 return
             match = re.fullmatch(
@@ -128,22 +158,17 @@ class Relay(asyncio.Protocol):
             )
             if self.control is None or not match or len(self.pending) >= 64:
                 return
-            data = json.loads(await asyncio.wait_for(reader.readline(), 15))
-            if data.get("op") not in ("status", "exec", "browse"):
+            request = client_request(json.loads(await asyncio.wait_for(reader.readline(), 15)))
+            if request is None:
                 return
-            if data["op"] == "browse" and data.keys() != {"op", "args"}:
-                return
-            auth = asyncio.get_running_loop().create_future()
-            self.pending[key] = (writer, auth)
+            pending = self.pending[key] = Pending(writer)
             self.control.write(encode({"type": "check", "unit": match[1], "id": key}))
-            owner = await asyncio.wait_for(auth, 3)
-            if not isinstance(owner, str) or not owner.strip() or caller(writer) != group:
+            await asyncio.wait_for(pending.checked.wait(), 3)
+            thread_id = pending.thread_id
+            if not isinstance(thread_id, str) or not thread_id.strip() or caller(writer) != group:
                 return
-            session = owner
-            self.emit({
-                "type": "request", "id": key, "threadId": session, "op": data["op"],
-                "args": data.get("args"), "input": data.get("input"),
-            })
+            session = thread_id
+            self.emit({**request, "type": "request", "id": key, "threadId": session})
             # Client disconnect also cancels the command.
             await reader.read(1)
         except (OSError, ValueError, KeyError, TypeError, TimeoutError, AttributeError):
@@ -188,7 +213,7 @@ class Relay(asyncio.Protocol):
             elif msg["type"] == "set" and self.control:
                 self.control.write(line)
             elif msg["type"] == "reply" and msg["id"] in self.pending:
-                client = self.pending[msg["id"]][0]
+                client = self.pending[msg["id"]].writer
                 client.write(line)
                 if "code" in msg:
                     self.draining.add(client)

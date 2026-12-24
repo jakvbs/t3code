@@ -242,7 +242,13 @@ Tools
 
 Use HTTP(S) URLs and numeric or named tabs. Pass options with flags or --json '<object>'.
 Text and JSON go to Linux stdout. Image and file operations are unavailable.
-Only the listed browser operations are available. Close only tabs you opened.
+Authenticated sessions share the Agent Edge profile. Close only tabs you opened.
+The browser-only allowlist works with Host Access off and grants no Mac shell.
+
+For a running session app, t3-env edge PORT prints a Mac loopback URL unique to that app.
+Give the owner the printed link or use browse navigate URL --keepVisible to show it.
+Use t3-env edge --list to see links and t3-env edge --close PORT to close one.
+Stopping the session leaves no live app behind the link.
 `;
 
 export function browseRequest(args) {
