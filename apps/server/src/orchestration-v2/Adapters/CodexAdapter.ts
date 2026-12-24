@@ -1,3 +1,6 @@
+import { sandboxActive } from "../../process/outerSandbox.ts";
+import { workspaceHome } from "../../process/sessionWorkspace.ts";
+import { withCodexForkHistory } from "../../provider/CodexForkHistory.ts";
 import * as CodexSampleUsage from "../../usage/CodexSampleUsage.ts";
 import {
   recordCodexSteers,
@@ -11770,13 +11773,39 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                 Effect.andThen(
                   fork.pipe(
                     Effect.catchTags({
-                      CodexAppServerRequestError: (cause) =>
-                        /\bsession \S+ is archived\b|\bcodex unarchive\b/i.test(cause.errorMessage)
-                          ? client.raw.request("thread/unarchive", { threadId }).pipe(
-                              Effect.tap(() => Effect.sync(() => archivedThreads.delete(threadId))),
-                              Effect.andThen(fork),
-                            )
-                          : Effect.fail(cause),
+                      CodexAppServerRequestError: (cause) => {
+                        if (
+                          /\bsession \S+ is archived\b|\bcodex unarchive\b/i.test(
+                            cause.errorMessage,
+                          )
+                        ) {
+                          return client.raw.request("thread/unarchive", { threadId }).pipe(
+                            Effect.tap(() => Effect.sync(() => archivedThreads.delete(threadId))),
+                            Effect.andThen(fork),
+                          );
+                        }
+                        const source = threadInput.sourceProviderThread.appThreadId;
+                        if (
+                          sandboxActive() &&
+                          cause.code === -32600 &&
+                          /\bno rollout found for thread id\b/i.test(cause.errorMessage) &&
+                          source !== null &&
+                          source !== threadInput.targetThreadId &&
+                          input.threadId === threadInput.targetThreadId &&
+                          boundary.lastTurnId !== undefined
+                        ) {
+                          return withCodexForkHistory(
+                            {
+                              sourceHome: workspaceHome(source),
+                              targetHome: workspaceHome(threadInput.targetThreadId),
+                              nativeThreadId: threadId,
+                              lastTurnId: boundary.lastTurnId,
+                            },
+                            fork,
+                          );
+                        }
+                        return Effect.fail(cause);
+                      },
                     }),
                   ),
                 ),
