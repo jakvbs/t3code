@@ -83,17 +83,15 @@ def resolve(repo, url, branch, *, timeout=16):
             return "missing-branch", old
         if tip == old:
             return "verified", tip
-        kind = git(repo, "cat-file", "-t", tip, optional=True)
-        if not kind:
-            # Download objects only. Never let a refmap or a symref choose the destination.
-            try:
-                git(repo, *HTTPS, "fetch", "--refmap=", "--no-prune", "--no-prune-tags", "--no-tags",
-                    "--no-recurse-submodules", "--no-auto-maintenance", "--no-write-fetch-head",
-                    url, tip, network=True, deadline=deadline)
-            except sp.SubprocessError:
-                return offline
-            kind = git(repo, "cat-file", "-t", tip)
-        if kind != "commit":
+        # A failed fetch can leave a loose commit without its trees or blobs.
+        # Let Git check connectivity on every change before publishing the ref.
+        try:
+            git(repo, *HTTPS, "fetch", "--refmap=", "--no-prune", "--no-prune-tags", "--no-tags",
+                "--no-recurse-submodules", "--no-auto-maintenance", "--no-write-fetch-head",
+                url, tip, network=True, deadline=deadline)
+        except sp.SubprocessError:
+            return offline
+        if git(repo, "cat-file", "-t", tip) != "commit":
             return "unavailable", old
         status = "verified"
         if old:

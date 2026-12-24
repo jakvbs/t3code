@@ -109,21 +109,22 @@ _connections = asyncio.Semaphore(len(PRIMARY) + 1)  # Keep room for the backgrou
 
 
 async def refresh(name, *, background=False):
-    task, started_in_background = _refreshes.get(name, (None, False))
-    if task is None or (started_in_background and not background):
-        # A background probe may already have read origin before this session began.
+    task, started = _refreshes.get(name, (None, False))
+    if task is None or (started and not background):
+        # A probe in progress may already have read origin. All later sessions
+        # can share one queued read until it actually starts.
         task = asyncio.create_task(_check_remote(name, task))
-        _refreshes[name] = task, background
+        _refreshes[name] = task, False
     return await asyncio.shield(task)
 
 
 async def _check_remote(name, previous):
     try:
         if previous:
-            prior = await asyncio.shield(previous)
-            if prior["status"] in ("offline-cache", "unavailable"):
-                return prior
+            # Serialize ref updates without inheriting the last reader's error.
+            await asyncio.wait((previous,))
         async with _connections:
+            _refreshes[name] = asyncio.current_task(), True
             process = await asyncio.create_subprocess_exec(
                 *AS_USER, "/usr/bin/python3", "-I", "-B", __file__, "refresh", name, stdout=sp.PIPE)
             output, _ = await process.communicate()
@@ -292,7 +293,8 @@ async def transfer(fd, name):
         raise ValueError("Unknown Linux repository")
     info = await refresh(name)
     if "commit" not in info:
-        raise ValueError("Cannot read a committed Linux snapshot")
+        raise ValueError(f"Cannot import {name} ({info['status']}). "
+                         "Check the Linux checkout's GitHub origin and tracked branch, then retry.")
     IMPORTS.mkdir(mode=0o711, exist_ok=True)
     key = secrets.token_hex(16)
     private = IMPORTS / key

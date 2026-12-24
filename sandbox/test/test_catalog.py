@@ -225,6 +225,38 @@ class LinuxCatalog(unittest.TestCase):
         self.assertEqual(git(self.project, "rev-parse", "HEAD"), local)
         self.assertEqual(git(self.project, "rev-parse", "origin/main"), cached)
 
+    def test_retry_after_a_partial_fetch_checks_the_tree_before_updating_origin(self):
+        bare = self.upstream()
+        cached = catalog.inspect("sample")["commit"]
+        writer = self.root / "writer"
+        git(self.root, "clone", "-q", bare.as_uri(), writer)
+        tip = commit(writer, "published")
+        git(writer, "push", "-q", "origin", "main")
+        run = t3_upstream.git
+
+        def partial(repo, *args, **kwargs):
+            if "fetch" in args:
+                # Git can unpack loose commits and trees before receiving their blobs.
+                for oid in (tip, git(writer, "rev-parse", tip + "^{tree}")):
+                    obj = Path(".git/objects") / oid[:2] / oid[2:]
+                    (repo / obj).parent.mkdir(exist_ok=True)
+                    shutil.copyfile(writer / obj, repo / obj)
+                raise sp.TimeoutExpired("git", 16)
+            return run(repo, *args, **kwargs)
+
+        with patch.object(t3_upstream, "git", partial):
+            self.assertEqual(catalog.inspect("sample")["commit"], cached)
+        self.assertEqual(git(self.project, "rev-parse", "origin/main"), cached)
+        self.assertEqual(git(self.project, "cat-file", "-t", tip), "commit")
+        self.assertIsNone(run(self.project, "rev-list", "--objects", "--quiet", tip, optional=True))
+        info = catalog.inspect("sample")
+        self.assertEqual((info["status"], info["commit"]), ("verified", tip))
+        self.assertEqual(git(self.project, "rev-list", "--objects", "--quiet", "origin/main"), "")
+        self.assertEqual(git(self.project, "rev-parse", "HEAD"), self.base)
+        destination = self.archive / "snapshot"
+        catalog.snapshot("sample", destination, info)
+        self.assertEqual((destination / "code").read_text(), "published")
+
     def test_concurrent_fetch_cannot_select_an_unpublished_head(self):
         bare = self.upstream()
         catalog.inspect("sample")
@@ -476,7 +508,7 @@ class LinuxCatalog(unittest.TestCase):
         result = sp.run([sys.executable, "-I", "-B", CLI, "record-base"], cwd=self.repos, capture_output=True)
         self.assertEqual((result.returncode, result.stdout, result.stderr), (0, b"", b""))
 
-    def test_parallel_refreshes_share_only_in_flight_work(self):
+    def test_parallel_refreshes_share_only_a_check_that_has_not_started(self):
         async def exercise():
             with patch.dict(catalog.latest, clear=True), patch.object(
                     asyncio, "create_subprocess_exec") as spawn, patch.object(catalog.time, "time") as now:
@@ -486,29 +518,42 @@ class LinuxCatalog(unittest.TestCase):
                 started, release = asyncio.Event(), asyncio.Event()
 
                 async def receive():
+                    version = "next" if started.is_set() else "first"
                     started.set()
                     await release.wait()
-                    return b'{"status":"verified","commit":"first"}', None
+                    return json.dumps(dict(status="verified", commit=version)).encode(), None
 
                 proc.communicate.side_effect = receive
                 first = asyncio.create_task(catalog.refresh("sample"))
+                same = asyncio.create_task(catalog.refresh("sample"))
                 await started.wait()
                 other = asyncio.create_task(catalog.refresh("sample"))
+                later = asyncio.create_task(catalog.refresh("sample"))
                 first.cancel()
                 with self.assertRaises(asyncio.CancelledError):
                     await first
                 release.set()
-                self.assertEqual((await other)["commit"], "first")
-                self.assertEqual(spawn.await_count, 1)
-                await catalog.refresh("sample")
+                self.assertEqual((await same)["commit"], "first")
+                self.assertEqual((await other)["commit"], "next")
+                self.assertEqual((await later)["commit"], "next")
                 self.assertEqual(spawn.await_count, 2)
-                now.return_value = 160
-                proc.communicate.side_effect = OSError("unavailable")
-                with self.assertRaises(OSError):
-                    await catalog.refresh("sample")
-                proc.communicate.side_effect = None
-                proc.communicate.return_value = (b'{"status":"verified","commit":"next"}', None)
+
+                async def fail():
+                    started.set()
+                    await release.wait()
+                    raise OSError("unavailable")
+
+                started.clear()
+                release.clear()
+                proc.communicate.side_effect = fail
+                background = asyncio.create_task(catalog.refresh("sample", background=True))
+                await started.wait()
+                proc.communicate.side_effect = receive
+                asyncio.get_running_loop().call_soon(release.set)
                 self.assertEqual((await catalog.refresh("sample"))["commit"], "next")
+                with self.assertRaises(OSError):
+                    await background
+                self.assertEqual(spawn.await_count, 4)
         asyncio.run(exercise())
 
     def test_cancelled_import_reaps_each_helper_before_removing_private_files(self):
