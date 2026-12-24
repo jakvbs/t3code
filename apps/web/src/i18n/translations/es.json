@@ -5288,7 +5288,7 @@
   "934e34d29c3f289b": ["Dejar de reenviar localhost:", ["port"]],
   "91c91cc1064bd723": ["Reenviar localhost:", ["port"], " a este equipo"],
   "09756246b4f00416": ["Detener localhost:", ["port"]],
-  "e6724ed783ed298b": ["Abrir en el panel del navegador. ", { "i": 1, "v": "v" }, " para tu navegador."],
+  "6837bc6060bd0ea2": ["Abrir vista previa. ", { "i": 1, "v": "v" }, " para tu navegador."],
   "b24eb03e35d6ddef": ["Reenviado a localhost:", { "i": 1, "v": "v" }, " en este equipo. Haz clic para detenerlo."],
   "92347683e33e9f02": "Reenviar a este equipo, para cualquier app aquí",
   "3c7763243445b28d": "Detener servidor",

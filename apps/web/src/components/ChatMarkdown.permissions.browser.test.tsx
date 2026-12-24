@@ -7,6 +7,7 @@ import { expect, it, vi } from "vite-plus/test";
 import { userEvent } from "vite-plus/test/browser";
 
 import { act, render } from "../../test/render";
+import { toastManager } from "./ui/toast";
 import { useRightPanelStore } from "../rightPanelStore";
 
 const state = vi.hoisted(() => ({
@@ -40,6 +41,10 @@ vi.mock(import("../state/use-atom-command"), async (original) => {
           : state.openEditor) as never,
   };
 });
+vi.mock(import("../state/environments"), async (original) => ({
+  ...(await original()),
+  readPrimaryEnvironmentId: () => threadRef.environmentId,
+}));
 vi.mock(import("../state/session"), async (original) => {
   const { useSyncExternalStore } = await import("react");
   const readEnvironmentScope = (id: EnvironmentId | null, scope: AuthEnvironmentScope) =>
@@ -296,8 +301,110 @@ it.each(["link-to-thread"])("rechecks %s after a native context menu returns", a
   );
 });
 
-it("opens a remote environment's localhost link in the system browser through a forward", async () => {
+const bridgeState = { enabled: false, revision: "r1", retryMs: 0 };
+
+it("opens the clicked thread's loopback app with host access off, even with two threads mounted", async () => {
   using _setup = setup();
+  const other = { ...threadRef, threadId: ThreadId.make("side-chat") };
+  const url = "http://localhost:8765/docs?x=1#top";
+  const ipv6 = "http://[::1]:8765/docs?x=2#top";
+  using bridge = vi
+    .spyOn(window, "fetch")
+    .mockResolvedValueOnce(Response.json({ ...bridgeState, edgePreview: true }))
+    .mockResolvedValueOnce(Response.json({ opened: true }))
+    .mockResolvedValueOnce(Response.json({ ...bridgeState, edgePreview: true }))
+    .mockResolvedValueOnce(Response.json({ opened: true }));
+  await using screen = await render(
+    <>
+      <ChatMarkdown cwd="/work" threadRef={threadRef} text={`[Main](${url})`} />
+      <ChatMarkdown cwd="/work" threadRef={other} text={`[Side](${ipv6})`} />
+    </>,
+  );
+  expect(bridge).not.toHaveBeenCalled();
+  await screen.getByRole("link", { name: "Side" }).click();
+  await vi.waitFor(() => expect(bridge).toHaveBeenCalledTimes(2));
+  await screen.getByRole("link", { name: "Main" }).click();
+  await vi.waitFor(() => expect(bridge).toHaveBeenCalledTimes(4));
+  expect(
+    bridge.mock.calls.map(([endpoint, init]) => {
+      expect(endpoint).toBe("/api/host-access");
+      expect(init).toMatchObject({
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-T3-Host": "1" },
+      });
+      return JSON.parse(String(init?.body));
+    }),
+  ).toEqual([
+    other,
+    { ...other, action: "openEdge", url: ipv6 },
+    threadRef,
+    { ...threadRef, action: "openEdge", url },
+  ]);
+  expect(state.openExternal).not.toHaveBeenCalled();
+  expect(state.openEditor).not.toHaveBeenCalled();
+});
+
+it("reports an Edge failure without opening a different localhost", async () => {
+  using _setup = setup();
+  using toast = vi.spyOn(toastManager, "add");
+  using _bridge = vi
+    .spyOn(window, "fetch")
+    .mockResolvedValueOnce(Response.json({ ...bridgeState, edgePreview: true }))
+    .mockResolvedValueOnce(Response.json({ error: "Session stopped" }, { status: 503 }));
+  await using screen = await renderMarkdown("[App](http://0.0.0.0:8765/)");
+  await userEvent.click(screen.anchor());
+  await vi.waitFor(() =>
+    expect(toast).toHaveBeenCalledWith(
+      expect.objectContaining({ type: "error", description: "Session stopped" }),
+    ),
+  );
+  expect(state.openExternal).not.toHaveBeenCalled();
+  expect(state.openEditor).not.toHaveBeenCalled();
+});
+
+it("keeps normal forwarding without Edge support and never asks the primary bridge about a remote thread", async () => {
+  using _setup = setup();
+  using bridge = vi.spyOn(window, "fetch").mockResolvedValueOnce(Response.json(bridgeState));
+  const text = "[App](http://localhost:3000/docs?x=1#top)";
+  await using screen = await renderMarkdown(text);
+  await userEvent.click(screen.anchor());
+  await vi.waitFor(() =>
+    expect(state.openExternal).toHaveBeenCalledWith("http://localhost:45000/docs?x=1#top"),
+  );
+  expect(bridge).toHaveBeenCalledTimes(1);
+  await screen.rerender(
+    <ChatMarkdown
+      cwd="/work"
+      threadRef={{ ...threadRef, environmentId: EnvironmentId.make("remote") }}
+      text={text}
+    />,
+  );
+  await userEvent.click(screen.anchor());
+  expect(bridge).toHaveBeenCalledTimes(1);
+});
+
+it("leaves an external HTTP link for the browser without contacting the bridge", async () => {
+  using _setup = setup();
+  using bridge = vi.spyOn(window, "fetch");
+  await using screen = await renderMarkdown("[Public](http://localhost.example.com:8765/docs)");
+  const nativeClick = vi.fn((event: Event) => {
+    const intercepted = event.defaultPrevented;
+    event.preventDefault();
+    return intercepted;
+  });
+  window.addEventListener("click", nativeClick);
+  try {
+    await userEvent.click(screen.anchor());
+  } finally {
+    window.removeEventListener("click", nativeClick);
+  }
+  expect(nativeClick).toHaveReturnedWith(false);
+  expect(bridge).not.toHaveBeenCalled();
+});
+
+it("opens a modified localhost link in the system browser through a forward", async () => {
+  using _setup = setup();
+  using bridge = vi.spyOn(window, "fetch");
   await using screen = await renderMarkdown("[App](http://localhost:3000/docs?x=1#top)");
   // Keeps the test page from following the link; React's handlers run before this.
   const stopNavigation = (event: Event) => event.preventDefault();
@@ -311,6 +418,7 @@ it("opens a remote environment's localhost link in the system browser through a 
     expect(state.openExternal).toHaveBeenCalledWith("http://localhost:45000/docs?x=1#top"),
   );
   expect(state.openExternal).not.toHaveBeenCalledWith("http://localhost:3000/docs?x=1#top");
+  expect(bridge).not.toHaveBeenCalled();
 });
 
 it("opens an IPv6 loopback link in the system browser through a forward", async () => {

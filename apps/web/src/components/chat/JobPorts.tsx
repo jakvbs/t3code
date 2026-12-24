@@ -25,6 +25,7 @@ import {
   resolveExternalServerUrl,
   tunnelsEnvironmentLoopback,
 } from "../../browser/browserTargetResolver";
+import { sessionEdgeClick } from "../../browser/sessionEdge";
 import { readLocalApi } from "../../localApi";
 import { cn, isMacPlatform } from "../../lib/utils";
 import { readEnvironment } from "../../state/environments";
@@ -156,6 +157,8 @@ function JobPortsList(props: JobPortsProps) {
         .catch((error: unknown) => reportFailure(gt`Unable to open in browser`, error));
       return;
     }
+    const edge = sessionEdgeClick(event, threadRef, server.url);
+    if (edge && (await edge)) return;
     const result = await openDiscoveredPort({ threadRef, port: server, openPreview });
     if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
       reportFailure(gt`Unable to open preview`, squashAtomCommandFailure(result));
@@ -266,7 +269,7 @@ function JobPortsList(props: JobPortsProps) {
                     gt`Database port`
                   ) : (
                     <T>
-                      Open in the browser panel. <Var>{externalClickLabel}</Var> for your browser.
+                      Open preview. <Var>{externalClickLabel}</Var> for your browser.
                     </T>
                   )}
                 </TooltipPopup>

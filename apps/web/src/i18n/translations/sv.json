@@ -5046,7 +5046,7 @@
   "934e34d29c3f289b": ["Sluta vidarebefordra localhost:", ["port"]],
   "91c91cc1064bd723": ["Vidarebefordra localhost:", ["port"], " till den här datorn"],
   "09756246b4f00416": ["Stoppa localhost:", ["port"]],
-  "e6724ed783ed298b": ["Öppna i webbläsarpanelen. ", { "i": 1, "v": "v" }, " för din webbläsare."],
+  "6837bc6060bd0ea2": ["Öppna förhandsvisning. ", { "i": 1, "v": "v" }, " för din webbläsare."],
   "b24eb03e35d6ddef": ["Vidarebefordrad till localhost:", { "i": 1, "v": "v" }, " på den här datorn. Klicka för att stoppa."],
   "92347683e33e9f02": "Vidarebefordra till den här datorn, för alla appar här",
   "3c7763243445b28d": "Stoppa server",

@@ -62,6 +62,10 @@ vi.mock(import("../../state/portForwards"), async (importOriginal) => ({
     localPort: 45000,
   })) as never,
 }));
+vi.mock(import("../../state/environments"), async (original) => ({
+  ...(await original()),
+  readPrimaryEnvironmentId: () => ENV_ID,
+}));
 vi.mock(import("../../state/session"), async (importOriginal) => ({
   ...(await importOriginal()),
   useEnvironmentScope: () => true,
@@ -121,6 +125,36 @@ const panel = (threadId: string) => (
     <JobPorts servers={servers} environmentId={ENV_ID} threadId={ThreadId.make(threadId)} />
   </RegistryContext.Provider>
 );
+
+it("opens the panel thread's original server port in Edge instead of the broker port", async () => {
+  setup();
+  const threadId = ThreadId.make("panel");
+  const url = "http://127.0.0.1:3000";
+  using bridge = vi
+    .spyOn(window, "fetch")
+    .mockResolvedValueOnce(
+      Response.json({ enabled: false, revision: "r1", retryMs: 0, edgePreview: true }),
+    )
+    .mockResolvedValueOnce(Response.json({ opened: true }));
+  await using screen = await render(
+    <RegistryContext.Provider value={appAtomRegistry}>
+      <JobPorts
+        servers={[{ ...servers[0]!, url, forwardPort: 48001 }]}
+        environmentId={ENV_ID}
+        threadId={threadId}
+        managed
+      />
+    </RegistryContext.Provider>,
+  );
+  expect(bridge).not.toHaveBeenCalled();
+  await screen.getByText("localhost:3000", { exact: true }).click();
+  await vi.waitFor(() => expect(bridge).toHaveBeenCalledTimes(2));
+  expect(bridge.mock.calls.map(([, init]) => JSON.parse(String(init?.body)))).toEqual([
+    { environmentId: ENV_ID, threadId },
+    { environmentId: ENV_ID, threadId, action: "openEdge", url },
+  ]);
+  expect(mocks.shell.openExternal).not.toHaveBeenCalled();
+});
 
 it("opens a remote server in the system browser through the forward a modified click starts", async () => {
   setup();

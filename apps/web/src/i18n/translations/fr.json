@@ -5319,7 +5319,7 @@
   "934e34d29c3f289b": ["Arrêter de rediriger localhost:", ["port"]],
   "91c91cc1064bd723": ["Rediriger localhost:", ["port"], " vers cette machine"],
   "09756246b4f00416": ["Arrêter localhost:", ["port"]],
-  "e6724ed783ed298b": ["Ouvrir dans le panneau du navigateur. ", { "i": 1, "v": "v" }, " pour votre navigateur."],
+  "6837bc6060bd0ea2": ["Ouvrir l’aperçu. ", { "i": 1, "v": "v" }, " pour votre navigateur."],
   "b24eb03e35d6ddef": ["Redirigé vers localhost:", { "i": 1, "v": "v" }, " sur cette machine. Clique pour arrêter."],
   "92347683e33e9f02": "Rediriger vers cette machine, pour toute app ici",
   "3c7763243445b28d": "Arrêter le serveur",

@@ -4794,7 +4794,7 @@
   "934e34d29c3f289b": ["Stop forwarding localhost:", ["port"]],
   "91c91cc1064bd723": ["Forward localhost:", ["port"], " to this machine"],
   "09756246b4f00416": ["Stop localhost:", ["port"]],
-  "e6724ed783ed298b": ["Open in the browser panel. ", { "i": 1, "v": "v" }, " for your browser."],
+  "6837bc6060bd0ea2": ["Open preview. ", { "i": 1, "v": "v" }, " for your browser."],
   "b24eb03e35d6ddef": ["Forwarded to localhost:", { "i": 1, "v": "v" }, " on this machine. Click to stop."],
   "92347683e33e9f02": "Forward to this machine, for any app here",
   "3c7763243445b28d": "Stop server",

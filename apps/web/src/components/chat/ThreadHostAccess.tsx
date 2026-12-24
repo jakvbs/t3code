@@ -1,34 +1,24 @@
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
-import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
+import { postHostAccess } from "../../lib/hostAccess";
 import { useGT } from "gt-react";
 import { useEffect, useRef, useState } from "react";
 import { useStableCallback } from "../../hooks/useStableCallback";
 import { usePrimaryEnvironmentId } from "../../state/environments";
 import { Switch } from "../ui/switch";
 
-interface Target {
-  readonly environmentId: EnvironmentId;
-  readonly threadId: ThreadId;
-}
 type Grant = { readonly enabled: boolean; readonly revision: string; readonly retryMs: number };
 
-export function ThreadHostAccess(props: Target) {
+export function ThreadHostAccess(props: ScopedThreadRef) {
   const primary = usePrimaryEnvironmentId();
   return primary === props.environmentId ? <HostAccess key={props.threadId} {...props} /> : null;
 }
 
 async function request(
-  target: Target,
+  target: ScopedThreadRef,
   change?: { enabled: boolean; expected: string },
 ): Promise<Grant> {
-  const response = await fetch("/api/host-access", {
-    method: "POST",
-    headers: { "Content-Type": "application/json", "X-T3-Host": "1" },
-    body: JSON.stringify({ ...target, ...change }),
-    cache: "no-store",
-    redirect: "error",
-    signal: AbortSignal.timeout(8000),
-  });
+  const response = await postHostAccess(target, change);
   if (!response.ok && response.status !== 409 && response.status !== 429)
     throw new Error("Host Bridge unavailable");
   const result: unknown = await response.json();
@@ -46,7 +36,7 @@ async function request(
   return { enabled: result.enabled, revision: result.revision, retryMs: result.retryMs };
 }
 
-function HostAccess({ threadId, environmentId }: Target) {
+function HostAccess({ threadId, environmentId }: ScopedThreadRef) {
   const gt = useGT();
   const [grant, setGrant] = useState<Grant | null>(null);
   const [busy, setBusy] = useState(false);

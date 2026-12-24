@@ -210,6 +210,7 @@ import {
 } from "~/lib/openPullRequestLink";
 import { textDirection } from "~/textDirection";
 import { useOpenLink } from "../browser/useOpenLink";
+import { sessionEdgeClick } from "../browser/sessionEdge";
 import { loopbackWebPort, useOpenInSystemBrowser } from "../browser/useOpenInSystemBrowser";
 import { writeTextToClipboard } from "../hooks/useCopyToClipboard";
 import { isPreviewAvailableFor } from "../browser/previewRuntime";
@@ -1845,18 +1846,20 @@ const CHAT_MARKDOWN_COMPONENTS = {
                 }
               : onFocus
           }
-          onClick={(event) => {
+          onClick={async (event) => {
             onClick?.(event);
             if (isSameDocumentLink && href) {
               handleMarkdownFragmentClick(event, href);
               return;
             }
+            if (!href || event.defaultPrevented) return;
+            const anchor = event.currentTarget;
+            const edge = canOperatePreview && threadRef && sessionEdgeClick(event, threadRef, href);
+            if (edge && (await edge)) return;
             if (
-              href &&
               faviconHost !== null &&
               mediaKindFromPath(href) !== null &&
               mediaKindFromPath(href) !== "audio" &&
-              !event.defaultPrevented &&
               !event.metaKey &&
               !event.ctrlKey &&
               !event.shiftKey &&
@@ -1869,18 +1872,16 @@ const CHAT_MARKDOWN_COMPONENTS = {
                 undefined,
                 event.target instanceof HTMLImageElement
                   ? event.target
-                  : event.currentTarget.querySelector("img"),
+                  : anchor.querySelector("img"),
               );
               return;
             }
             if (
-              !href ||
               openChangeRequestLink(event, href, undefined, environmentId ?? undefined) ||
               openIssueLink(event, href, environmentId ?? undefined, issueTrackers)
             ) {
               return;
             }
-            if (event.defaultPrevented) return;
             if (
               resolveLinkTarget({
                 url: href,

@@ -5468,7 +5468,7 @@
   "934e34d29c3f289b": ["Weiterleitung von localhost:", ["port"], " beenden"],
   "91c91cc1064bd723": ["localhost:", ["port"], " an diesen Rechner weiterleiten"],
   "09756246b4f00416": ["localhost:", ["port"], " stoppen"],
-  "e6724ed783ed298b": ["Im Browser-Panel öffnen. ", { "i": 1, "v": "v" }, " für deinen Browser."],
+  "6837bc6060bd0ea2": ["Vorschau öffnen. ", { "i": 1, "v": "v" }, " für deinen Browser."],
   "b24eb03e35d6ddef": ["An localhost:", { "i": 1, "v": "v" }, " auf diesem Rechner weitergeleitet. Klicke zum Beenden."],
   "92347683e33e9f02": "An diesen Rechner weiterleiten, für jede App hier",
   "3c7763243445b28d": "Server stoppen",

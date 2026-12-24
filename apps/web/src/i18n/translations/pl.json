@@ -5797,7 +5797,7 @@
   "934e34d29c3f289b": ["Zatrzymaj przekierowanie localhost:", ["port"]],
   "91c91cc1064bd723": ["Przekieruj localhost:", ["port"], " na ten komputer"],
   "09756246b4f00416": ["Zatrzymaj localhost:", ["port"]],
-  "e6724ed783ed298b": ["Otwórz w panelu przeglądarki. ", { "i": 1, "v": "v" }, " dla Twojej przeglądarki."],
+  "6837bc6060bd0ea2": ["Otwórz podgląd. ", { "i": 1, "v": "v" }, " dla Twojej przeglądarki."],
   "b24eb03e35d6ddef": ["Przekierowano na localhost:", { "i": 1, "v": "v" }, " na tym komputerze. Kliknij, aby zatrzymać."],
   "92347683e33e9f02": "Przekieruj na ten komputer, dla dowolnej aplikacji tutaj",
   "3c7763243445b28d": "Zatrzymaj serwer",
