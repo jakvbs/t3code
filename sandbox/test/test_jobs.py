@@ -97,17 +97,32 @@ class Jobs(unittest.TestCase):
         self.assertEqual(os.read(master, 3), b"tty")
 
     def test_wait_exec_and_logs(self):
+        # Both asynchronous writers share a 128 KiB history window. Keep
+        # both streams inside it even after replacing invalid UTF-8 bytes.
+        data = b"a\xff\0" * 20000
         with self.shell('cat; wait; printf "%s:%s" "$0" "$1" >&2; exec printf end',
                         stdin=sp.PIPE, stdout=sp.PIPE, stderr=sp.PIPE) as p:
-            self.assertEqual(p.communicate(b"a\xff\0" * 100000, timeout=5), (b"a\xff\0" * 100000 + b"end", b"tool:arg"))
+            self.assertEqual(p.communicate(data, timeout=5), (data + b"end", b"tool:arg"))
             self.assertEqual(p.returncode, 0)
         with sqlite3.connect(self.db) as db:
             def saved(stream):
                 return b"".join(row[0] for row in db.execute(
                     "SELECT body FROM chunks WHERE stream=? ORDER BY seq", (stream,)))
-            self.assertTrue(saved("stdout").endswith(b"a\xef\xbf\xbd\0end"))
+            self.assertEqual(saved("stdout"), data.decode(errors="replace").encode() + b"end")
             self.assertEqual(saved("stderr"), b"tool:arg")
             self.assertEqual(db.execute("SELECT dropped FROM jobs").fetchall(), [(0,)])
+
+    def test_delivery_is_independent_of_history_retention(self):
+        data = b"a\xff\0" * 100000
+        with self.shell("cat; exec printf end", stdin=sp.PIPE, stdout=sp.PIPE, stderr=sp.PIPE) as p:
+            self.assertEqual(p.communicate(data, timeout=5), (data + b"end", b""))
+            self.assertEqual(p.returncode, 0)
+        history = data.decode(errors="replace").encode() + b"end"
+        with sqlite3.connect(self.db) as db:
+            tail = b"".join(row[0] for row in db.execute("SELECT body FROM chunks ORDER BY seq"))
+            self.assertTrue(tail.endswith(b"end") and history.endswith(tail))
+            self.assertLessEqual(len(tail), 128 * 1024)
+            self.assertEqual(db.execute("SELECT total, dropped FROM jobs").fetchall(), [(len(history), 0)])
 
     def test_inherited_writers(self):
         # The background process waits for the consumer, holding both writers open.
