@@ -36,6 +36,28 @@ Run `host status` or `host exec -- /usr/bin/uname -s` in an owned session. Expli
 5. Switch the guest `/opt/t3/current` and Mac `~/.t3-fork/current` release links while stopped. Start the bridge. It verifies and boots the machine and starts `t3-work.service`. Route `/api/host-access` to loopback port 5743 and `/` to loopback port 5737 through Tailscale Serve. Verify the environment, authenticated WebSocket, grant state and previous sessions. Preserve unrelated routes.
 6. For recovery, stop writes first. Keep the latest database, provider state and worktrees together. Restore a verified Linux release against that state. Older snapshots are for recovery and must never silently replace later writes.
 
+## Recover Pi and Antigravity history
+
+Run this one-time transfer on the trusted Mac from the matching checkout, with writers stopped and the original session-search index still intact. Use Python 3.9 or newer. Confirm the enrolled machine ID in `$id`. A fresh provision installs the helper with `image.sh`. On an existing appliance, stage both files from `sandbox/workspaces/` in `/opt/t3/workspaces/` before using them. Keep raw conversation text private. It can contain sensitive data.
+
+```bash
+set -euo pipefail
+transfer_history() {
+  python3 -I sandbox/workspaces/history.py export |
+    orb run -m "$id" -u jakub -w /Users/jakub python3 -I /opt/t3/workspaces/history.py "$@"
+}
+transfer_history import
+transfer_history verify
+```
+
+The exporter reads only `path` and `harness` for `agy` and `pi` in `~/.local/share/legible/session-search/index.db`. It streams a tar of regular transcript files. Both ends restrict Pi to `.pi/agent/sessions/**/*.jsonl` and direct `.bb/pi-bridge-sessions/*.jsonl` children. Antigravity allows only `brain/<id>/.system_generated/logs/transcript.jsonl` under `.gemini/{antigravity,antigravity-acp,antigravity-cli}` and the Antigravity ACP profiles in `.t3/{userdata,dev}` or `.t3-fork/userdata`. The transfer excludes databases and account files. Use the paired importer so it checks paths, link types, file counts and checksums before accepting the transfer.
+
+Compare the JSON reports on stderr. Both sides must exit successfully and agree on `agy` and `pi` file counts, `bytes` and `sha256`. The digest covers sorted relative paths and file contents. Several files may belong to one session. Import creates missing files privately, keeps identical files and stops on a conflict. After an interruption or conflict, check the source and retry. Completed files stay in place. Verification reads the same stream and checks only its files without writing. Rebuild the Linux search index from the restored files when ready.
+
+For new images, run the usual `image.sh create` or `accounts` on the appliance. Both copy the additional transcript paths from the Linux home without depending on its index. The existing account roots already cover `.gemini` and `.t3-fork/userdata/providers`. If you separately prepared sanitized, closed and checkpointed Antigravity summary databases in the Linux home, explicitly list only those files, one relative path per line matching `.t3/{userdata,dev}/providers/antigravity/<profile>/antigravity-acp/conversation_summaries.db`. As the Linux owner run `/opt/t3/workspaces/image.sh summaries "$stage" < paths.txt`. From the Mac run `transfer_history verify "$stage"` with the same `/var/lib/t3-seed.XXXXXXXX` staging path before publishing. Existing sessions retain their original lower layer. Never modify a published image.
+
 ## Checks
+
+Run `python3 -I -B sandbox/test/test_history.py` on Linux for the offline migration checks. They use synthetic homes and SQLite fixtures.
 
 On the Mac run `node --test sandbox/test/*.test.mjs`. In the guest run `sandbox/test/guard.sh` and `sandbox/test/jobs.sh` as the unprivileged user. The latter uses a temporary scope and database. `test/model.mjs` serves deterministic responses on guest loopback for active-turn tests with a separate Codex profile and `test/witness.py`. Never point a real account at a test model endpoint. On the dedicated check image only, run `python3 -I - < sandbox/test/workspace.py` as root. The test briefly changes the agents slice memory threshold and restores it.

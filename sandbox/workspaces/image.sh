@@ -3,6 +3,7 @@
 set -euo pipefail
 umask 077
 [[ $(id -u) == 1000 && $HOME == /Users/jakub && ! -e /mnt/mac ]]
+history_script=$(cd "$(dirname "$0")" && pwd)/history.py
 cd "$HOME"
 stage=${2:?use the uncommitted staging directory}
 [[ $stage =~ ^/var/lib/t3-seed\.[A-Za-z0-9]{8}$ ]]
@@ -34,7 +35,7 @@ copy() {
     fi
   fi
 }
-action=${1:?create, projects or accounts}
+action=${1:?create, projects, accounts or summaries}
 case "$action" in
   create)
     [[ -z $(ls -A "$dest") ]]
@@ -44,6 +45,7 @@ case "$action" in
     ;;
   projects) copy "${projects[@]}";;
   accounts) copy "${accounts[@]}";;
+  summaries) ;;
   *) exit 2;;
 esac
 test ! -e "$dest/.t3-fork/userdata/statev2.sqlite"
@@ -51,4 +53,8 @@ test ! -e "$dest/.t3-fork/userdata/secrets"
 test ! -e "$dest/.ssh"
 test -L "$dest/.t3-fork/userdata/attachments"
 test -d "$dest/.repos"
+case "$action" in
+  create|accounts) python3 -I "$history_script" stage "$stage";;
+  summaries) python3 -I "$history_script" summaries "$stage";;
+esac
 chmod 700 "$dest"
