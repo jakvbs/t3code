@@ -161,3 +161,25 @@ export function fileHeaderSubtitle(projectName: string, relativePath: string): s
     ? parentDir
     : [projectName, parentDir].filter(Boolean).join(" · ");
 }
+
+export function resolveSessionFiles(
+  cwd: string | null,
+  path: string | null,
+  config: { readonly sessionWorkspaces?: boolean; readonly homeDirectory?: string } | null,
+  home: string | null,
+) {
+  if (config && !config.sessionWorkspaces) return { cwd, relativePath: path, privateHome: false };
+  const root = config?.homeDirectory;
+  return {
+    cwd: cwd?.startsWith("/") ? sessionFilePath(cwd, root, home) : null,
+    relativePath: sessionFilePath(path, root, home),
+    privateHome: true,
+  };
+}
+
+function sessionFilePath(path: string | null, root: string | undefined, home: string | null) {
+  if (!path || !root || !home || path.split("/").includes("..")) return null;
+  if (!isAbsolutePath(path)) return path;
+  if (path === home || path.startsWith(home + "/")) return path;
+  return path === root || path.startsWith(root + "/") ? home + path.slice(root.length) : null;
+}

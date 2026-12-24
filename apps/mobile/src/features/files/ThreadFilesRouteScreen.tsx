@@ -91,6 +91,7 @@ import {
   isVideoPreviewFile,
   needsWorkspaceFileContents,
 } from "./filePath";
+import { useSessionFiles } from "./useSessionFiles";
 import { useWorkspaceFileAssetUrlState } from "./workspaceFileAssetUrl";
 import { MOBILE_FULL_FILE_MAX_BYTES, useFullFileText } from "./useFullFileText";
 
@@ -428,17 +429,18 @@ function useThreadFilesWorkspace(params: {
       ? EnvironmentId.make(routeEnvironmentId)
       : (selectedThread?.environmentId ?? null);
   const threadId = routeThreadId !== null ? ThreadId.make(routeThreadId) : null;
-  const project = selectedThreadProject as {
-    readonly title?: string;
-    readonly workspaceRoot?: string;
-  } | null;
-
-  return {
-    cwd: routeCwd ?? selectedThreadCwd ?? project?.workspaceRoot ?? null,
+  const matches = selectedThread?.id === threadId && selectedThread.environmentId === environmentId;
+  const files = useSessionFiles(
     environmentId,
-    projectName: routeProjectName ?? project?.title ?? "Files",
-    relativePath: normalizeRoutePath(params.path),
-    selectedThread,
+    threadId,
+    threadId === null ? routeCwd : matches ? selectedThreadCwd : null,
+    normalizeRoutePath(params.path),
+  );
+  return {
+    ...files,
+    environmentId,
+    projectName: routeProjectName ?? selectedThreadProject?.title ?? "Files",
+    selectedThread: matches ? selectedThread : null,
     threadId,
   };
 }
@@ -508,9 +510,8 @@ export function ThreadFilesTreeScreen(props: ThreadFilesRouteScreenProps) {
   const [searchQuery, setSearchQuery] = useState("");
   const bottomInset = useUnadjustedBottomInset();
   const { themeAppearance: highlightTheme } = useAppearancePreferences();
-  const { cwd, environmentId, projectName, selectedThread, threadId } = useThreadFilesWorkspace(
-    props.route.params,
-  );
+  const { cwd, environmentId, projectName, selectedThread, threadId, pending } =
+    useThreadFilesWorkspace(props.route.params);
   const hasFileInspector = fileInspector.supported && threadId !== null;
   const messages = useMessages();
   const fileAccessSession = useEnvironmentQuery(
@@ -587,7 +588,7 @@ export function ThreadFilesTreeScreen(props: ThreadFilesRouteScreenProps) {
       theme: highlightTheme,
     });
   };
-  if (environmentId === null || (threadId !== null && selectedThread === null)) {
+  if (pending || environmentId === null || (threadId !== null && selectedThread === null)) {
     if (hasFileInspector) {
       return (
         <ThreadRouteScreen
@@ -667,6 +668,11 @@ export function ThreadFilesTreeScreen(props: ThreadFilesRouteScreenProps) {
 }
 
 export function ThreadFileScreen(props: ThreadFileRouteScreenProps) {
+  const { environmentId, threadId } = props.route.params;
+  return <ThreadFileContent key={JSON.stringify([environmentId, threadId])} {...props} />;
+}
+
+function ThreadFileContent(props: ThreadFileRouteScreenProps) {
   const navigation = useNavigation();
   const gt = useGT();
   const insets = useSafeAreaInsets();
@@ -676,8 +682,16 @@ export function ThreadFileScreen(props: ThreadFileRouteScreenProps) {
   const { appearance, setCodeWordBreak } = useAppearancePreferences();
   const params = props.route.params;
   const targetLine = normalizeRouteLine(firstRouteParam(params.line));
-  const { cwd, environmentId, projectName, relativePath, selectedThread, threadId } =
-    useThreadFilesWorkspace(props.route.params);
+  const {
+    cwd,
+    environmentId,
+    projectName,
+    relativePath,
+    selectedThread,
+    threadId,
+    pending,
+    privateHome,
+  } = useThreadFilesWorkspace(props.route.params);
   const messages = useMessages();
   const fileAccessSession = useEnvironmentQuery(
     environmentId !== null ? environmentSession.sessionStateAtom(environmentId) : null,
@@ -778,7 +792,8 @@ export function ThreadFileScreen(props: ThreadFileRouteScreenProps) {
   const assetPreview = useWorkspaceFileAssetUrlState({
     cwd,
     environmentId,
-    relativePath: assetPreviewPath,
+    // A private file lives outside the project root used for workspace-file grants.
+    relativePath: privateHome && assetPreviewPath !== null ? targetPath : assetPreviewPath,
     threadId,
     draftCwd: threadId === null ? cwd : null,
   });
@@ -1140,7 +1155,7 @@ export function ThreadFileScreen(props: ThreadFileRouteScreenProps) {
     handleReturnToThread();
   };
 
-  if (environmentId === null || (threadId !== null && selectedThread === null)) {
+  if (pending || environmentId === null || (threadId !== null && selectedThread === null)) {
     return withInspector(
       <LoadingScreen message={gt`Opening file...`} messagePlacement="above-spinner" />,
     );

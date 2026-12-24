@@ -4,6 +4,8 @@ import {
   fileRoutePathSegments,
   resolveFileLinkPath,
   resolveMarkdownFileLinkPath,
+  resolveSessionFiles,
+  resolveWorkspaceFilePath,
   resolveWorkspaceRelativeFilePath,
 } from "./filePath";
 
@@ -53,5 +55,39 @@ describe("resolveWorkspaceRelativeFilePath", () => {
     expect(resolveWorkspaceRelativeFilePath("/repo", "../other/main.ts")).toBeNull();
     expect(resolveWorkspaceRelativeFilePath("/repo", "/repo/../outside.txt")).toBeNull();
     expect(resolveWorkspaceRelativeFilePath(null, "/repo/main.ts")).toBeNull();
+  });
+});
+
+describe("thread file previews", () => {
+  const config = { sessionWorkspaces: true, homeDirectory: "/home/user" };
+  const cwd = "/home/user/repo";
+
+  it("uses the current session for tree entries and absolute links", () => {
+    const first = resolveSessionFiles(cwd, "page.html", config, "/one/home");
+    expect(resolveWorkspaceFilePath(first.cwd!, first.relativePath!)).toBe(
+      "/one/home/repo/page.html",
+    );
+    const next = resolveSessionFiles(cwd, "/home/user/image.png", config, "/two/home");
+    expect(next.cwd).toBe("/two/home/repo");
+    expect(next.relativePath).toBe("/two/home/image.png");
+    expect(resolveSessionFiles(cwd, next.relativePath, config, "/two/home")).toEqual(next);
+    expect(
+      resolveSessionFiles(cwd, next.relativePath, config, "/one/home").relativePath,
+    ).toBeNull();
+  });
+
+  it("blocks reads until the session is known and rejects paths outside it", () => {
+    expect(resolveSessionFiles(cwd, "x", null, null).cwd).toBeNull();
+    expect(resolveSessionFiles(cwd, "x", config, null).cwd).toBeNull();
+    expect(resolveSessionFiles(cwd, "/home/user2/x", config, "/one/home").relativePath).toBeNull();
+    expect(resolveSessionFiles(cwd, "../../x", config, "/one/home").relativePath).toBeNull();
+  });
+
+  it("keeps ordinary server paths and workspace grants", () => {
+    expect(resolveSessionFiles("/repo", "/tmp/image.png", {}, null)).toEqual({
+      cwd: "/repo",
+      relativePath: "/tmp/image.png",
+      privateHome: false,
+    });
   });
 });

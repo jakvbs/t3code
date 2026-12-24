@@ -107,11 +107,16 @@ const view =
 export function sessionFilePath(cwd: string, absolute: string) {
   const match = view.exec(cwd);
   if (!match) return absolute;
+  return workspaceFilePath(match[0], absolute, !!match[2]);
+}
+
+export function workspaceFilePath(home: string, absolute: string, includeTmp = true) {
+  const base = home.slice(0, -"/home".length);
   if (absolute === "/Users/jakub" || absolute.startsWith("/Users/jakub/"))
-    return match[0] + absolute.slice("/Users/jakub".length);
-  if (match[2] && absolute.startsWith("/tmp/")) return match[1] + absolute;
+    return home + absolute.slice("/Users/jakub".length);
+  if (includeTmp && absolute.startsWith("/tmp/")) return base + absolute;
   if (absolute.startsWith("/var/lib/t3-data/")) {
-    return match[1] + "/data" + absolute.slice("/var/lib/t3-data".length);
+    return base + "/data" + absolute.slice("/var/lib/t3-data".length);
   }
   return absolute;
 }

@@ -3917,8 +3917,9 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
     // A v1 link names no environment, so it falls back to this message's.
     return scopeThreadRef(props.environmentId, link.threadId);
   };
-  const readHomeDirectory = () =>
-    appAtomRegistry.get(serverEnvironment.configValueAtom(props.environmentId))?.homeDirectory;
+  const readFileConfig = () =>
+    appAtomRegistry.get(serverEnvironment.configValueAtom(props.environmentId));
+  const readHomeDirectory = () => readFileConfig()?.homeDirectory;
   // A message's diff is its own thread's: inherited history (a side chat's parent) has its source.
   const ownerThreadRef = (detailRef: ScopedThreadRef, reply: MarkdownLinkReply | undefined) =>
     reply ? scopeThreadRef(props.environmentId, reply.sourceThreadId) : detailRef;
@@ -3944,6 +3945,9 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
     reply: MarkdownLinkReply | undefined,
   ): Promise<string> => {
     const relativePath = resolveWorkspaceRelativeFilePath(props.workspaceRoot, path);
+    // A logical project path must never trigger a search on the appliance.
+    const config = readFileConfig();
+    if (!config || config.sessionWorkspaces) return relativePath ?? path;
     // A `./` path names its file exactly: never searched for, but an agent's folder can have it.
     const exactPath = linkPath.replace(/^(?:\.[\\/]+)+/, "");
     if (
@@ -4138,6 +4142,15 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
       };
       const resource = "resource" in media.source ? media.source.resource : null;
       const mediaPath = resource && "path" in resource ? resource.path : null;
+      const config = readFileConfig();
+      if (typeof mediaPath === "string" && (!config || config.sessionWorkspaces)) {
+        navigation.navigate("ThreadFile", {
+          environmentId: String(props.environmentId),
+          threadId: String(props.threadId),
+          path: fileRoutePathSegments(mediaPath),
+        });
+        return;
+      }
       if (
         typeof mediaPath === "string" &&
         readEnvironmentScope(props.environmentId, AuthFilesystemReadScope)

@@ -525,6 +525,48 @@ it.layer(layerOrchestrator, { excludeTestServices: true })("AssetAccess", (it) =
       }).pipe(Effect.provide(layerTest)),
   );
 
+  it.effect("serves thread files only from the prepared session", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const directory = yield* fs.makeTempDirectoryScoped();
+      const sessionHome = path.join(directory, "home");
+      const workspaceRoot = "/Users/jakub/repo";
+      const file = path.join(sessionHome, "repo", "plot.png");
+      yield* fs.makeDirectory(path.dirname(file), { recursive: true });
+      yield* fs.writeFileString(file, "session");
+      const other = path.join(directory, "plot.png");
+      yield* fs.writeFileString(other, "other");
+      const threadId = ThreadId.make("thread-1");
+      for (const _tag of ["workspace-file", "media-file"] as const) {
+        for (const name of ["plot.png", workspaceRoot + "/plot.png", "~/repo/plot.png", file]) {
+          const result = yield* issueAssetUrl({
+            resource: { _tag, threadId, path: name },
+            workspaceRoot,
+            sessionHome,
+          });
+          const suffix = result.relativeUrl.slice(ASSET_ROUTE_PREFIX.length + 1);
+          const separator = suffix.indexOf("/");
+          expect(
+            yield* resolveAsset(suffix.slice(0, separator), suffix.slice(separator + 1)),
+          ).toMatchObject({
+            kind: "file",
+            path: yield* fs.realPath(file),
+          });
+        }
+        if (symlinksSupported)
+          yield* fs.symlink(other, path.join(sessionHome, "repo", _tag + ".png"));
+        for (const name of [other, "../../plot.png", _tag + ".png"]) {
+          yield* issueAssetUrl({
+            resource: { _tag, threadId, path: name },
+            workspaceRoot,
+            sessionHome,
+          }).pipe(Effect.flip);
+        }
+      }
+    }).pipe(Effect.provide(layerTest)),
+  );
+
   it.effect.skipIf(!symlinksSupported)(
     "serves only the target file through a folder linked in from outside the workspace",
     () =>

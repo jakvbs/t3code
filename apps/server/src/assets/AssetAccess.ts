@@ -53,6 +53,7 @@ import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import * as ProjectFaviconResolver from "../project/ProjectFaviconResolver.ts";
 import * as BuiltInDrivers from "../sourceControl/builtInDrivers.ts";
+import { workspaceFilePath } from "../process/sessionWorkspace.ts";
 import { isWithinRoot } from "../workspace/KnownWorkspaces.ts";
 import * as WorkspacePaths from "../workspace/WorkspacePaths.ts";
 import { toHostDrivePath } from "../workspace/hostDrivePath.ts";
@@ -413,6 +414,7 @@ const finalizeAbsoluteMediaFileAsset = Effect.fn("AssetAccess.finalizeAbsoluteMe
   function* (input: {
     readonly requestedPath: string;
     readonly expectedCanonicalPath?: string;
+    readonly sessionRoot?: string | undefined;
     readonly workspaceRoot: string | undefined;
     readonly resource: AssetResource;
     readonly expiresAt: number;
@@ -442,6 +444,7 @@ const finalizeAbsoluteMediaFileAsset = Effect.fn("AssetAccess.finalizeAbsoluteMe
     // replacement symlink to a different file during this second resolution.
     if (
       !canonicalFile ||
+      (input.sessionRoot && !isWithinRoot(path, canonicalFile, input.sessionRoot)) ||
       (input.expectedCanonicalPath !== undefined && canonicalFile !== input.expectedCanonicalPath)
     ) {
       return yield* new AssetWorkspaceAssetNotFoundError({
@@ -501,6 +504,7 @@ const finalizeAbsoluteMediaFileAsset = Effect.fn("AssetAccess.finalizeAbsoluteMe
 const finalizeWorkspaceFileAsset = Effect.fn("AssetAccess.finalizeWorkspaceFileAsset")(
   function* (input: {
     readonly workspaceRoot: string;
+    readonly sessionRoot?: string | undefined;
     readonly requestedPath: string;
     readonly resource: AssetResource;
     readonly expiresAt: number;
@@ -583,6 +587,9 @@ const finalizeWorkspaceFileAsset = Effect.fn("AssetAccess.finalizeWorkspaceFileA
           }),
       ),
     );
+    if (input.sessionRoot && !isWithinRoot(path, canonicalWorkspaceRoot, input.sessionRoot)) {
+      return yield* new AssetWorkspaceAssetNotFoundError({ resource: input.resource });
+    }
     const imageDimensions = HEADER_IMAGE_EXTENSIONS.has(
       path.extname(resolved.relativePath).toLowerCase(),
     )
@@ -625,6 +632,7 @@ const finalizeWorkspaceFileAsset = Effect.fn("AssetAccess.finalizeWorkspaceFileA
 export const issueAssetUrl = Effect.fn("AssetAccess.issueAssetUrl")(function* (input: {
   readonly resource: AssetResource;
   readonly workspaceRoot?: string;
+  readonly sessionHome?: string;
   readonly projectFaviconPath?: string;
   /** Where a cloned project's checkout stands, while the clone tracker still knows it. */
   readonly projectCheckout?: "pending" | "cloned";
@@ -639,12 +647,43 @@ export const issueAssetUrl = Effect.fn("AssetAccess.issueAssetUrl")(function* (i
   let imageDimensions: ImageDimensions | null = null;
   let fileRevision: string | undefined;
 
+  let session: { workspaceRoot: string; requestedPath: string; mount: string } | undefined;
+  if (
+    input.sessionHome &&
+    (input.resource._tag === "workspace-file" || input.resource._tag === "media-file")
+  ) {
+    const home = input.sessionHome;
+    if (!input.workspaceRoot || isNetworkPath(input.resource.path)) {
+      return yield* new AssetWorkspaceContextNotFoundError({ resource: input.resource });
+    }
+    const toSessionPath = (value: string) => {
+      const expanded = expandHomePath(value, home);
+      return isWithinRoot(path, expanded, home) ? expanded : workspaceFilePath(home, expanded);
+    };
+    const root = toSessionPath(input.workspaceRoot);
+    const requestedPath = path.resolve(root, toSessionPath(input.resource.path));
+    const mount = [home, path.resolve(home, "../tmp"), path.resolve(home, "../data")].find(
+      (candidate) => isWithinRoot(path, requestedPath, candidate),
+    );
+    if (!mount || !isWithinRoot(path, root, home)) {
+      return yield* new AssetWorkspaceAssetNotFoundError({ resource: input.resource });
+    }
+    const canonicalMount = yield* canonicalPath(mount).pipe(
+      Effect.mapError(
+        (cause) => new AssetWorkspaceResolutionError({ resource: input.resource, cause }),
+      ),
+    );
+    session = { workspaceRoot: root, requestedPath, mount: canonicalMount };
+  }
+
   switch (input.resource._tag) {
     case "media-file": {
-      let requestedPath = expandHomePath(
-        yield* toHostDrivePath(input.resource.path),
-        yield* HostProcess.HomeDirectory,
-      );
+      let requestedPath =
+        session?.requestedPath ??
+        expandHomePath(
+          yield* toHostDrivePath(input.resource.path),
+          yield* HostProcess.HomeDirectory,
+        );
       if (!path.isAbsolute(requestedPath)) {
         if (!input.workspaceRoot) {
           return yield* new AssetWorkspaceContextNotFoundError({ resource: input.resource });
@@ -662,6 +701,7 @@ export const issueAssetUrl = Effect.fn("AssetAccess.issueAssetUrl")(function* (i
       const finalized = yield* finalizeAbsoluteMediaFileAsset({
         requestedPath,
         workspaceRoot: input.workspaceRoot,
+        sessionRoot: session?.mount,
         resource: input.resource,
         expiresAt,
       });
@@ -677,18 +717,21 @@ export const issueAssetUrl = Effect.fn("AssetAccess.issueAssetUrl")(function* (i
           resource: input.resource,
         });
       }
-      const workspaceRoot = yield* workspacePaths.normalizeWorkspaceRoot(input.workspaceRoot).pipe(
-        Effect.mapError(
-          (cause) =>
-            new AssetWorkspaceRootNormalizationError({
-              resource: input.resource,
-              cause,
-            }),
-        ),
-      );
+      const workspaceRoot = yield* workspacePaths
+        .normalizeWorkspaceRoot(session?.workspaceRoot ?? input.workspaceRoot)
+        .pipe(
+          Effect.mapError(
+            (cause) =>
+              new AssetWorkspaceRootNormalizationError({
+                resource: input.resource,
+                cause,
+              }),
+          ),
+        );
       const finalized = yield* finalizeWorkspaceFileAsset({
         workspaceRoot,
-        requestedPath: input.resource.path,
+        requestedPath: session?.requestedPath ?? input.resource.path,
+        sessionRoot: session?.mount,
         resource: input.resource,
         expiresAt,
       });

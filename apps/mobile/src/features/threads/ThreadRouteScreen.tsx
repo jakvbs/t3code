@@ -143,6 +143,7 @@ import {
   useAdaptiveWorkspaceLayout,
   useWorkspacePaneState,
 } from "../layout/AdaptiveWorkspaceLayout";
+import { useSessionFiles } from "../files/useSessionFiles";
 import { ThreadFileNavigatorPane } from "../files/thread-file-navigator-pane";
 import { InspectorSheetContext } from "../layout/workspace-inspector-sheet";
 import type { InspectorContent } from "../layout/inspector-panes";
@@ -1048,12 +1049,17 @@ function ThreadRouteContent(
         threadId={ThreadId.make(threadId)}
       />
     ) : null;
+  const { cwd: filesCwd } = useSessionFiles(
+    selectedThread?.environmentId ?? null,
+    inspectorMode === null ? null : (selectedThread?.id ?? null),
+    inspectorMode === null ? null : selectedThreadCwd,
+  );
   const renderFilesInspector = () =>
-    selectedThread !== null && selectedThreadCwd !== null ? (
+    selectedThread !== null && filesCwd !== null ? (
       <InspectorSheetContext.Consumer>
         {(closeInspectorSheet) => (
           <ThreadFileNavigatorPane
-            cwd={selectedThreadCwd}
+            cwd={filesCwd}
             environmentId={selectedThread.environmentId}
             projectName={selectedThreadProject?.title ?? gt`Files`}
             selectedPath={null}

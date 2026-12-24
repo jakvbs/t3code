@@ -3520,6 +3520,22 @@ const layerWsRpc = (
             Effect.orDie,
             Effect.map((id) => CommandId.make(`server:${tag}:${id}`)),
           );
+        const prepareSessionWorkspace = Effect.fn("ws.prepareSessionWorkspace")(function* (
+          threadId: ThreadId,
+        ) {
+          const { thread } = yield* orchestrationEngine.getThreadRecords(threadId, []);
+          if (thread.deletedAt !== null) return null;
+          const project = yield* projectService.getShell(thread.projectId);
+          const cwd = thread.worktreePath ?? Option.getOrUndefined(project)?.workspaceRoot;
+          yield* prepareWorkspace(
+            threadId,
+            thread.lineage.parentThreadId,
+            thread.workspacePredecessor,
+            undefined,
+            cwd,
+          );
+          return { sessionHome: workspaceHome(threadId), workspaceRoot: cwd };
+        });
         const setSessionPaused = Effect.fn("ws.setSessionPaused")(
           function* (threadId: ThreadId, paused: boolean) {
             const commandId = yield* serverCommandId(paused ? "pause" : "resume");
@@ -4556,18 +4572,7 @@ const layerWsRpc = (
               AuthOrchestrationReadScope,
               Effect.gen(function* () {
                 if (!sandboxActive()) return null;
-                const { thread } = yield* orchestrationEngine.getThreadRecords(threadId, []);
-                if (thread.deletedAt !== null) return null;
-                const project = yield* projectService.getShell(thread.projectId);
-                const cwd = thread.worktreePath ?? Option.getOrUndefined(project)?.workspaceRoot;
-                yield* prepareWorkspace(
-                  threadId,
-                  thread.lineage.parentThreadId,
-                  thread.workspacePredecessor,
-                  undefined,
-                  cwd,
-                );
-                return workspaceHome(threadId);
+                return (yield* prepareSessionWorkspace(threadId))?.sessionHome ?? null;
               }).pipe(Effect.orElseSucceed(() => null)),
             ),
           [WS_METHODS.serverGetSessionJobOutput]: ({ threadId, jobId, after }) =>
@@ -4969,6 +4974,7 @@ const layerWsRpc = (
                 input.resource._tag === SOURCE_CONTROL_MEDIA_ASSET ||
                 // A network path is served only from the thread's project, looked up below.
                 (input.resource._tag === "media-file" &&
+                  !sandboxActive() &&
                   path.isAbsolute(input.resource.path) &&
                   !isNetworkPath(input.resource.path))
               ) {
@@ -5007,6 +5013,24 @@ const layerWsRpc = (
                   ...(clone !== null && clone.destinationPath === project.value.workspaceRoot
                     ? { projectCheckout: clone.phase === "done" ? "cloned" : "pending" }
                     : {}),
+                });
+              }
+              if (sandboxActive()) {
+                const session = yield* prepareSessionWorkspace(input.resource.threadId).pipe(
+                  Effect.mapError(
+                    (cause) =>
+                      new AssetWorkspaceContextResolutionError({ resource: input.resource, cause }),
+                  ),
+                );
+                if (!session?.workspaceRoot) {
+                  return yield* new AssetWorkspaceContextNotFoundError({
+                    resource: input.resource,
+                  });
+                }
+                return yield* issueAssetUrl({
+                  resource: input.resource,
+                  workspaceRoot: session.workspaceRoot,
+                  sessionHome: session.sessionHome,
                 });
               }
               const thread = yield* threadManagement
