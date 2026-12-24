@@ -21,53 +21,59 @@ export function sessionRepositoryRoot(scope: { readonly threadId: string; readon
 
 // Only the manager's home alias is trusted. Workspace files, links and gitfiles can name
 // other checkouts when followed by the server outside the session's mount namespace.
-export const sessionRepositories = Effect.fn("CheckpointService.sessionRepositories")(function* (
-  workspace: PreparedWorkspace,
-  recorded?: ReadonlySet<string>,
-) {
-  const root = workspace.home + "/.repos";
-  const fs = yield* FileSystem.FileSystem;
-  const unavailable = () =>
-    new WorkspaceUnavailable({ message: "Private workspace repository unavailable" });
-  if ((yield* fs.lstat(root)).type !== "Directory") return yield* unavailable();
-  const names =
-    recorded === undefined
-      ? yield* fs.readDirectory(root)
-      : [...recorded]
-          .filter((path) => path.startsWith(root + "/"))
-          .map((path) => path.slice(root.length + 1));
-  const repositories = yield* Effect.forEach(
-    names.filter(
-      (name) =>
-        name !== "." &&
-        name !== ".." &&
-        !name.startsWith(".t3-import-") &&
-        /^[a-zA-Z0-9._][a-zA-Z0-9._-]{0,199}$/.test(name),
-    ),
-    Effect.fnUntraced(
-      function* (name) {
-        const path = root + "/" + name;
+export const sessionRepositoryStates = Effect.fn("CheckpointService.sessionRepositoryStates")(
+  function* (workspace: PreparedWorkspace, recorded?: ReadonlySet<string>) {
+    const root = workspace.home + "/.repos";
+    const fs = yield* FileSystem.FileSystem;
+    if ((yield* fs.lstat(root)).type !== "Directory") {
+      return yield* new WorkspaceUnavailable({
+        message: "Private workspace repository root unavailable",
+      });
+    }
+    const names =
+      recorded === undefined
+        ? yield* fs.readDirectory(root)
+        : [...recorded]
+            .filter((path) => path.startsWith(root + "/"))
+            .map((path) => path.slice(root.length + 1));
+    const available = Effect.fnUntraced(
+      function* (path: string) {
         const git = path + "/.git";
-        if (
-          (yield* fs.lstat(path)).type !== "Directory" ||
-          (yield* fs.lstat(git)).type !== "Directory" ||
-          (yield* fs.lstat(git + "/HEAD")).type !== "File"
-        ) {
-          if (recorded) return yield* unavailable();
-          return [];
-        }
-        return [{ name, path, repositoryPath: path }];
+        return (
+          (yield* fs.lstat(path)).type === "Directory" &&
+          (yield* fs.lstat(git)).type === "Directory" &&
+          (yield* fs.lstat(git + "/HEAD")).type === "File"
+        );
       },
       Effect.catchTags({
         PlatformError: (cause) =>
-          recorded === undefined && cause.reason._tag === "NotFound"
-            ? Effect.succeed([])
-            : Effect.fail(cause),
+          cause.reason._tag === "NotFound" ? Effect.succeed(false) : Effect.fail(cause),
       }),
-    ),
-    { concurrency: 6 },
+    );
+    return yield* Effect.forEach(
+      names.filter(
+        (name) =>
+          name !== "." &&
+          name !== ".." &&
+          !name.startsWith(".t3-import-") &&
+          /^[a-zA-Z0-9._][a-zA-Z0-9._-]{0,199}$/.test(name),
+      ),
+      Effect.fnUntraced(function* (name) {
+        const path = root + "/" + name;
+        return { name, path, available: yield* available(path) };
+      }),
+      { concurrency: 6 },
+    );
+  },
+);
+
+export const sessionRepositories = Effect.fn("CheckpointService.sessionRepositories")(function* (
+  workspace: PreparedWorkspace,
+) {
+  const states = yield* sessionRepositoryStates(workspace);
+  return states.flatMap(({ name, path, available }) =>
+    available ? [{ name, path, repositoryPath: path }] : [],
   );
-  return repositories.flat();
 });
 
 // t3-env open excludes .git/logs. The first local HEAD move records the imported commit

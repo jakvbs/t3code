@@ -7,6 +7,7 @@ import {
   type OrchestrationGetTurnDiffInput,
   type OrchestrationGetTurnDiffResult as OrchestrationGetTurnDiffResultType,
   type ThreadTurnRepositoryDiff,
+  type UnavailableRepositoryDiff,
 } from "@t3tools/contracts/checkpointDiff";
 import * as Context from "effect/Context";
 import * as Digest from "effect/crypto/Digest";
@@ -28,6 +29,7 @@ import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.t
 import {
   CheckpointDiffResultInvalidError,
   CheckpointRefUnavailableError,
+  CheckpointRepositoryMissingError,
   CheckpointThreadNotFoundError,
   CheckpointTurnRangeUnavailableError,
   CheckpointWorkspacePathMissingError,
@@ -35,7 +37,7 @@ import {
   type CheckpointStoreError,
 } from "./Errors.ts";
 import * as CheckpointStore from "./CheckpointStore.ts";
-import { sessionRepositories, sessionRepositoryRoot } from "./sessionRepositories.ts";
+import { sessionRepositoryStates, sessionRepositoryRoot } from "./sessionRepositories.ts";
 import { collapseBinaryFormatPatches } from "../vcs/binaryFormatDiff.ts";
 import { isGitImport, parseTurnDiffFilesFromNumstat, type TurnDiffFileSummary } from "./Diffs.ts";
 
@@ -87,6 +89,7 @@ function buildTurnDiffResult(
   },
   diff: string,
   repositories?: ReadonlyArray<ThreadTurnRepositoryDiff>,
+  unavailableRepositories?: ReadonlyArray<UnavailableRepositoryDiff>,
 ): OrchestrationGetTurnDiffResultType {
   return {
     threadId: input.threadId,
@@ -94,7 +97,13 @@ function buildTurnDiffResult(
     toTurnCount: input.toTurnCount,
     diff,
     ...(repositories === undefined ? {} : { repositories }),
+    ...(unavailableRepositories?.length ? { unavailableRepositories } : {}),
   };
+}
+
+interface PrivateSession {
+  readonly threadId: ThreadId;
+  readonly availability: ReadonlyMap<string, boolean>;
 }
 
 type ContextCheckpoint = ProjectionCheckpointContext["checkpoints"][number];
@@ -109,7 +118,7 @@ function repositoryDiffRange(
   range: {
     readonly fromTurnCount: number;
     readonly toTurnCount: number;
-    readonly privateThread?: ThreadId;
+    readonly session?: PrivateSession;
   },
 ) {
   const relevant = checkpoints
@@ -120,7 +129,7 @@ function repositoryDiffRange(
         checkpoint.ordinalWithinScope <= range.toTurnCount,
     )
     .toSorted((left, right) => left.ordinalWithinScope - right.ordinalWithinScope);
-  if (range.privateThread !== undefined) {
+  if (range.session !== undefined) {
     const turns = relevant.filter(
       (checkpoint) =>
         checkpoint.runId !== null && checkpoint.ordinalWithinScope > range.fromTurnCount,
@@ -133,7 +142,7 @@ function repositoryDiffRange(
     if (from?.status !== "ready" || to.status !== "ready") {
       return new CheckpointRefUnavailableError({
         operation: "CheckpointDiffQuery.getTurnDiff",
-        threadId: range.privateThread,
+        threadId: range.session.threadId,
         turnCount: from?.status !== "ready" ? baseline : to.ordinalWithinScope,
         checkpoint: from?.status !== "ready" ? "from" : "to",
       });
@@ -224,7 +233,7 @@ export const make = Effect.gen(function* () {
   // text. The last patch returned carries the marker when authored changes are left out.
   const repositoryDiffs = Effect.fn("CheckpointDiffQuery.repositoryDiffs")(function* (input: {
     readonly projection: ProjectionCheckpointContext;
-    readonly privateThread?: ThreadId;
+    readonly session?: PrivateSession;
     readonly threadCwd: string;
     readonly fromTurnCount: number;
     readonly toTurnCount: number;
@@ -238,55 +247,84 @@ export const make = Effect.gen(function* () {
       CHECKPOINT_DIFF_MAX_OUTPUT_BYTES - Buffer.byteLength(threadDiff),
     );
     const repositories: Array<ThreadTurnRepositoryDiff> = [];
+    const unavailableRepositories: UnavailableRepositoryDiff[] = [];
     if (
       remainingBytes <= TRUNCATED_MARKER_BYTES &&
       threadDiff.endsWith(CHECKPOINT_DIFF_TRUNCATED_MARKER)
     ) {
-      return { threadDiff, repositories };
+      return { threadDiff, repositories, unavailableRepositories };
     }
-    const privateThread = input.privateThread;
-    const readDiff = (
+    const session = input.session;
+    const missing = new Map<
+      string,
+      CheckpointRefUnavailableError | CheckpointRepositoryMissingError
+    >();
+    const readDiff = <A>(
       comparison: Comparison,
       range: { readonly from: ContextCheckpoint; readonly to: ContextCheckpoint },
-      read: Effect.Effect<string, CheckpointStoreError>,
+      read: Effect.Effect<A, CheckpointStoreError>,
     ) =>
       read.pipe(
         Effect.catch(
           Effect.fnUntraced(function* (cause) {
-            if (privateThread === undefined) {
+            if (session === undefined) {
               yield* Effect.logWarning("checkpoint repository diff unavailable", {
                 scopeId: range.to.scopeId,
                 cause: String(cause),
               });
-              return "";
+              return undefined;
             }
+            if (cause._tag !== "VcsProcessExitError") return yield* cause;
             // Git already checks both refs on the fast path. Diagnose a missing ref only after failure.
             for (const checkpoint of ["from", "to"] as const) {
               const checkpointRef = range[checkpoint].ref;
               if (
                 !(yield* checkpointStore.hasCheckpointRef({ cwd: comparison.cwd, checkpointRef }))
               ) {
-                return yield* new CheckpointRefUnavailableError({
-                  operation: "CheckpointDiffQuery.getTurnDiff",
-                  threadId: privateThread,
-                  turnCount: range[checkpoint].ordinalWithinScope,
-                  checkpoint,
-                  cause,
-                });
+                missing.set(
+                  comparison.cwd,
+                  new CheckpointRefUnavailableError({
+                    operation: "CheckpointDiffQuery.getTurnDiff",
+                    threadId: session.threadId,
+                    turnCount: range[checkpoint].ordinalWithinScope,
+                    checkpoint,
+                    cause,
+                  }),
+                );
+                return undefined;
               }
             }
             return yield* cause;
           }),
         ),
       );
+    const scopes = input.projection.checkpointScopes.filter((scope) =>
+      session === undefined
+        ? typeof scope.repositoryPath === "string"
+        : scope.cwd === scope.repositoryPath && session.availability.has(scope.cwd),
+    );
     const changed = yield* Effect.forEach(
-      input.projection.checkpointScopes.filter((scope) => typeof scope.repositoryPath === "string"),
+      scopes,
       Effect.fnUntraced(function* (scope) {
+        if (session && session.availability.get(scope.cwd) === false) {
+          missing.set(
+            scope.cwd,
+            new CheckpointRepositoryMissingError({
+              operation: "CheckpointDiffQuery.getTurnDiff",
+              threadId: session.threadId,
+              repositoryName: path.basename(scope.cwd),
+            }),
+          );
+          return [];
+        }
         const checkpoints = input.projection.checkpoints.filter(
           (checkpoint) => checkpoint.scopeId === scope.id,
         );
         const range = repositoryDiffRange(checkpoints, input);
-        if (isRefUnavailable(range)) return yield* range;
+        if (isRefUnavailable(range)) {
+          missing.set(scope.cwd, range);
+          return [];
+        }
         if (range === undefined) return [];
         const excludePaths = input.nested.get(scope.id);
         const comparison: Comparison = {
@@ -299,7 +337,7 @@ export const make = Effect.gen(function* () {
         };
         const read = checkpointStore.diffCheckpoints({ ...comparison, format: "numstat" });
         const numstat = yield* readDiff(comparison, range, read);
-        return numstat === "" ? [] : [{ scope, comparison, range }];
+        return numstat ? [{ scope, comparison, range }] : [];
       }),
       { concurrency: REPOSITORY_DIFF_CONCURRENCY },
     );
@@ -308,8 +346,12 @@ export const make = Effect.gen(function* () {
         const last = repositories.at(-1);
         if ((last?.diff ?? threadDiff).endsWith(CHECKPOINT_DIFF_TRUNCATED_MARKER)) break;
         // A numstat that lists only what a pull brought in leaves nothing out.
-        const retainedFiles = yield* retainedFilePaths(comparison, privateThread !== undefined);
-        if (retainedFiles?.length === 0) continue;
+        const retainedFiles = yield* readDiff(
+          comparison,
+          range,
+          retainedFilePaths(comparison, session !== undefined),
+        );
+        if (retainedFiles === undefined || retainedFiles?.length === 0) continue;
         // Appended past the budget, as the marker-only section was, so nothing is re-encoded.
         if (last === undefined) {
           threadDiff += CHECKPOINT_DIFF_TRUNCATED_MARKER;
@@ -324,9 +366,9 @@ export const make = Effect.gen(function* () {
       const diff = yield* readDiff(
         comparison,
         range,
-        patchBetween(comparison, remainingBytes, privateThread !== undefined),
+        patchBetween(comparison, remainingBytes, session !== undefined),
       );
-      if (diff === "") continue;
+      if (!diff) continue;
       remainingBytes = Math.max(0, remainingBytes - Buffer.byteLength(diff));
       repositories.push({
         name: scope.label ?? path.basename(scope.cwd),
@@ -335,7 +377,24 @@ export const make = Effect.gen(function* () {
         diff,
       });
     }
-    return { threadDiff, repositories };
+    if (session && missing.size > 0) {
+      // A readable repository can have an empty patch. Only fail if none could be compared.
+      for (const cwd of session.availability.keys()) {
+        const error = missing.get(cwd);
+        if (!error) continue;
+        if (missing.size === session.availability.size) return yield* error;
+        unavailableRepositories.push({
+          name: path.basename(cwd),
+          reason:
+            error._tag === "CheckpointRepositoryMissingError"
+              ? "repository-missing"
+              : error.checkpoint === "from"
+                ? "baseline-missing"
+                : "checkpoint-missing",
+        });
+      }
+    }
+    return { threadDiff, repositories, unavailableRepositories };
   });
 
   const getTurnDiff: CheckpointDiffQuery["Service"]["getTurnDiff"] = Effect.fn("getTurnDiff")(
@@ -434,7 +493,7 @@ export const make = Effect.gen(function* () {
       }
 
       const sessionRoot = sessionRepositoryRoot({ threadId: input.threadId, cwd: toScope.cwd });
-      let diffProjection = projection;
+      let session: PrivateSession | undefined;
       if (sessionRoot) {
         const workspace = yield* restoreWorkspace(input.threadId);
         const changedScopes = new Set(
@@ -451,7 +510,7 @@ export const make = Effect.gen(function* () {
         const recorded = projection.checkpointScopes.filter(
           (scope) => scope.cwd === scope.repositoryPath && changedScopes.has(scope.id),
         );
-        const current = yield* sessionRepositories(
+        const current = yield* sessionRepositoryStates(
           workspace,
           new Set(recorded.map((scope) => scope.cwd)),
         ).pipe(
@@ -461,10 +520,9 @@ export const make = Effect.gen(function* () {
               new WorkspaceUnavailable({ message: "Cannot read private workspace", cause }),
           }),
         );
-        const paths = new Set(current.map((folder) => folder.path));
-        diffProjection = {
-          ...projection,
-          checkpointScopes: recorded.filter((scope) => paths.has(scope.cwd)),
+        session = {
+          threadId: input.threadId,
+          availability: new Map(current.map((folder) => [folder.path, folder.available])),
         };
       }
       const nested = sessionRoot
@@ -493,8 +551,8 @@ export const make = Effect.gen(function* () {
           nested === undefined
             ? undefined
             : yield* repositoryDiffs({
-                projection: diffProjection,
-                ...(sessionRoot ? { privateThread: input.threadId } : {}),
+                projection,
+                ...(session ? { session } : {}),
                 threadCwd: sessionRoot ?? toScope.cwd,
                 fromTurnCount: input.fromTurnCount,
                 toTurnCount: input.toTurnCount,
@@ -506,6 +564,7 @@ export const make = Effect.gen(function* () {
           input,
           withTracked?.threadDiff ?? diff,
           withTracked?.repositories,
+          withTracked?.unavailableRepositories,
         );
         if (!isTurnDiffResult(turnDiff)) {
           return yield* new CheckpointDiffResultInvalidError({

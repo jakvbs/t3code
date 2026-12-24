@@ -14,6 +14,7 @@ import {
   CheckpointRef,
   CheckpointScopeId,
   NodeId,
+  ProjectId,
   ProviderThreadId,
   RunId,
   ThreadId,
@@ -25,6 +26,7 @@ import type {
   OrchestrationV2CheckpointScope,
   OrchestrationV2Run,
 } from "@t3tools/contracts/orchestrationV2";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as Deferred from "effect/Deferred";
 import * as Fiber from "effect/Fiber";
@@ -32,10 +34,11 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 
-import { checkpointRefForScopeOrdinal } from "../orchestration-v2/CheckpointService.ts";
+import * as CheckpointService from "../orchestration-v2/CheckpointService.ts";
 import * as CommandReceiptStore from "../orchestration-v2/CommandReceiptStore.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
@@ -53,6 +56,7 @@ import {
   checkpointStoreTestLayer,
   makeCheckpoint,
   makeCheckpointScope,
+  workspaceFoldersTestLayer,
 } from "../../testkit/CheckpointFixtures.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ServerSettings from "../serverSettings.ts";
@@ -261,7 +265,7 @@ it.effect.each([
           { from: "refs/t3/test/ordinal/2", to: "refs/t3/test/ordinal/3" },
           { from: "refs/t3/test/ordinal/1", to: "refs/t3/test/ordinal/3" },
           {
-            from: yield* checkpointRefForScopeOrdinal({
+            from: yield* CheckpointService.checkpointRefForScopeOrdinal({
               scopeId: firstScopeId,
               ordinalWithinScope: 0,
             }),
@@ -326,7 +330,7 @@ it.effect("shares the turn and full-thread diff budget across real Git batches",
     const aggThreadId = ThreadId.make("thread:aggregate-runtime");
     const runId = RunId.make("run:aggregate-runtime");
     const scopeId = CheckpointScopeId.make("scope:aggregate-runtime");
-    const fromCheckpointRef = yield* checkpointRefForScopeOrdinal({
+    const fromCheckpointRef = yield* CheckpointService.checkpointRefForScopeOrdinal({
       scopeId,
       ordinalWithinScope: 0,
     });
@@ -468,6 +472,7 @@ it.effect("restores a cold private workspace on the first turn or full diff", ()
         ["web"],
       );
       assert.include(result.repositories![0]!.diff, "+private edit");
+      assert.isUndefined(result.unavailableRepositories);
     }
     manager.mockReturnValue(Effect.succeed(reply));
     {
@@ -486,6 +491,20 @@ it.effect("restores a cold private workspace on the first turn or full diff", ()
         );
       assert.strictEqual(yield* query.getTurnDiff(input).pipe(Effect.flip), failure);
     }
+    yield* fs.rename(cwd, root + "/renamed");
+    assert.equal(
+      (yield* query.getTurnDiff(input).pipe(Effect.flip))._tag,
+      "CheckpointRepositoryMissingError",
+    );
+    if ((yield* HostProcess.Platform) !== "win32") {
+      yield* fs.symlink(root + "/renamed", cwd);
+      assert.equal(
+        (yield* query.getFullThreadDiff(input).pipe(Effect.flip))._tag,
+        "CheckpointRepositoryMissingError",
+      );
+      yield* fs.remove(cwd);
+    }
+    yield* fs.rename(root + "/renamed", cwd);
     yield* git(["update-ref", secondRef, from]);
     assert.deepEqual((yield* query.getTurnDiff(input)).repositories, []);
     yield* git(["update-ref", "-d", from]);
@@ -516,6 +535,119 @@ it.effect("restores a cold private workspace on the first turn or full diff", ()
       Control.WorkspaceUnavailable,
     );
   }).pipe(Effect.provide(gitLayer())),
+);
+
+it.effect("keeps the web patch alongside missing private repositories, baselines and refs", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const home = (yield* fs.makeTempDirectoryScoped()) + "/home";
+    const root = home + "/.repos";
+    const cwd = (name: string) => root + "/" + name;
+    const vcs = yield* VcsProcess.VcsProcess;
+    const git = (name: string, ...args: string[]) =>
+      vcs.run({ operation: "CheckpointDiffQuery.test.git", command: "git", cwd: cwd(name), args });
+    using _active = vi.spyOn(OuterSandbox, "sandboxActive").mockReturnValue(true);
+    using _private = vi.spyOn(Control, "ownerHome").mockReturnValue(home);
+    using _manager = vi
+      .spyOn(Control, "workspaceCommand")
+      .mockImplementation(({ owner }) =>
+        Effect.succeed(
+          JSON.stringify({ id: "a".repeat(32), owner, image: "check", parent: null, created: 1 }),
+        ),
+      );
+    const service = yield* CheckpointService.CheckpointServiceV2;
+    const thread = { projectId: ProjectId.make("station"), worktreePath: null };
+    const rootScope = makeCheckpointScope(threadId, secondScopeId, NOW, {
+      runId: secondRunId,
+      cwd: root,
+    });
+    const existing = ["web", "api", "docs"];
+    for (const name of existing) {
+      yield* fs.makeDirectory(cwd(name), { recursive: true });
+      yield* git(name, "init");
+      yield* fs.writeFileString(cwd(name) + "/README.md", "old\n");
+    }
+    yield* service.captureBaseline({ scope: rootScope, ordinalWithinScope: 1, thread });
+    for (const name of ["fresh", "committed"]) {
+      yield* fs.makeDirectory(cwd(name));
+      yield* git(name, "init");
+    }
+    const scopes = yield* service.repositoryScopes({ ...thread, rootScope });
+    const checkpoints: OrchestrationV2Checkpoint[] = [];
+    for (const scope of scopes) {
+      yield* fs.writeFileString(scope.cwd + "/README.md", scope.label + " edit\n");
+      if (scope.label === "committed") {
+        yield* git("committed", "add", ".");
+        yield* git(
+          "committed",
+          "-c",
+          "user.name=Test",
+          "-c",
+          "user.email=test@test.com",
+          "commit",
+          "-m",
+          "first",
+        );
+      }
+      const { baseline, checkpoint } = Option.getOrThrow(
+        yield* service.captureRepository({
+          scope,
+          runId: secondRunId,
+          nodeId: rootScope.nodeId,
+          ordinalWithinScope: 2,
+          capturedAt: NOW,
+          baselineCapturedAt: NOW,
+          baselineRecorded: false,
+        }),
+      );
+      assert.equal(checkpoint.status, "ready");
+      assert.equal(baseline?.status, existing.includes(scope.label!) ? "ready" : "missing");
+      checkpoints.push(baseline!, checkpoint);
+      if (scope.label === "docs") yield* git("docs", "update-ref", "-d", checkpoint.ref);
+    }
+    const seed = defaultSeed();
+    yield* seedCheckpointThread({
+      runs: seed.runs,
+      scopes: [rootScope, ...scopes],
+      checkpoints: [
+        ...seed.checkpoints.map((checkpoint) => ({ ...checkpoint, status: "missing" as const })),
+        ...checkpoints,
+      ],
+    });
+    yield* fs.rename(cwd("api"), cwd("moved"));
+    const query = yield* CheckpointDiffQuery.make;
+    const input = { threadId, fromTurnCount: 1, toTurnCount: 2 };
+    for (const read of [query.getTurnDiff(input), query.getFullThreadDiff(input)]) {
+      const result = yield* read;
+      assert.deepEqual(
+        result.repositories?.map((repo) => repo.name),
+        ["web"],
+      );
+      assert.include(result.repositories![0]!.diff, "+web edit");
+      assert.sameDeepMembers(
+        [...(result.unavailableRepositories ?? [])],
+        [
+          { name: "api", reason: "repository-missing" },
+          { name: "fresh", reason: "baseline-missing" },
+          { name: "committed", reason: "baseline-missing" },
+          { name: "docs", reason: "checkpoint-missing" },
+        ],
+      );
+    }
+    const web = scopes.find((scope) => scope.label === "web")!;
+    const [before, after] = checkpoints.filter((checkpoint) => checkpoint.scopeId === web.id);
+    yield* git("web", "update-ref", after!.ref, before!.ref);
+    const unchanged = yield* query.getTurnDiff(input);
+    assert.deepEqual(unchanged.repositories, []);
+    assert.lengthOf(unchanged.unavailableRepositories!, 4);
+  }).pipe(
+    Effect.provide(
+      CheckpointService.layer.pipe(
+        Layer.provide(workspaceFoldersTestLayer()),
+        Layer.provideMerge(gitLayer()),
+      ),
+    ),
+  ),
 );
 
 it.effect("shares only in-flight restores of the same owner and never a run assignment", () =>
@@ -688,7 +820,7 @@ it.effect("adds a patch for each tracked repository that changed in the range", 
       },
     ]);
     // The thread's own patch leaves the folder of the repository inside it alone.
-    const threadBaseline = yield* checkpointRefForScopeOrdinal({
+    const threadBaseline = yield* CheckpointService.checkpointRefForScopeOrdinal({
       scopeId: firstScopeId,
       ordinalWithinScope: 0,
     });
@@ -857,9 +989,9 @@ it.effect("resolves the thread baseline after a second root run replaces scope o
     const projections = yield* ProjectionStore.ProjectionStoreV2;
     const scopeId = yield* ids.allocate.checkpointScope({ threadId: ownerThreadId, name: "root" });
     const refs = [
-      yield* checkpointRefForScopeOrdinal({ scopeId, ordinalWithinScope: 0 }),
-      yield* checkpointRefForScopeOrdinal({ scopeId, ordinalWithinScope: 1 }),
-      yield* checkpointRefForScopeOrdinal({ scopeId, ordinalWithinScope: 2 }),
+      yield* CheckpointService.checkpointRefForScopeOrdinal({ scopeId, ordinalWithinScope: 0 }),
+      yield* CheckpointService.checkpointRefForScopeOrdinal({ scopeId, ordinalWithinScope: 1 }),
+      yield* CheckpointService.checkpointRefForScopeOrdinal({ scopeId, ordinalWithinScope: 2 }),
     ];
     const cp0 = CheckpointId.make("checkpoint:audit-root-scope:0");
     const cp1 = CheckpointId.make("checkpoint:audit-root-scope:1");
@@ -1020,7 +1152,7 @@ it.effect("resolves full-thread and multi-turn diffs after initializing Git mid-
   const availableRefs = new Set<CheckpointRef>([firstRef, secondRef, thirdRef]);
 
   return Effect.gen(function* () {
-    const baselineRef = yield* checkpointRefForScopeOrdinal({
+    const baselineRef = yield* CheckpointService.checkpointRefForScopeOrdinal({
       scopeId: firstScopeId,
       ordinalWithinScope: 0,
     });

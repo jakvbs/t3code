@@ -66,6 +66,19 @@ export class CheckpointTurnRangeUnavailableError extends Schema.TaggedError<Chec
   }
 }
 
+export class CheckpointRepositoryMissingError extends Schema.TaggedError<CheckpointRepositoryMissingError>()(
+  "CheckpointRepositoryMissingError",
+  {
+    operation: CheckpointDiffOperation,
+    threadId: ThreadId,
+    repositoryName: Schema.String,
+  },
+) {
+  override get message(): string {
+    return `Repository '${this.repositoryName}' is missing from the private workspace.`;
+  }
+}
+
 export class CheckpointRefUnavailableError extends Schema.TaggedError<CheckpointRefUnavailableError>()(
   "CheckpointRefUnavailableError",
   {
@@ -91,4 +104,5 @@ export type CheckpointServiceError =
   | CheckpointThreadNotFoundError
   | CheckpointWorkspacePathMissingError
   | CheckpointTurnRangeUnavailableError
+  | CheckpointRepositoryMissingError
   | CheckpointRefUnavailableError;
