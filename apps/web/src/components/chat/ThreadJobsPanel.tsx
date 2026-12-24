@@ -106,10 +106,10 @@ export function ThreadJobsPanel({
     .sort((a, b) => (a.processes[0]?.pid ?? 0) - (b.processes[0]?.pid ?? 0));
   const finished =
     history.data?.recent.filter((j) => !jobs.some((active) => active.id === j.id)) ?? [];
-  const stopOne = async (id: string, label: string) => {
+  const stopOne = (id: string, label: string) => {
     if (busy) return;
     setBusy(true);
-    try {
+    const confirmAndStop = async () => {
       if (
         !(await ensureLocalApi().dialogs.confirm(
           gt`Force stop the job for ${{ label }} and all its processes? Other jobs in this session will keep running.`,
@@ -123,9 +123,8 @@ export function ThreadJobsPanel({
           type: "error",
           title: gt`Job changed or already ended. Refresh the list.`,
         });
-    } finally {
-      setBusy(false);
-    }
+    };
+    return confirmAndStop().finally(() => setBusy(false));
   };
   if (!data && !ports.length && !selection) return null;
   return (

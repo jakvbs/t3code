@@ -35,10 +35,13 @@ export function SandboxLoad({
   const stop = useAtomCommand(serverEnvironment.stopSessionProcesses);
 
   const toggle = useAtomCommand(serverEnvironment.setSessionPaused);
-  const pause = async () => {
+  const runAction = (action: () => Promise<void>) => {
     if (busy) return;
     setBusy(true);
-    try {
+    return action().finally(() => setBusy(false));
+  };
+  const pause = () =>
+    runAction(async () => {
       const result = await toggle({
         environmentId,
         input: { threadId: data.threadId, paused: !data.automationPaused },
@@ -48,10 +51,7 @@ export function SandboxLoad({
           type: "error",
           title: gt`Could not update the session queue. Check the thread and try again.`,
         });
-    } finally {
-      setBusy(false);
-    }
-  };
+    });
   const session = view === "session";
   const host = view === "host" ? data.host : null;
   const sample = session ? data.session : data.sandbox;
@@ -65,10 +65,8 @@ export function SandboxLoad({
   const labels = { session: gt`Session`, sandbox: gt`Sandbox`, host: gt`MacBook` };
   const count = data.processes.length;
   const canStop = canMaintain && canOperate && canClose;
-  const close = async () => {
-    if (busy) return;
-    setBusy(true);
-    try {
+  const close = () =>
+    runAction(async () => {
       if (
         !(await ensureLocalApi().dialogs.confirm(
           gt`Pause automation and stop this session’s agent, terminals and background processes? Unsaved work may be lost.`,
@@ -85,10 +83,7 @@ export function SandboxLoad({
           type: "error",
           title: gt`Could not stop all processes. Check the latest list.`,
         });
-    } finally {
-      setBusy(false);
-    }
-  };
+    });
   return (
     <ThreadDetailsSection headingId="thread-details-machine-load-heading" title={gt`Machine load`}>
       <div className="mx-1 mb-1 grid grid-cols-3 gap-0.5 rounded-lg bg-muted/60 p-0.5">

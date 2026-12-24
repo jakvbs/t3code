@@ -101,9 +101,8 @@ function HostAccess({ threadId, environmentId }: Target) {
       accept(await request({ threadId, environmentId }, { enabled, expected: grant.revision }));
     } catch {
       setError(true);
-    } finally {
-      setBusy(false);
     }
+    setBusy(false);
   }
   return (
     <label className="flex items-center justify-between gap-2 px-3 py-2 text-sm text-muted-foreground">
