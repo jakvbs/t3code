@@ -658,14 +658,20 @@ export const checkMigrations = Effect.fn("checkMigrations")(function* (throughId
   }
   const divergent = result.history.flatMap(({ id, name }) => {
     const expected = manifestNames.get(id);
-    return expected === name || (result.sideChatUpgrade && id === 180) ? [] : [`${id}:${name} (this build: ${expected ?? "unknown"})`];
+    return expected === name || (result.sideChatUpgrade && id === 180)
+      ? []
+      : [`${id}:${name} (this build: ${expected ?? "unknown"})`];
   });
   if (divergent.length > 0) {
     yield* Effect.logWarning(
       "Database migration history diverges from this build; recorded migration ids are skipped, not reconciled by name.",
     ).pipe(Effect.annotateLogs({ divergent }));
   }
-  return { latest: result.latest, preview: result.preview, sideChatUpgrade: result.sideChatUpgrade };
+  return {
+    latest: result.latest,
+    preview: result.preview,
+    sideChatUpgrade: result.sideChatUpgrade,
+  };
 });
 
 export const isDatabaseBusy = (cause: unknown) =>
@@ -701,9 +707,17 @@ export const runMigrations = Effect.fn("runMigrations")(function* ({
   toMigrationInclusive,
 }: RunMigrationsOptions = {}) {
   const progress = yield* Effect.serviceOption(DatabaseMigrationProgress.DatabaseMigrationProgress);
-  const { latest: latestRecordedId, preview, sideChatUpgrade } = yield* checkMigrations(toMigrationInclusive);
+  const {
+    latest: latestRecordedId,
+    preview,
+    sideChatUpgrade,
+  } = yield* checkMigrations(toMigrationInclusive);
   // The desktop waits past its readiness budget until the finished line follows this one.
-  if (preview || sideChatUpgrade || latestRecordedId < (toMigrationInclusive ?? BUILD_MIGRATION_HEAD)) {
+  if (
+    preview ||
+    sideChatUpgrade ||
+    latestRecordedId < (toMigrationInclusive ?? BUILD_MIGRATION_HEAD)
+  ) {
     yield* Effect.log(DATABASE_MIGRATIONS_STARTED_MESSAGE);
   }
   const previewMigrations = preview ? yield* reconcileV2PreviewMigration() : [];
@@ -711,12 +725,16 @@ export const runMigrations = Effect.fn("runMigrations")(function* ({
     // Replace the recorded name only after installing the scoped triggers. A failed
     // transaction leaves the original fork usable and the upgrade safe to retry.
     const sql = yield* SqlClient.SqlClient;
-    const scoped = yield* Effect.promise(() => import("./Migrations/180_ScopedMessageSearchThreadTriggers.ts"));
-    yield* sql.withTransaction(Effect.gen(function* () {
-      yield* scoped.default;
-      yield* sql`UPDATE effect_sql_migrations SET name = 'ScopedMessageSearchThreadTriggers'
+    const scoped = yield* Effect.promise(
+      () => import("./Migrations/180_ScopedMessageSearchThreadTriggers.ts"),
+    );
+    yield* sql.withTransaction(
+      Effect.gen(function* () {
+        yield* scoped.default;
+        yield* sql`UPDATE effect_sql_migrations SET name = 'ScopedMessageSearchThreadTriggers'
         WHERE migration_id = 180 AND name = 'SideChatSearch'`;
-    }));
+      }),
+    );
   }
   const pending = migrationEntries.filter(
     ([id]) =>

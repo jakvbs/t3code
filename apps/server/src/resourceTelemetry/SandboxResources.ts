@@ -1,5 +1,6 @@
 import { workspacePorts } from "../process/sessionWorkspace.ts";
-import { MacHostSample, type SandboxResources, type ThreadId } from "@t3tools/contracts";
+import type { ThreadId } from "@t3tools/contracts/baseSchemas";
+import { MacHostSample, type SandboxResources } from "@t3tools/contracts/resourceTelemetry";
 import type { AgentScopeShape } from "@t3tools/shared/AgentScope";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";

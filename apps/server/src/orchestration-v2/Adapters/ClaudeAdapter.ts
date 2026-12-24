@@ -1598,14 +1598,6 @@ export const makeClaudeQueryRunner = (
         // Keep exit cleanup in one listener so the SDK's own exit listeners stay within Node's default limit.
         child.once("exit", () => {
           try {
-            if (descendants) {
-              // Stop polling the dead CLI's pid immediately, but give MCP helpers time to exit.
-              descendants.retire();
-              const stop = descendants.stop;
-              runFork(startedStdio ? Effect.delay(stop, "2 seconds") : stop);
-            }
-          } catch {}
-          try {
             stdio?.close();
           } catch {}
           try {

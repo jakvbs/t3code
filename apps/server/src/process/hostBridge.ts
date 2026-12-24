@@ -2,7 +2,7 @@
 import * as NodeNet from "node:net";
 import * as NodeReadline from "node:readline";
 import * as NodeCrypto from "node:crypto";
-import { CommandId, MessageId, ThreadId } from "@t3tools/contracts";
+import { CommandId, MessageId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";

@@ -1,4 +1,3 @@
-import { ThreadId } from "@t3tools/contracts/baseSchemas";
 import type {
   DesktopElectronProcessMetric,
   DesktopHostTelemetrySnapshot,

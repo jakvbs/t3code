@@ -1,5 +1,6 @@
 import * as NodeSqlite from "node:sqlite";
-import { SandboxJobOutput, type ThreadId } from "@t3tools/contracts";
+import type { ThreadId } from "@t3tools/contracts/baseSchemas";
+import { SandboxJobOutput } from "@t3tools/contracts/resourceTelemetry";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { scopeOwner } from "../process/outerSandbox.ts";
