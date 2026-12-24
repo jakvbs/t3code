@@ -22,9 +22,10 @@ class Jobs(unittest.TestCase):
             code = source.read_text().replace("/opt/t3/jobs", str(self.root))
             sp.run(["cc", "-shared", "-fPIC", "-O2", "-x", "c", "-", "-o", self.root / (source.stem + ".so")],
                    input=code.encode(), check=True)
-        for name in ("entry.sh", "bash", "capture.py"):
+        for name in ("entry.sh", "bash", "capture.py", "deadline.py"):
             script = (JOBS / name).read_text().replace("/opt/t3/jobs", str(self.root))
             script = script.replace("/sys/fs/cgroup", str(self.root)).replace("/proc/self/cgroup", str(self.group))
+            script = script.replace("/proc/{leader}/cgroup", str(self.group))
             script = script.replace('> "$dir/cgroup.procs" || return 1',
                                     '> "$dir/cgroup.procs" || return 1\n'
                                     '  touch "$dir/cgroup.kill"\n'
@@ -101,11 +102,82 @@ class Jobs(unittest.TestCase):
         with sqlite3.connect(self.db) as db:
             self.assertGreater(db.execute("SELECT dropped FROM jobs").fetchone()[0], 0)
 
+    def test_shared_description_preserves_order(self):
+        with tempfile.TemporaryFile() as out:
+            script = "for i in {1..100}; do printf O; printf E >&2; done"
+            with self.shell(script, provider="claude", wrapper=True, stdout=out, stderr=out) as p:
+                self.assertEqual(p.wait(5), 0)
+                self.assertEqual(os.pread(out.fileno(), 201, 0), b"OE" * 100)
+
+        path = self.root / "same-inode"
+        with path.open("wb") as out, path.open("r+b") as err:
+            err.seek(4)
+            with self.shell("printf out; printf err >&2", stdout=out, stderr=err) as p:
+                self.assertEqual(p.wait(5), 0)
+                self.assertEqual(path.read_bytes(), b"out\0err")
+
+    def test_failed_delivery(self):
+        with open("/dev/full", "wb") as full:
+            for ending, status in (("exit 0", 125), ("exit 27", 27), ("kill -TERM $$", -signal.SIGTERM)):
+                with self.subTest(ending=ending), self.shell(
+                        f"printf x; printf err >&2; {ending}", stdout=full, stderr=sp.PIPE) as p:
+                    self.assertEqual(p.communicate(timeout=5), (None, b"err"))
+                    self.assertEqual(p.returncode, status)
+        (self.root / "capture.py").unlink()
+        with self.shell("printf x; exit 0", stdout=sp.PIPE, stderr=sp.PIPE) as p:
+            self.assertEqual(p.wait(5), 125)
+
+    def test_stalled_tap(self):
+        tap = self.root / "capture.py"
+        tap.write_text("import os, signal, sys\n"
+                       "if sys.argv[1] == 'stderr':\n"
+                       "    os.kill(os.getpid(), signal.SIGSTOP)\n" + tap.read_text())
+        with self.shell("printf ok; printf lost >&2", stdout=sp.PIPE, stderr=sp.PIPE, start_new_session=True) as p:
+            try:
+                self.assertEqual(p.wait(4), 125)
+                self.assertEqual(p.communicate(timeout=1), (b"ok", b""))
+            except sp.TimeoutExpired:
+                # The pre-fix supervisor and its stopped tap both need releasing.
+                os.killpg(p.pid, signal.SIGKILL)
+                raise
+
+    def test_stalled_log_does_not_block_delivery(self):
+        tap = self.root / "capture.py"
+        tap.write_text(tap.read_text().replace(
+            "def connect(path):", "def connect(path):\n    import threading\n    threading.Event().wait()"))
+        with self.shell("head -c 1048576 /dev/zero; printf end >&2", stdout=sp.PIPE, stderr=sp.PIPE,
+                        start_new_session=True) as p:
+            try:
+                out, err = p.communicate(timeout=5)
+            except sp.TimeoutExpired:
+                os.killpg(p.pid, signal.SIGKILL)
+                raise
+            self.assertEqual(p.returncode, 0)
+            self.assertEqual(len(out), 1048576)
+            self.assertEqual(err, b"end")
+
+    def test_claude_deadline_tracks_exec(self):
+        # A FIFO stands in for cgroup.kill. The command can finish only when
+        # the real deadline watcher writes to this job's synthetic control file.
+        entry = self.root / "entry.sh"
+        entry.write_text(entry.read_text().replace('touch "$dir/cgroup.kill"', 'mkfifo "$dir/cgroup.kill"'))
+        script = ('/usr/bin/setsid -f /usr/bin/python3 -I ./deadline.py "$BASHPID" 25 </dev/null >/dev/null\n'
+                  'exec cat */job.*/cgroup.kill')
+        with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+            with self.shell(script, provider="claude", wrapper=True, stdout=out, stderr=err) as p:
+                try:
+                    self.assertEqual(p.wait(5), 0)
+                finally:
+                    if p.poll() is None:
+                        p.kill()
+                self.assertEqual(os.pread(out.fileno(), 8, 0), b"1")
+                self.assertIn(b"Bash exceeded 25 ms", os.pread(err.fileno(), 1024, 0))
+
     def test_full_consumer_pipe(self):
         # The command fits in the internal pipe. The consumer waits before reading.
         with self.shell("head -c 8192 /dev/zero", stdout=sp.PIPE, stderr=sp.PIPE, pipesize=4096) as p:
             try:
-                self.assertEqual(p.wait(5), 0)
+                self.assertEqual(p.wait(5), 125)
             finally:
                 out, err = p.communicate(timeout=5)
             self.assertEqual((out, err), (bytes(4096), b""))

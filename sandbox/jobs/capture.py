@@ -4,11 +4,13 @@ import ctypes
 import fcntl
 import hashlib
 import os
+import queue
 import re
 import select
 import sqlite3
 import sys
 import termios
+import threading
 import time
 
 # Each job retains the most recent 128 KiB / 256 chunks. Never persist argv or env.
@@ -111,13 +113,72 @@ def forward(chunk):
     return 0
 
 
-def batches():
+def log(messages):
+    db = None
+    dropped = 0
+    last_try = 0
+    stream = sys.argv[1]
+    utf8 = codecs.getincrementaldecoder("utf-8")(errors="replace")
+    while True:
+        chunk, final, incomplete, flushed = messages.get()
+        dropped += incomplete
+        try:
+            if db is None and (final or time.monotonic() - last_try > 0.5):
+                last_try = time.monotonic()
+                job = identity()
+                db = connect(os.environ["T3_JOB_DB"])
+            # A terminal glyph may cross two writes or two browser polls.
+            # Only the stored copy is decoded. The forwarded file descriptors stay byte-exact.
+            body = utf8.decode(chunk, final=final).encode()
+            if db is not None:
+                append(db, job, stream, body, dropped)
+                dropped = 0
+            else:
+                dropped += len(chunk)
+        except (OSError, sqlite3.Error, ValueError, KeyError, TypeError):
+            # A full, busy or missing log database must not abort the user's command.
+            dropped += len(chunk)
+            if db is not None:
+                db.close()
+                db = None
+        if final and db is not None:
+            db.close()
+        if flushed:
+            flushed.set()
+        if final:
+            return
+
+
+def enqueue(messages, batch, dropped, final, drained):
+    # Only the pump adds batches. Prefer recent output when history falls behind.
+    if messages.full():
+        try:
+            old, _, lost, _ = messages.get_nowait()
+            dropped += len(old) + lost
+        except queue.Empty:
+            pass
+    flushed = threading.Event() if drained or final else None
+    messages.put_nowait((batch, final, dropped, flushed))
+    if flushed:
+        flushed.wait(0.4)
+
+
+def main():
+    os.umask(0o077)
+    libc = ctypes.CDLL(None)
+    libc.prctl(15, b"t3-log", 0, 0, 0)
+    # A slow SQLite writer can cost log history, never provider bytes.
+    messages = queue.Queue(maxsize=32)
+    try:
+        threading.Thread(target=log, args=(messages,), daemon=True).start()
+    except RuntimeError:
+        messages = None
     poll = select.poll()
     poll.register(0, select.POLLIN)
     poll.register(3, select.POLLIN)
     remaining = None
     forwarding = True
-    queue = bytearray()
+    batch = bytearray()
     while True:
         if remaining is None:
             events = dict(poll.poll())
@@ -129,60 +190,32 @@ def batches():
         if remaining is not None:
             remaining -= len(chunk)
         missed = forward(chunk) if forwarding and chunk else 0
-        queue.extend(chunk)
-        if chunk and not missed and remaining != 0:
-            if len(queue) < 16384 and (remaining is not None or poll.poll(20)):
-                continue
-            yield queue, False, 0
-        elif forwarding and (missed or remaining == 0):
-            # Report inherited writers via the existing Jobs truncation indicator.
-            if not missed and dict(poll.poll(0)).get(0) == select.POLLHUP:
-                yield queue, True, 0
-                return
-            yield queue, False, missed or 1
-            # A surviving writer keeps its reader for logging only.
+        batch.extend(chunk)
+        drained = remaining == 0 or bool(missed)
+        final = not chunk and remaining is None
+        dropped = 0
+        if not (drained or final) and len(batch) < 16384 and (remaining is not None or poll.poll(20)):
+            continue
+        if forwarding and (drained or final):
             os.close(1)
+            if not missed:
+                os.write(3, b"O" if sys.argv[1] == "stdout" else b"E")
+            # A surviving writer keeps its reader for logging only.
+            final = final or dict(poll.poll(0)).get(0) == select.POLLHUP
+            dropped = missed or int(not final)
+
+        if messages is not None:
+            enqueue(messages, batch, dropped, final, drained)
+        batch = bytearray()
+        if final:
+            return
+        if drained:
+            # Release the supervisor only after switching to log-only mode.
+            libc.prctl(1, 0, 0, 0, 0)  # Clear PR_SET_PDEATHSIG for background writers.
             poll.unregister(3)
             os.close(3)
             forwarding = False
             remaining = None
-        else:
-            yield queue, True, 0
-            return
-        queue.clear()
-
-
-def main():
-    os.umask(0o077)
-    ctypes.CDLL(None).prctl(15, b"t3-log", 0, 0, 0)
-    db = None
-    dropped = 0
-    last_try = 0
-    stream = sys.argv[1]
-    utf8 = codecs.getincrementaldecoder("utf-8")(errors="replace")
-    for queue, final, incomplete in batches():
-        dropped += incomplete
-        try:
-            if db is None and (final or time.monotonic() - last_try > 0.5):
-                last_try = time.monotonic()
-                job = identity()
-                db = connect(os.environ["T3_JOB_DB"])
-            # A terminal glyph may cross two writes or two browser polls.
-            # Only the stored copy is decoded. The forwarded file descriptors stay byte-exact.
-            body = utf8.decode(queue, final=final).encode()
-            if db is not None:
-                append(db, job, stream, body, dropped)
-                dropped = 0
-            else:
-                dropped += len(queue)
-        except (OSError, sqlite3.Error, ValueError, KeyError, TypeError):
-            # A full, busy or missing log database must not abort the user's command.
-            dropped += len(queue)
-            if db is not None:
-                db.close()
-                db = None
-    if db is not None:
-        db.close()
 
 
 if __name__ == "__main__":
