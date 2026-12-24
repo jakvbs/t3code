@@ -19,8 +19,11 @@ sys.path.insert(0, "/opt/t3/workspaces")
 from admission import Admission, has_room
 import catalog
 from changes import inbox, publish, current
+from history import directory
 from network import Forward, Network, listeners, socks
 from store import HOME, SCOPES, SCOPE, RUN, Store, active, identifier, run
+
+BRIDGE_UID = 0
 
 
 def peer(writer):
@@ -271,6 +274,14 @@ class Manager:
 
 async def main():
     manager = Manager()
+    # Sessions bind the directory once, even if the relay creates its socket later.
+    if not manager.store.trial:
+        with directory(RUN.parent, Path("t3-bridge"), create=True) as fd:
+            info = os.fstat(fd)
+            if info.st_uid != BRIDGE_UID or info.st_mode & 0o022:
+                raise PermissionError("Unsafe bridge directory")
+            if info.st_mode & 0o777 != 0o755:
+                os.fchmod(fd, 0o755)
     path = RUN / "control.sock"
     path.unlink(missing_ok=True)
     server = await asyncio.start_unix_server(manager.handle, path, limit=4096)

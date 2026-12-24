@@ -66,6 +66,42 @@ class Workspaces(unittest.TestCase):
         self.store.db.close()
         self.store = store.Store()
 
+    def test_bridge_at_control_socket_startup(self):
+        bridge = self.root / "t3-bridge"
+
+        class Listening(Exception):
+            pass
+
+        def start(uid=os.getuid(), error=Listening):
+            with (
+                patch.multiple(manager, Store=lambda: self.store, RUN=self.root / "run", BRIDGE_UID=uid),
+                patch.object(asyncio, "start_unix_server", side_effect=Listening),
+                self.assertRaises(error),
+            ):
+                asyncio.run(manager.main())
+
+        self.store.trial = True
+        start()
+        self.assertFalse(bridge.exists())
+        self.store.trial = False
+        start()
+        self.assertEqual(list(bridge.iterdir()), [])
+        self.assertEqual(bridge.stat().st_mode & 0o777, 0o755)
+        inode = bridge.stat().st_ino
+        lock = write(bridge, "lock")
+        start()
+        self.assertEqual(bridge.stat().st_ino, inode)
+        self.assertEqual(lock.read_text(), "lock")
+
+        start(uid=os.getuid() + 1, error=PermissionError)
+        for mode in (0o775, 0o757):
+            bridge.chmod(mode)
+            start(error=PermissionError)
+            self.assertEqual(bridge.stat().st_mode & 0o777, mode)
+        bridge.rename(self.root / "original")
+        bridge.symlink_to(self.home)
+        start(error=NotADirectoryError)
+
     def test_only_unpublished_independent_volumes_get_catalog_commits(self):
         owner, child, successor = "a" * 32, "b" * 32, "c" * 32
         request = dict(op="prepare", owner=owner)
