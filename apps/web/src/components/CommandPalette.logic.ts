@@ -490,6 +490,7 @@ export type BuildThreadActionItemsThread = Pick<
 export function buildThreadActionItems<TThread extends BuildThreadActionItemsThread>(
   input: {
     threads: ReadonlyArray<TThread>;
+    includeSideChats?: boolean;
     activeThread?: Pick<Thread, "environmentId" | "id">;
     projectByKey: ReadonlyMap<string, Pick<Project, "title"> & { readonly isScratch?: boolean }>;
     icon: ReactNode;
@@ -503,7 +504,9 @@ export function buildThreadActionItems<TThread extends BuildThreadActionItemsThr
   resolve: MessageResolver = mSource,
 ): CommandPaletteActionItem[] {
   // Callers order these: recents by last use, search results by rank.
-  const visibleThreads = filterSearchableThreads(input.threads);
+  const visibleThreads = filterSearchableThreads(input.threads, {
+    includeSideChats: input.includeSideChats === true,
+  });
 
   return visibleThreads.map((thread) => {
     const project = input.projectByKey.get(`${thread.environmentId}:${thread.projectId}`);

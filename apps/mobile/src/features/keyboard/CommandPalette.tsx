@@ -334,6 +334,7 @@ export function CommandPalette(props: {
       ),
     [search.matches],
   );
+  const includeSideChats = query.trim().length > 0 && !query.startsWith(">");
   const items = useMemo(() => {
     const actions: CommandPaletteItem[] = [
       {
@@ -568,7 +569,9 @@ export function CommandPalette(props: {
             }),
         };
       });
-    const threadItems: CommandPaletteItem[] = filterSearchableThreads(threads).map((thread) => {
+    const threadItems: CommandPaletteItem[] = filterSearchableThreads(threads, {
+      includeSideChats,
+    }).map((thread) => {
       const project = projectByKey.get(scopedProjectKey(thread.environmentId, thread.projectId));
       const environment =
         savedConnectionsById[thread.environmentId]?.environmentLabel ?? thread.environmentId;
@@ -624,6 +627,7 @@ export function CommandPalette(props: {
     selectDetail,
     startTriage,
     threads,
+    includeSideChats,
     triageEnvironmentId,
     gt,
   ]);

@@ -19,6 +19,32 @@ function shell(id: string, snoozedUntil: string | null): EnvironmentThreadShell 
 }
 
 describe("partitionThreadList", () => {
+  it("keeps scoped side chats available only for search", () => {
+    const parent = shell("parent", null);
+    const side = {
+      ...shell("Rozpoznanie obsługiwanego wzorca", null),
+      lineage: {
+        parentThreadId: parent.id,
+        rootThreadId: parent.id,
+        relationshipToParent: "fork" as const,
+        sideChat: true,
+      },
+    };
+    const partition = partitionThreadList({
+      threads: [
+        parent,
+        side,
+        { ...side, projectId: ProjectId.make("other") },
+        { ...side, archivedAt: "2026-04-10T12:00:00.000Z" },
+      ],
+      scopedProjectKeys: new Set(["env-a:project-a"]),
+      now: "2026-04-10T12:00:00.000Z",
+    });
+    expect(partition.visibleThreads).toEqual([parent]);
+    expect(partition.activeThreads).toEqual([parent]);
+    expect(partition.searchableThreads).toEqual([parent, side]);
+  });
+
   it("orders snoozed threads by wake time, missing or invalid wakes first, ties in input order", () => {
     const partition = partitionThreadList({
       threads: [
