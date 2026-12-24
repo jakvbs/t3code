@@ -97,7 +97,7 @@ def filesystem(owner, scope, workspace, trial):
     for name in ("ld.so.cache", "ld.so.conf", "ld.so.conf.d", "nsswitch.conf", "passwd",
                  "group", "services", "protocols", "hosts", "os-release", "localtime",
                  "ssl/certs", "ssl/openssl.cnf", "ca-certificates", "fonts", "alternatives",
-                 "terminfo", "gitconfig", "python3", "inputrc", "bash.bashrc", "mime.types",
+                 "terminfo", "gitconfig", "python3", "inputrc", "bash.bashrc", "zsh", "mime.types",
                  "login.defs", "profile", "profile.d", "postgresql-common", "environment"):
         src = Path("/etc") / name
         if src.exists():
@@ -130,8 +130,8 @@ def filesystem(owner, scope, workspace, trial):
     bind(RUN / owner / "shm", "/dev/shm", write=True)
     bind(RUN / owner / "runtime", "/run/user/1000", write=True)
     bind(RUN / owner / "session", "/run/t3-session")
-    if Path("/run/t3-catalog").is_dir():
-        bind("/run/t3-catalog")
+    if not trial and Path("/run/t3-dev").is_dir():
+        bind("/run/t3-dev")
     if Path("/run/t3-bridge").is_dir():
         bind("/run/t3-bridge")
     bind(STORAGE / "output" / owner, "/run/t3-output", write=True)

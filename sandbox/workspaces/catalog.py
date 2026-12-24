@@ -1,25 +1,61 @@
-"""Repository discovery is read-only. Copies are imported into one private workspace, never into another checkout."""
+"""Discover checkouts on the Linux workstation and import a private copy once."""
 import asyncio
 import ctypes
-import json
 import os
 from pathlib import Path
 import re
 import secrets
 import shutil
-import socket
-import struct
+import stat
 import subprocess as sp
 import sys
-import tarfile
 import weakref
 
-HOME = Path("/Users/jakub")
-ROOT = Path("/var/lib/t3-workspaces")
-CATALOG = Path("/run/t3-catalog")
-BRIDGE = Path("/run/t3-catalog.sock")
-IMPORTS = ROOT / "imports"
-NAMES = CATALOG / "names.json"
+REPOS = Path("/Users/jakub/.repos")
+IMPORTS = Path("/var/lib/t3-workspaces/imports")
+AS_USER = ("setpriv", "--no-new-privs", "--reuid=1000", "--regid=1000", "--clear-groups")
+EXCLUDE = (
+    ".DS_Store",
+    "node_modules",
+    ".pnpm-store",
+    ".venv",
+    "__pycache__",
+    ".turbo",
+    ".env",
+    ".env.*",
+    ".envrc",
+    ".direnv",
+    ".ssh",
+    ".gnupg",
+    ".aws",
+    ".kube",
+    ".netrc",
+    ".npmrc",
+    ".pypirc",
+    ".docker",
+    "*.pem",
+    "*.key",
+    "*.p12",
+    "*.pfx",
+    "*.keystore",
+    "id_rsa",
+    "id_ed25519",
+    "credentials.json",
+    "secrets.json",
+    "*.tfstate*",
+    "*.sock",
+    ".git/config",
+    ".git/config.worktree",
+    ".git/credentials",
+    ".git/objects/info/alternates",
+    ".git/hooks",
+    ".git/logs",
+    ".git/worktrees",
+    ".git/modules",
+    ".git/FETCH_HEAD",
+    ".git/*.lock",
+    ".git/fsmonitor--daemon.ipc",
+)
 
 
 def valid(name):
@@ -27,96 +63,45 @@ def valid(name):
             re.fullmatch(r"[a-zA-Z0-9._][a-zA-Z0-9._-]{0,199}", name))
 
 
-def receive(key, name, origin):
-    if os.getuid() != 1000 or not re.fullmatch("[a-f0-9]{32}", key) or not valid(name):
-        raise ValueError("Invalid import")
-    base = IMPORTS / key
-    with tarfile.open(fileobj=sys.stdin.buffer, mode="r|") as archive:
-        for member in archive:
-            parts = Path(member.name).parts
-            if (not parts or parts[0] != name or ".." in parts or
-                    not (member.isdir() or member.isfile() or member.issym() or member.islnk())):
-                raise ValueError("Invalid entry")
-            if member.issym() or member.islnk():
-                target = Path(member.linkname)
-                if target.is_absolute():
-                    continue
-                dest = base / (Path(member.name).parent if member.issym() else "") / target
-                if not dest.resolve().is_relative_to(base / name):
-                    continue
-            archive.extract(member, base, filter="data")
-    git = base / name / ".git"
-    if (base / name).is_symlink() or git.is_symlink() or not (git / "HEAD").is_file():
-        raise ValueError("Only ordinary repositories can be imported")
-    config = "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n"
-    if re.fullmatch(r"https://github\.com/[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+", origin):
-        config += f'[remote "origin"]\n\turl = {origin}\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n'
-    with (git / "config").open("x") as f:
-        f.write(config)
+def checkout(path):
+    try:
+        return (stat.S_ISDIR(path.lstat().st_mode) and
+                stat.S_ISDIR((path / ".git").lstat().st_mode) and
+                stat.S_ISREG((path / ".git/HEAD").lstat().st_mode))
+    except OSError:
+        return False
 
 
-def publish(names):
-    ordered = sorted({s for s in names if valid(s)})
-    tmp = CATALOG / ".next"
-    tmp.write_text(json.dumps(ordered))
-    tmp.chmod(0o644)
-    tmp.replace(NAMES)
-    # The existing T3 project picker needs a directory to open. Never touch an
-    # existing checkout. Test profiles do not alter the production project list.
-    if (ROOT / "current").read_text().strip() != "check":
-        sp.run(["setpriv", "--reuid=1000", "--regid=1000", "--clear-groups",
-                "/usr/bin/python3", "-I", __file__, "folders"], check=True, timeout=5)
+def repositories():
+    if REPOS.is_symlink() or not REPOS.is_dir():
+        return []
+    return sorted(p.name for p in REPOS.iterdir() if valid(p.name) and checkout(p))
 
 
-def folders():
-    if os.getuid() != 1000:
-        raise PermissionError()
-    path = HOME / ".repos"
-    if not path.is_dir() or path.is_symlink():
-        raise PermissionError()
-    for name in json.loads(NAMES.read_text()):
-        if valid(name):
-            try:
-                (path / name).mkdir(mode=0o700)
-            except FileExistsError:
-                pass
-
-
-async def serve(emit, waiting):
-    CATALOG.mkdir(mode=0o755, exist_ok=True)
-    IMPORTS.mkdir(mode=0o711, exist_ok=True)
-    BRIDGE.unlink(missing_ok=True)
-
-    async def request(reader, writer):
-        key = secrets.token_hex(16)
-        try:
-            _, uid, _ = struct.unpack("3i", writer.get_extra_info("socket").getsockopt(
-                socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
-            query = json.loads(await asyncio.wait_for(reader.readline(), 2))
-            name = query["name"]
-            if uid != 0 or not valid(name) or name not in json.loads(NAMES.read_text()):
-                raise PermissionError("Unknown repository")
-            if len(waiting) >= 2:
-                raise RuntimeError("The bridge is busy")
-            stage = IMPORTS / key
-            stage.mkdir(mode=0o700)
-            os.chown(stage, 1000, 1000)
-            future = waiting[key] = asyncio.get_running_loop().create_future()
-            emit({"type": "snapshot", "id": key, "name": name})
-            if not await asyncio.wait_for(future, 120):
-                raise ValueError("Repository transfer failed")
-            writer.write(key.encode() + b"\n")
-            await writer.drain()
-            await asyncio.wait_for(reader.read(1), 120)
-        except (OSError, ValueError, KeyError, RuntimeError, TypeError):
-            pass
-        finally:
-            if waiting.pop(key, None) is not None:
-                shutil.rmtree(IMPORTS / key, ignore_errors=True)
-            writer.close()
-    listener = await asyncio.start_unix_server(request, BRIDGE, limit=1024)
-    BRIDGE.chmod(0o600)
-    return listener
+def snapshot(name, destination):
+    # Runs as the workstation user, outside every session. Never execute hooks
+    # or transfer local Git settings, host paths or authentication material.
+    if not valid(name) or REPOS.is_symlink() or not checkout(REPOS / name):
+        raise ValueError("Unknown Linux repository")
+    source = REPOS / name
+    config = source / ".git/config"
+    safe = "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n"
+    if not config.is_symlink() and config.is_file() and config.stat().st_size <= 1024 * 1024:
+        origin = sp.run(["/usr/bin/git", "config", "--no-includes", "--file", config,
+                         "--get", "remote.origin.url"], capture_output=True, timeout=5)
+        url = origin.stdout.decode(errors="replace").strip()
+        match = re.fullmatch(r"(?:https://github\.com/|git@github\.com:)([a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+)", url)
+        if origin.returncode == 0 and match:
+            safe += (f'[remote "origin"]\n\turl = https://github.com/{match[1]}\n'
+                     '\tfetch = +refs/heads/*:refs/remotes/origin/*\n')
+    destination.mkdir(mode=0o700)
+    sp.run(["/usr/bin/rsync", "-rltp", "--safe-links", "--chmod=Du+rwx",
+            *("--exclude=" + pattern for pattern in EXCLUDE), "--",
+            str(source) + "/", destination], check=True, timeout=115)
+    if not checkout(destination):
+        raise ValueError("Incomplete Linux checkout")
+    with (destination / ".git/config").open("x") as f:
+        f.write(safe)
 
 
 _locks = weakref.WeakValueDictionary()
@@ -149,17 +134,21 @@ async def import_once(home, name):
 
 
 async def transfer(fd, name):
-    reader, writer = await asyncio.open_unix_connection(BRIDGE)
+    if name not in repositories():
+        raise ValueError("Unknown Linux repository")
+    IMPORTS.mkdir(mode=0o711, exist_ok=True)
+    key = secrets.token_hex(16)
+    private = IMPORTS / key
+    private.mkdir(mode=0o700)
     try:
-        writer.write(json.dumps({"name": name}).encode() + b"\n")
-        await writer.drain()
-        key = (await asyncio.wait_for(reader.readline(), 125)).decode().strip()
-        if not re.fullmatch("[a-f0-9]{32}", key):
-            raise ValueError("Could not import repository")
+        os.chown(private, 1000, 1000)
+        process = await asyncio.create_subprocess_exec(
+            *AS_USER, "/usr/bin/python3", "-I", "-B", __file__, key, name)
+        if await process.wait():
+            raise RuntimeError("Cannot read Linux checkout")
         stage = ".t3-import-" + key
         process = await asyncio.create_subprocess_exec(
-            "setpriv", "--no-new-privs", "--reuid=1000", "--regid=1000", "--clear-groups",
-            "/usr/bin/cp", "-a", "--reflink=auto", "--", IMPORTS / key / name, stage,
+            *AS_USER, "/usr/bin/cp", "-aT", "--reflink=auto", "--", private / name, stage,
             cwd=f"/proc/self/fd/{fd}", pass_fds=(fd,))
         if await process.wait():
             raise RuntimeError("Cannot create private copy")
@@ -170,11 +159,11 @@ async def transfer(fd, name):
             raise FileExistsError("Local path changed during import. Kept private staging directory " + stage)
         return {"name": name, "created": True}
     finally:
-        writer.close()
+        shutil.rmtree(private)
 
 
 if __name__ == "__main__":
-    if sys.argv[1] == "folders":
-        folders()
-    else:
-        receive(*sys.argv[2:])
+    key, name = sys.argv[1:]
+    if os.getuid() != 1000 or not re.fullmatch("[a-f0-9]{32}", key) or not valid(name):
+        raise ValueError("Invalid Linux import")
+    snapshot(name, IMPORTS / key / name)

@@ -31,7 +31,7 @@ export function hostPrompt(threadId: string, text: string) {
   return [
     text + "\n",
     accessNote(enabled.has(threadId)),
-    "Your Linux files, ports, services and /tmp are private. t3-env repos lists Mac checkouts even when OFF. t3-env open NAME imports a filtered private copy. Changes stay private. Use t3-env start for Postgres and Redis, t3-env test -- COMMAND for offline verification, and t3-env --help for sharing or integrating changes.",
+    "Your Linux files, ports, services and /tmp are private. t3-env repos lists Linux checkouts independently of Host access. t3-env open NAME imports a filtered private copy. Changes stay private. Use t3-env start for Postgres and Redis, t3-env test -- COMMAND for offline verification, and t3-env --help for sharing or integrating changes.",
   ].join("\n");
 }
 const Input = Schema.fromJsonString(

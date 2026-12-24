@@ -11,13 +11,11 @@ stage=${2:?use the uncommitted staging directory}
 dest=$stage/home
 [[ $(stat -c '%u:%a:%F' "$dest") == '1000:700:directory' ]]
 shopt -s nullglob
-# Include the Linux packages and the actual project checkouts. Exclude catalog
-# placeholders, test profiles, bridge keys, server database and scratch state.
-projects=(.repos/{dotfiles,legible,legible-studio-behaviors,legible-worktrees,t3code}
-          .t3-fork/worktrees skinbase-monorepo
-          .local/share/legible/*/{checkout,validation} .local/share/legible/webshare-coordinator.*)
+# Only the workstation's primary checkouts need preinstalled dependencies.
+# Other projects arrive on demand. Old overlays retain their original image.
+projects=(.repos/{dotfiles,legible,t3code} skinbase-monorepo)
 accounts=(.codex .claude .claude.json .gemini .t3-fork/userdata/providers)
-tools=(.bashrc .profile .agents .legible .gitconfig .config/{git,opencode}
+tools=(.bashrc .profile .zshenv .agents .legible .gitconfig .config/{git,opencode,zsh,starship.toml}
        .local/bin .bun .cargo .rustup .local/{share,state}/{pnpm,opencode}
        .cache/{ms-playwright,pnpm,opencode} .local/share/legible/session-search)
 copy() {
@@ -30,7 +28,7 @@ copy() {
       cp -a --reflink=always --parents -- "${files[@]}" "$dest/"
     else
       # Only a yet-unpublished copy can be refreshed. Never reflect a removal
-      # in a live workspace, the appliance's home, or the source on the Mac.
+      # in a live workspace, the workstation's home.
       rsync -aR --delete -- "${files[@]}" "$dest/"
     fi
   fi

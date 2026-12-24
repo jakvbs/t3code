@@ -3,7 +3,7 @@
   "image": "ubuntu:24.04",
   "arch": "arm64",
   "bundleSha256": "a738fa21f4e5f57e58d725a9583e7390744cf074706cf04ac7c2340bdfaa1a1f",
-  "resources": { "cores": 12, "memoryMiB": 81920, "diskGiB": 500 },
+  "resources": { "cores": 12, "memoryMiB": 81920, "diskGiB": 1024 },
   "runtime": {
     "node": "26.15.1",
     "bun": "1.5.0",

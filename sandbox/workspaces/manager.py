@@ -15,7 +15,7 @@ import traceback
 
 sys.path.insert(0, "/opt/t3/workspaces")
 from admission import Admission, has_room
-from catalog import bring
+from catalog import bring, repositories
 from changes import inbox, publish, current
 from network import Forward, Network, listeners, socks
 from store import HOME, SCOPES, SCOPE, RUN, Store, active, identifier, run
@@ -62,6 +62,8 @@ class Manager:
 
     async def share(self, owner, req):
         action = req["action"]
+        if action == "repos":
+            return {"names": repositories()}
         if action == "publish":
             return publish(self.store, owner, req)
         if action == "review":

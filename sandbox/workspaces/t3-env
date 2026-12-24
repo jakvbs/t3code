@@ -24,7 +24,7 @@ def request(**payload):
         control.settimeout(250)
         control.connect(str(RUN / "share.sock"))
         control.sendall(json.dumps(payload).encode() + b"\n")
-        reply = json.loads(control.makefile("rb").readline(4096))
+        reply = json.loads(control.makefile("rb").readline(1024 * 1024))
     if "error" in reply:
         raise SystemExit(reply["error"])
     return reply
@@ -233,8 +233,9 @@ def test_command(command, online=False):
         return command
     # A nested user namespace grants just enough privilege to enable
     # loopback in an empty network namespace. The test receives no caps.
-    return ["/usr/bin/unshare", "--user", "--map-current-user", "--net", "--keep-caps",
+    return ["/usr/bin/unshare", "--user", "--map-current-user", "--net", "--mount", "--keep-caps",
             "/bin/sh", "-ec",
+            'if [ -d /run/t3-dev ]; then /usr/bin/mount -t tmpfs -o size=4k,mode=000 tmpfs /run/t3-dev; fi; '
             '/usr/sbin/ip link set lo up; exec /usr/bin/setpriv --no-new-privs '
             '--bounding-set=-all --inh-caps=-all --ambient-caps=-all "$@"',
             "t3-env", *command]
@@ -282,10 +283,7 @@ def main():
         command = test_command(args.command, args.online)
         os.execvp(command[0], command)
     if args.action == "repos":
-        path = Path("/run/t3-catalog/names.json")
-        if not path.is_file():
-            raise SystemExit("Repository catalog offline")
-        print(*json.loads(path.read_text()), sep="\n")
+        print(*request(action="repos")["names"], sep="\n")
         return
     if args.action in ("share", "connect", "revoke", "open"):
         print(json.dumps(request(**vars(args))))

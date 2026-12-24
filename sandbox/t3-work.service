@@ -13,6 +13,7 @@ Environment=T3CODE_TELEMETRY_ENABLED=false
 Environment=T3CODE_AUTO_BOOTSTRAP_PROJECT_FROM_CWD=false
 Environment=T3CODE_OUTER_SANDBOX=%n
 Environment=T3CODE_JOB_RUNTIME=/opt/t3/jobs
+Environment=T3CODE_TERMINAL_SHELL=/usr/bin/zsh
 Environment=PATH=%h/.local/bin:%h/.cargo/bin:/usr/local/bin:/usr/bin:/bin
 Environment=LEGIBLE_DATA_DIR=%h/.local/share/legible
 Environment=DO_NOT_TRACK=1

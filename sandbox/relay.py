@@ -10,9 +10,6 @@ import struct
 import sys
 import uuid
 
-sys.path.insert(0,"/opt/t3/workspaces")
-import catalog
-
 BASE = Path("/run/t3-bridge")
 SERVICE = "t3-work.service"
 MAX_LINE = 16 * 1024 * 1024
@@ -112,18 +109,10 @@ async def main():
     path.chmod(0o666)
     reader = asyncio.StreamReader(limit=MAX_LINE)
     await asyncio.get_running_loop().connect_read_pipe(lambda: asyncio.StreamReaderProtocol(reader), sys.stdin)
-    requests = {}
-    repositories = await catalog.serve(emit,requests)
-    async with server, repositories:
+    async with server:
         while line := await reader.readline():
             msg = json.loads(line)
-            if msg["type"] == "catalog":
-                catalog.publish(msg["names"])
-            elif msg["type"] == "snapshot-result":
-                future = requests.get(msg["id"])
-                if future is not None and not future.done():
-                    future.set_result(msg.get("ok") is True)
-            elif msg["type"] == "metrics":
+            if msg["type"] == "metrics":
                 tmp = BASE / "metrics"
                 tmp.write_text(json.dumps(msg["value"]))
                 tmp.chmod(0o644)

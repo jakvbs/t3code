@@ -4,6 +4,10 @@ curl
 dbus-user-session
 fd-find
 fzf
+zsh
+zsh-autosuggestions
+zsh-syntax-highlighting
+zoxide
 gh
 git
 iproute2
