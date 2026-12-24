@@ -6,6 +6,7 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
+import { decodeZstdChunks } from "../usage/usageTranscriptReader.ts";
 
 class CodexForkHistoryError extends Schema.TaggedError<CodexForkHistoryError>()(
   "CodexForkHistoryError",
@@ -43,7 +44,8 @@ async function directory(
 
 const forkDirectory = [".codex", "sessions", "t3-forks"];
 const uuid = /^[\da-f]{8}-[\da-f]{4}-7[\da-f]{3}-[\da-f]{4}-[\da-f]{12}$/;
-const rolloutName = /^rollout-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-([^_]+)(?:_([^_]+))?\.jsonl$/;
+const rolloutName =
+  /^rollout-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-([^_]+)(?:_([^_]+))?\.jsonl(?:\.zst)?$/;
 const historyBase = Schema.Struct({
   thread_id: Schema.String,
   end_byte_offset: Schema.Int,
@@ -70,17 +72,8 @@ const decodeEnd = Schema.decodeUnknownOption(
   ),
 );
 
-const decodeSettings = Schema.decodeUnknownOption(
-  Schema.fromJsonString(
-    Schema.Struct({
-      type: Schema.Literal("event_msg"),
-      ordinal: Schema.Int,
-      payload: Schema.Struct({
-        type: Schema.Literal("thread_settings_applied"),
-        thread_id: Schema.String,
-      }),
-    }),
-  ),
+const decodeBoundary = Schema.decodeUnknownOption(
+  Schema.fromJsonString(Schema.Struct({ ordinal: Schema.Int, type: Schema.String })),
 );
 
 interface Rollout {
@@ -154,20 +147,31 @@ async function readPrefix(
   );
   const stat = await file.stat();
   if (!stat.isFile() || stat.nlink !== 1) throw new Error("Expected a private Codex rollout");
-  const limit = base?.end_byte_offset ?? Math.min(budget.remaining, stat.size);
-  if (limit <= 0 || limit > budget.remaining || limit > stat.size) return;
+  const compressed = rollout.name.endsWith(".zst");
+  const limit = base?.end_byte_offset ?? budget.remaining;
+  if (
+    stat.size === 0 ||
+    limit <= 0 ||
+    limit > budget.remaining ||
+    (!compressed && base && limit > stat.size)
+  )
+    return;
   const lines: Buffer[] = [];
   let size = 0;
   let header: typeof sessionMeta.Type | undefined;
   let selected = 0;
-  for await (const line of file.readLines({ end: limit - 1 })) {
-    const bytes = Buffer.from(line + "\n");
+  // Offsets always count uncompressed JSONL. Stop at the requested byte boundary
+  // even when a Zstandard frame spans the selected and subsequent turns.
+  const stop = new Error("Reached Codex prefix boundary");
+  let valid = false;
+  const consume = (bytes: Buffer) => {
     budget.remaining -= bytes.length;
     size += bytes.length;
-    if (size > limit || !line.startsWith("{")) return;
+    if (size > limit || bytes[0] !== 0x7b) throw stop;
+    const line = bytes.toString("utf8", 0, bytes.length - 1);
     if (!header) {
       const decoded = decodeHeader(line);
-      if (decoded._tag === "None") return;
+      if (decoded._tag === "None") throw stop;
       header = decoded.value;
       const { id, session_id, history_base, forked_from_id } = header.payload;
       if (
@@ -177,33 +181,58 @@ async function readPrefix(
           (header.ordinal !== history_base.end_ordinal_exclusive ||
             (!rollout.segmentId && !forked_from_id)))
       )
-        return;
+        throw stop;
     }
     lines.push(bytes);
-    // A revert to the start of a segment can retain just its metadata and settings.
-    if (base && size === limit && lines.length === 2 && header.payload.history_base) {
-      const settings = decodeSettings(line);
-      if (
-        settings._tag === "Some" &&
-        settings.value.ordinal === base.end_ordinal_exclusive - 1 &&
-        settings.value.ordinal === header.payload.history_base.end_ordinal_exclusive + 1 &&
-        uuid.test(settings.value.payload.thread_id)
-      ) {
-        return { rollout, header, lines, selected };
+    if (line.includes("task_complete")) {
+      const end = decodeEnd(line);
+      if (end._tag === "Some" && end.value.payload.turn_id === input.lastTurnId)
+        selected = lines.length;
+    }
+    // A revert may retain a settings change or an aborted turn after the last completion.
+    if (base && size === limit) {
+      const boundary = decodeBoundary(line);
+      valid = boundary._tag === "Some" && boundary.value.ordinal === base.end_ordinal_exclusive - 1;
+      throw stop;
+    }
+    if (!base && selected) {
+      valid = true;
+      throw stop;
+    }
+  };
+  try {
+    if (compressed) {
+      const pending: Buffer[] = [];
+      let buffered = 0;
+      await decodeZstdChunks(file, stat.size, (chunk) => {
+        let start = 0;
+        while (start < chunk.length) {
+          const newline = chunk.indexOf(0x0a, start);
+          const end = newline < 0 ? chunk.length : newline + 1;
+          buffered += end - start;
+          if (size + buffered > limit) throw stop;
+          pending.push(chunk.subarray(start, end));
+          if (newline >= 0) {
+            consume(Buffer.concat(pending, buffered));
+            pending.length = 0;
+            buffered = 0;
+          }
+          start = end;
+        }
+      });
+      if (buffered) return;
+    } else {
+      for await (const line of file.readLines({ end: Math.min(limit, stat.size) - 1 })) {
+        consume(Buffer.from(line + "\n"));
       }
+      if (size !== stat.size) return;
     }
-    if (!line.includes("task_complete")) continue;
-    const end = decodeEnd(line);
-    if (end._tag === "None") continue;
-    if (end.value.payload.turn_id === input.lastTurnId) selected = lines.length;
-    if (base ? size === limit && end.value.ordinal === base.end_ordinal_exclusive - 1 : selected) {
-      return { rollout, header, lines, selected };
-    }
+    // The selected turn may have survived a revert in the inherited prefix.
+    valid = !base && !!header?.payload.history_base;
+  } catch (error) {
+    if (error !== stop) throw error;
   }
-  // The selected turn may have survived a revert in the inherited prefix.
-  if (!base && header?.payload.history_base && size === stat.size) {
-    return { rollout, header, lines, selected };
-  }
+  if (valid && header) return { rollout, header, lines, selected };
 }
 
 type Prefix = NonNullable<Awaited<ReturnType<typeof readPrefix>>>;
@@ -247,7 +276,7 @@ function privateRollouts(history: Prefix[]) {
     )
       throw new Error("Invalid Codex fork identity");
     lines[0] = Buffer.from(updated);
-    let name = rollout.name.replace(id, alias(id));
+    let name = rollout.name.replace(/\.zst$/, "").replace(id, alias(id));
     if (rollout.segmentId) name = name.replace(rollout.segmentId, alias(rollout.segmentId));
     return { name, lines };
   });

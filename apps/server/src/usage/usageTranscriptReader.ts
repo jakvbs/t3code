@@ -371,7 +371,7 @@ async function* readZstdFrame(
  * input. Each frame gets its own awaited pipeline: a composed stream raises a mid-stream decode
  * error outside the iterating loop, where nothing catches it.
  */
-async function decodeZstdChunks(
+export async function decodeZstdChunks(
   handle: NodeFSP.FileHandle,
   size: number,
   onChunk: (chunk: Buffer) => void,

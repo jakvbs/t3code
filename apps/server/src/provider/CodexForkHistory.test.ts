@@ -1,3 +1,4 @@
+import * as NodeZlib from "node:zlib";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -49,6 +50,62 @@ const fixture = Effect.gen(function* () {
 });
 
 describe.skipIf(HostProcess.Platform.defaultValue() !== "linux")("Codex workspace forks", () => {
+  it.effect.each(["thread_settings_applied", "turn_aborted"])(
+    "keeps the exact inherited boundary after %s, even in a compressed ancestor",
+    (type) =>
+      Effect.gen(function* () {
+        const { fs, input, day, source, sessions, prefix } = yield* fixture;
+        const retained =
+          prefix + row(2, "event_msg", { type, thread_id: nativeThreadId, turn_id: "interrupted" });
+        const segment = "01a2aa18-2a2c-7870-8685-797851895bc4";
+        const path = day + "/" + name(nativeThreadId + "_" + segment);
+        const reverted = (end_ordinal_exclusive: number) =>
+          row(3, "session_meta", {
+            id: nativeThreadId,
+            history_base: {
+              thread_id: nativeThreadId,
+              end_ordinal_exclusive,
+              end_byte_offset: Buffer.byteLength(retained),
+            },
+          }) + complete(4, "new");
+        const fork = () => withCodexForkHistory({ ...input, lastTurnId: "new" }, Effect.succeed);
+        yield* fs.writeFileString(path, reverted(3));
+        yield* fs.writeFileString(source, retained + complete(3, "discarded"));
+        yield* fork();
+        yield* fs.remove(source);
+        yield* fs.writeFile(
+          source + ".zst",
+          NodeZlib.zstdCompressSync(retained + complete(3, "discarded")),
+        );
+        const id = yield* fork();
+        const saved = yield* fs.readFileString(sessions + "/t3-forks/" + name(id));
+        assert.equal(saved, retained.replace(nativeThreadId, id));
+        yield* fs.writeFileString(path, reverted(4).replace('"ordinal":3', '"ordinal":4'));
+        yield* Effect.flip(fork());
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "reads a multi-frame .jsonl.zst source and publishes a plain, bounded private prefix",
+    () =>
+      Effect.gen(function* () {
+        const { fs, input, source, sessions, prefix } = yield* fixture;
+        const compressed = Buffer.concat([
+          NodeZlib.zstdCompressSync(prefix.slice(0, 29)),
+          NodeZlib.zstdCompressSync(prefix.slice(29) + complete(2, "later")),
+        ]);
+        yield* fs.remove(source);
+        yield* fs.writeFile(source + ".zst", compressed);
+        const id = yield* withCodexForkHistory(input, Effect.succeed);
+        assert.equal(
+          yield* fs.readFileString(sessions + "/t3-forks/" + name(id)),
+          prefix.replace(nativeThreadId, id),
+        );
+        yield* fs.writeFile(source + ".zst", compressed.subarray(0, -1));
+        yield* Effect.flip(withCodexForkHistory(input, Effect.succeed));
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
   it.effect.each(["sessions/t3-forks", "sessions/2026/12/24", "archived_sessions"])(
     "keeps the selected turn prefix and its paginated ancestry from %s after the fork",
     (location) =>
