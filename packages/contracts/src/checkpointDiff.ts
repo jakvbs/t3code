@@ -33,6 +33,13 @@ export const ThreadTurnRepositoryDiff = Schema.Struct({
 });
 export type ThreadTurnRepositoryDiff = typeof ThreadTurnRepositoryDiff.Type;
 
+/** A recorded repository whose patch could not be included in an otherwise readable diff. */
+export const UnavailableRepositoryDiff = Schema.Struct({
+  name: TrimmedNonEmptyString,
+  reason: Schema.Literals(["repository-missing", "baseline-missing", "checkpoint-missing"]),
+});
+export type UnavailableRepositoryDiff = typeof UnavailableRepositoryDiff.Type;
+
 export const ThreadTurnDiff = TurnCountRange.mapFields(
   Struct.assign({
     threadId: ThreadId,
@@ -40,6 +47,7 @@ export const ThreadTurnDiff = TurnCountRange.mapFields(
     diff: Schema.String,
     /** Tracked repositories that changed in the range. Absent when the thread has none. */
     repositories: Schema.optionalKey(Schema.Array(ThreadTurnRepositoryDiff)),
+    unavailableRepositories: Schema.optionalKey(Schema.Array(UnavailableRepositoryDiff)),
   }),
   { unsafePreserveChecks: true },
 );
