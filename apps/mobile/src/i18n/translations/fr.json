@@ -6903,6 +6903,7 @@
   "c13537d20c3ff6a9": ["Afficher les détails de connexion de ", ["title"]],
   "dd4665158847ac53": "Effacer la recherche de branches",
   "7428cee66ea1309a": ["Prochaine reconnexion à ", { "i": 1, "v": "v" }],
+  "d57b97cec5a3d03e": "Chargement des projets depuis l’environnement enregistré.",
   "bfa67bf6b0dd1bdf": "Changement de branche...",
   "2bc2042ad0d9099f": "Fil joint indisponible",
   "e0739762afd0b0ff": ["« ", ["title"], " » est sur une autre machine. Revenez sur sa machine ou retirez-le du brouillon."],

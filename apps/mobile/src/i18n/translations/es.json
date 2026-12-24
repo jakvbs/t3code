@@ -6875,6 +6875,7 @@
   "c13537d20c3ff6a9": ["Mostrar los detalles de conexión de ", ["title"]],
   "dd4665158847ac53": "Borrar búsqueda de ramas",
   "7428cee66ea1309a": ["Próxima reconexión a las ", { "i": 1, "v": "v" }],
+  "d57b97cec5a3d03e": "Cargando proyectos del entorno guardado.",
   "bfa67bf6b0dd1bdf": "Cambiando de rama...",
   "2bc2042ad0d9099f": "Hilo adjunto no disponible",
   "e0739762afd0b0ff": ["\"", ["title"], "\" está en otra máquina. Vuelve a su máquina o quítalo del borrador."],

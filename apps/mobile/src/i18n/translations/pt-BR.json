@@ -6839,6 +6839,7 @@
   "c13537d20c3ff6a9": ["Mostrar detalhes da conexão de ", ["title"]],
   "dd4665158847ac53": "Limpar pesquisa de branches",
   "7428cee66ea1309a": ["Próxima reconexão às ", { "i": 1, "v": "v" }],
+  "d57b97cec5a3d03e": "Carregando projetos do ambiente salvo.",
   "bfa67bf6b0dd1bdf": "Trocando de branch...",
   "2bc2042ad0d9099f": "Thread anexada indisponível",
   "e0739762afd0b0ff": ["\"", ["title"], "\" está em outra máquina. Volte para a máquina dela ou remova-a do rascunho."],

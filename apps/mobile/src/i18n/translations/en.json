@@ -6393,6 +6393,7 @@
   "c13537d20c3ff6a9": ["Show connection details for ", ["title"]],
   "dd4665158847ac53": "Clear branch search",
   "7428cee66ea1309a": ["Next reconnect at ", { "i": 1, "v": "v" }],
+  "d57b97cec5a3d03e": "Loading projects from the saved environment.",
   "bfa67bf6b0dd1bdf": "Switching branch...",
   "2bc2042ad0d9099f": "Attached thread unavailable",
   "e0739762afd0b0ff": ["\"", ["title"], "\" is on another machine. Switch back to its machine or remove it from the draft."],

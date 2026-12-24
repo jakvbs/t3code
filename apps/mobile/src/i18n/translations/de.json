@@ -7029,6 +7029,7 @@
   "c13537d20c3ff6a9": ["Verbindungsdetails für ", ["title"], " anzeigen"],
   "dd4665158847ac53": "Branch-Suche leeren",
   "7428cee66ea1309a": ["Nächster Verbindungsversuch um ", { "i": 1, "v": "v" }],
+  "d57b97cec5a3d03e": "Projekte werden aus der gespeicherten Umgebung geladen.",
   "bfa67bf6b0dd1bdf": "Branch wird gewechselt...",
   "2bc2042ad0d9099f": "Angehängter Thread nicht verfügbar",
   "e0739762afd0b0ff": ["„", ["title"], "“ ist auf einem anderen Rechner. Wechsle zurück zu seinem Rechner oder entferne ihn aus dem Entwurf."],
