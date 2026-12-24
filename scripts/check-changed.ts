@@ -550,7 +550,7 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
       file.startsWith("sandbox/") ||
       file.startsWith("apps/server/src/checkpointing/") ||
       file.startsWith("apps/server/src/orchestration-v2/Checkpoint") ||
-      /^apps\/server\/src\/process\/(agentScope|hostBridge|outerSandbox|sessionWorkspace)\./.test(
+      /^apps\/server\/src\/process\/(agentScope|hostBridge|outerSandbox|sessionWorkspace|workspaceControl)\./.test(
         file,
       ),
   );

@@ -5,6 +5,7 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import { expect } from "vite-plus/test";
 import { afterAll, assert, describe, it } from "@effect/vitest";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -14,6 +15,7 @@ import {
   changedInputCategories,
   compactStepOutput,
   runSteps,
+  splitTests,
   type InputCategoryDigests,
   type Step,
 } from "./check-changed.ts";
@@ -265,6 +267,25 @@ function launcherFixture() {
     },
   };
 }
+
+it.effect("routes sandbox tests once and includes the manager client in the local gate", () =>
+  Effect.gen(function* () {
+    const file = "sandbox/test/connection.test.mjs";
+    for (const platform of ["linux", "darwin", "win32"] as const) {
+      const path = platform === "win32" ? file.replaceAll("/", "\\") : file;
+      expect(splitTests([path, path], platform)).toEqual({ vitestTests: [], nodeTests: [] });
+    }
+    using project = launcherFixture();
+    project.write("apps/server/src/process/workspaceControl.ts", "export const test = true;\n");
+    const result = project.run();
+    expect(result.status, result.stdout + result.stderr).toBe(0);
+    const commands = project.calls().map(({ args }) => args);
+    expect(commands.filter((args) => args.includes("sandbox/test/run.sh"))).toHaveLength(
+      ["linux", "darwin"].includes(yield* HostProcess.Platform) ? 1 : 0,
+    );
+    expect(commands.flat()).toContain("apps/server/src/checkpointing/CheckpointDiffQuery.test.ts");
+  }),
+);
 
 it("invalidates cached checks for same-size tracked binary edits", () => {
   using project = launcherFixture();
