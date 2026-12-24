@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import secrets
 import sqlite3
+import stat
 import subprocess as sp
 import time
 
@@ -17,6 +18,13 @@ SCOPES = Path("/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/app.s
 SCOPE = re.compile(r"app-t3code-agents-[a-f0-9]{12}\.slice/"
                    r"t3code-([a-zA-Z0-9_-]+)-owner([a-f0-9]{32})-[a-f0-9]{8}\.scope")
 USER = ["setpriv", "--no-new-privs", "--reuid=1000", "--regid=1000", "--clear-groups"]
+
+PRIVATE_PATHS = {Path(name) for name in (
+    ".codex", ".claude", ".claude.json", ".gemini", ".ssh", ".gnupg", ".test-claude", ".test-codex",
+    ".pi", ".bb/pi-bridge-sessions", ".t3/dev/providers", ".t3/userdata/providers",
+    ".t3-fork/userdata", ".local/share/legible/session-search",
+)}
+PRIVATE_PARENTS = {parent for path in PRIVATE_PATHS for parent in path.parents}
 
 
 def run(*args, **kwargs):
@@ -67,27 +75,48 @@ def freeze(parent):
                 pass
 
 
+def clone_entries(source, folder):
+    # Only descend through real directories on the way to an exclusion.
+    for entry in folder.iterdir():
+        path = entry.relative_to(source)
+        if path in PRIVATE_PATHS:
+            continue
+        if path not in PRIVATE_PARENTS:
+            yield path
+        elif stat.S_ISDIR(entry.lstat().st_mode):
+            yield from clone_entries(source, entry)
+
+
 def clone(parent, source, target):
-    # Copy only the overlay delta, including whiteouts and directory xattrs.
-    # A provider's OAuth state, transcript and per-thread configuration never descend.
+    # Copy whole unfiltered subtrees so cp preserves overlay whiteouts and xattrs.
     with freeze(parent):
-        entries = [item for item in source.iterdir()
-                   if item.name not in (".codex", ".claude", ".claude.json", ".gemini",
-                                        ".ssh", ".gnupg", ".test-claude", ".test-codex")]
+        entries = list(clone_entries(source, source))
         if entries:
-            run("cp", "-a", "--reflink=always", "--", *entries, target)
-        providers = target / ".t3-fork/userdata"
-        # Exclude this entire branch without dereferencing any user symlinks.
-        if (target / ".t3-fork").is_dir() and not (target / ".t3-fork").is_symlink():
-            if providers.is_symlink() or providers.exists():
-                providers.rename(target.parent / "discarded-provider-state")
+            run("cp", "-a", "--reflink=always", "--parents", "--", *entries, target, cwd=source)
+
+
+def template_name(value):
+    if not isinstance(value, str) or not re.fullmatch("[a-zA-Z0-9_-]{1,80}", value):
+        raise ValueError("Invalid template")
+    return value
+
+
+def history_layer(image):
+    history = ROOT / "history"
+    home = history / template_name(image) / "home"
+    for path in (history, home.parent, home):
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            return home, None
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o022:
+            raise PermissionError("Unsafe workspace history layer")
+    return home, f"{info.st_ino}:{info.st_ctime_ns}"
 
 
 class Store:
     def __init__(self):
-        self.image = (ROOT / "current").read_text().strip()
-        if not re.fullmatch("[a-zA-Z0-9_-]{1,80}", self.image):
-            raise ValueError("Invalid template")
+        self.image = template_name((ROOT / "current").read_text().strip())
         self.trial = self.image == "check"
         self.db = sqlite3.connect(ROOT / "workspaces.db")
         self.db.row_factory = sqlite3.Row
@@ -95,6 +124,7 @@ class Store:
         CREATE TABLE IF NOT EXISTS workspaces(
             id TEXT PRIMARY KEY, image TEXT NOT NULL, owner TEXT UNIQUE NOT NULL,
             parent TEXT, created INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS history_layers(workspace TEXT PRIMARY KEY, version TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS retired(owner TEXT PRIMARY KEY, successor TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS revisions(owner TEXT PRIMARY KEY, revision TEXT NOT NULL);
         """)
@@ -150,6 +180,7 @@ class Store:
             return self.mount(self.get(owner))
         inherited = self.get(parent) if parent else None
         image = inherited["image"] if inherited else self.image
+        _, version = history_layer(image)
         key = secrets.token_hex(16)
         base = ROOT / "work" / key
         base.mkdir(mode=0o711)
@@ -158,18 +189,29 @@ class Store:
         (base / "overlay").mkdir(mode=0o700)
         (base / "home").mkdir(mode=0o700)
         if inherited:
-            clone(parent, ROOT / "work" / inherited["id"] / "upper", base / "upper")
+            clone(parent, ROOT / "work" / identifier(inherited["id"]) / "upper", base / "upper")
         with self.db:
             self.db.execute("INSERT INTO workspaces VALUES(?,?,?,?,?)",
                             (key, image, owner, parent, int(time.time())))
+            if version is not None:
+                self.db.execute("INSERT INTO history_layers VALUES(?, ?)", (key, version))
         return self.mount(self.get(owner))
 
     def mount(self, row):
         if (row["image"] == "check") != self.trial:
             raise PermissionError("Template profile mismatch")
-        base = ROOT / "work" / row["id"]
-        lower = ROOT / "images" / row["image"] / "home"
+        base = ROOT / "work" / identifier(row["id"])
         if not os.path.ismount(base / "home"):
+            image = template_name(row["image"])
+            lower = ROOT / "images" / image / "home"
+            # The lower stack belongs to the volume, including after an owner transfer.
+            pinned = self.db.execute("SELECT version FROM history_layers WHERE workspace=?",
+                                     (row["id"],)).fetchone()
+            if pinned:
+                history, version = history_layer(image)
+                if version != pinned[0]:
+                    raise ValueError("Missing or changed workspace history layer")
+                lower = f"{history}:{lower}"
             run("mount", "-t", "overlay", "overlay", "-o",
                 f"lowerdir={lower},upperdir={base}/upper,workdir={base}/overlay,"
                 "userxattr,nodev,nosuid", base / "home")
