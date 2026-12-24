@@ -558,6 +558,8 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
     tests.add("apps/server/src/process/agentScope.test.ts");
     tests.add("apps/server/src/checkpointing/CheckpointDiffQuery.test.ts");
     tests.add("apps/server/src/checkpointing/CheckpointStore.test.ts");
+    tests.add("apps/server/src/orchestration-v2/Adapters/CodexAdapter.test.ts");
+    tests.add("apps/server/src/vcs/GitVcsDriverCore.test.ts");
   }
   for (const test of docReaderTests(files)) tests.add(test);
   // It reads files other than the ones beside it, so no changed file selects it.

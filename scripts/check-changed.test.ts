@@ -283,7 +283,15 @@ it.effect("routes sandbox tests once and includes the manager client in the loca
     expect(commands.filter((args) => args.includes("sandbox/test/run.sh"))).toHaveLength(
       ["linux", "darwin"].includes(yield* HostProcess.Platform) ? 1 : 0,
     );
-    expect(commands.flat()).toContain("apps/server/src/checkpointing/CheckpointDiffQuery.test.ts");
+    expect(commands.flat()).toEqual(
+      expect.arrayContaining([
+        "apps/server/src/process/agentScope.test.ts",
+        "apps/server/src/checkpointing/CheckpointDiffQuery.test.ts",
+        "apps/server/src/checkpointing/CheckpointStore.test.ts",
+        "apps/server/src/orchestration-v2/Adapters/CodexAdapter.test.ts",
+        "apps/server/src/vcs/GitVcsDriverCore.test.ts",
+      ]),
+    );
   }),
 );
 
