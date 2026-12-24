@@ -29,8 +29,8 @@ function setup(t) {
     relays: [],
     jobs: [],
   };
-  function orb(args) {
-    if (args[0] === "info" && args[3] === machineId) return host.info();
+  function orb(args, timeout) {
+    if (args[0] === "info" && args[3] === machineId) return host.info(timeout);
     if (args.join(" ") === "config get machine.t3-work.mounts") return host.mounts;
     throw new Error("Unexpected OrbStack command");
   }
@@ -111,6 +111,32 @@ NodeTest.test(
     NodeAssert.equal((await access("other")).value.enabled, false);
   },
 );
+
+NodeTest.test("one slow orb info gets a retry within the trust check budget", async (t) => {
+  const bridge = setup(t);
+  const { host, access, refresh } = bridge;
+  const timeout = async () => {
+    throw Object.assign(new Error("orb info timed out"), { killed: true, signal: "SIGKILL" });
+  };
+  await refresh();
+  const { relay, receive } = host.relays[0];
+  receive({ type: "ready" });
+  await grant(bridge);
+  receive(command);
+  host.info.mock.mockImplementationOnce(timeout);
+  await refresh();
+  NodeAssert.equal((await access("thread")).value?.enabled, true);
+  NodeAssert.equal(host.jobs[0].kill.mock.callCount(), 0);
+  NodeAssert.equal(host.info.mock.callCount(), 3);
+  const attempts = host.info.mock.calls.slice(1);
+  NodeAssert.ok(attempts.reduce((sum, call) => sum + call.arguments[0], 0) <= 4000);
+  host.info.mock.mockImplementation(timeout);
+  await refresh();
+  NodeAssert.equal(host.info.mock.callCount(), 5);
+  NodeAssert.equal((await access("thread")).code, 503);
+  NodeAssert.equal(host.jobs[0].kill.mock.callCount(), 1);
+  NodeAssert.equal(relay.kill.mock.callCount(), 1);
+});
 
 NodeTest.test(
   "identity, isolation and mounts gate both initial attachment and continued access",

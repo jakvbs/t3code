@@ -19,7 +19,8 @@ process.title = "T3 Host Bridge " + machine;
 const exec = NodeUtil.promisify(NodeChildProcess.execFile);
 const run = async (bin, args, timeout = 4000) =>
   (await exec(bin, args, { encoding: "utf8", timeout, killSignal: "SIGKILL" })).stdout;
-const inspect = () => inspectMachine((args) => run(orb, args), machine, machineId);
+const inspect = () =>
+  inspectMachine((args, timeout) => run(orb, args, timeout), machine, machineId);
 
 const cpu = () =>
   NodeOS.cpus().reduce(

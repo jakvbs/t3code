@@ -4,14 +4,24 @@ import * as NodeReadline from "node:readline";
 import { SessionGrants } from "./grants.mjs";
 
 export async function inspectMachine(orb, machine, machineId) {
-  const obj = JSON.parse(await orb(["info", "-f", "json", machineId]));
+  // Split each four-second probe budget. Only timeouts get a second
+  // attempt. A returned record or mount list must pass validation immediately.
+  async function probe(args) {
+    try {
+      return await orb(args, 2000);
+    } catch (error) {
+      if (!error?.killed || error.signal !== "SIGKILL") throw error;
+      return orb(args, 2000);
+    }
+  }
+  const obj = JSON.parse(await probe(["info", "-f", "json", machineId]));
   const { config, state, name, id } = obj.record;
   NodeAssert.equal(name, machine);
   NodeAssert.equal(id, machineId);
   NodeAssert.equal(config.isolated, true);
   NodeAssert.equal(config.isolate_network, true);
   NodeAssert.equal(config.forward_ssh_agent, false);
-  NodeAssert.equal((await orb(["config", "get", "machine." + machine + ".mounts"])).trim(), "");
+  NodeAssert.equal((await probe(["config", "get", "machine." + machine + ".mounts"])).trim(), "");
   return state === "running" ? obj : null;
 }
 
