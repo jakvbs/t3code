@@ -648,7 +648,9 @@ export const checkMigrations = Effect.fn("checkMigrations")(function* (throughId
   const tables = yield* sql`
     SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'effect_sql_migrations'
   `;
-  if (tables.length === 0) return { latest: 0, preview: false, sideChatUpgrade: false };
+  if (tables.length === 0) {
+    return { latest: 0, preview: false, sideChatUpgrade: false, sideChatRepair: false };
+  }
   const recorded = yield* sql<MigrationRow>`
     SELECT migration_id AS id, name FROM effect_sql_migrations ORDER BY migration_id
   `;
@@ -667,7 +669,21 @@ export const checkMigrations = Effect.fn("checkMigrations")(function* (throughId
       "Database migration history diverges from this build; recorded migration ids are skipped, not reconciled by name.",
     ).pipe(Effect.annotateLogs({ divergent }));
   }
+  // Upstream has the same migration 180 name but excludes side chats. Replacing
+  // the triggers and backfilling together makes the trigger definition our retry marker.
+  const sideChatRepair =
+    result.latest >= 180 &&
+    (throughId === undefined || throughId >= 180) &&
+    !result.sideChatUpgrade &&
+    (yield* sql`
+      SELECT 1 FROM sqlite_schema
+      WHERE type = 'trigger'
+        AND name IN ('orchestration_v2_message_search_insert', 'orchestration_v2_message_cjk_search_insert')
+        AND instr(sql, '$.lineage.sideChat') > 0
+      LIMIT 1
+    `).length > 0;
   return {
+    sideChatRepair,
     latest: result.latest,
     preview: result.preview,
     sideChatUpgrade: result.sideChatUpgrade,
@@ -711,17 +727,19 @@ export const runMigrations = Effect.fn("runMigrations")(function* ({
     latest: latestRecordedId,
     preview,
     sideChatUpgrade,
+    sideChatRepair,
   } = yield* checkMigrations(toMigrationInclusive);
   // The desktop waits past its readiness budget until the finished line follows this one.
   if (
     preview ||
     sideChatUpgrade ||
+    sideChatRepair ||
     latestRecordedId < (toMigrationInclusive ?? BUILD_MIGRATION_HEAD)
   ) {
     yield* Effect.log(DATABASE_MIGRATIONS_STARTED_MESSAGE);
   }
   const previewMigrations = preview ? yield* reconcileV2PreviewMigration() : [];
-  if (sideChatUpgrade) {
+  if (sideChatUpgrade || sideChatRepair) {
     // Replace the recorded name only after installing the scoped triggers. A failed
     // transaction leaves the original fork usable and the upgrade safe to retry.
     const sql = yield* SqlClient.SqlClient;
@@ -731,8 +749,10 @@ export const runMigrations = Effect.fn("runMigrations")(function* ({
     yield* sql.withTransaction(
       Effect.gen(function* () {
         yield* scoped.default;
-        yield* sql`UPDATE effect_sql_migrations SET name = 'ScopedMessageSearchThreadTriggers'
-        WHERE migration_id = 180 AND name = 'SideChatSearch'`;
+        if (sideChatUpgrade) {
+          yield* sql`UPDATE effect_sql_migrations SET name = 'ScopedMessageSearchThreadTriggers'
+            WHERE migration_id = 180 AND name = 'SideChatSearch'`;
+        }
       }),
     );
   }
@@ -776,7 +796,7 @@ export const runMigrations = Effect.fn("runMigrations")(function* ({
     Effect.ensuring(Option.isSome(progress) ? Ref.set(progress.value.current, null) : Effect.void),
   );
   const migrations = executedMigrations.map(([id, name]) => `${id}_${name}`);
-  yield* migrations.length === 0
+  yield* migrations.length === 0 && !sideChatRepair
     ? Effect.logDebug("Database schema is current")
     : Effect.log(DATABASE_MIGRATIONS_FINISHED_MESSAGE).pipe(Effect.annotateLogs({ migrations }));
 

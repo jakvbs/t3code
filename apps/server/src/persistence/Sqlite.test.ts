@@ -111,6 +111,69 @@ const latestRecordedMigrationId = Effect.gen(function* () {
 
 const layerT3Home = ServerConfig.layerTest(process.cwd(), { prefix: "t3-sqlite-cli-" });
 
+it.effect("repairs upstream side chat search at the current migration head only once", () =>
+  Effect.gen(function* () {
+    const { dbPath } = yield* ServerConfig.ServerConfig;
+    const now = "2026-12-01T00:00:00.000Z";
+    const insert = (sql: SqlClient.SqlClient, id: string) => sql`
+      INSERT INTO orchestration_v2_projection_messages (
+        message_id, thread_id, role, streaming, created_at, updated_at, payload_json, cjk_bigrams
+      ) VALUES (${id}, 'side', 'user', 0, ${now}, ${now}, '{"text":"legacy 検索"}', '検索')
+    `;
+    const hits = (sql: SqlClient.SqlClient) => sql`
+      SELECT rowid FROM orchestration_v2_message_search WHERE orchestration_v2_message_search MATCH 'legacy'
+      UNION ALL
+      SELECT rowid FROM orchestration_v2_message_cjk_search WHERE orchestration_v2_message_cjk_search MATCH '検索'
+    `;
+
+    yield* Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* runMigrations();
+      // Upstream recorded the same migration names, but its triggers skip side chats.
+      for (const index of [
+        "orchestration_v2_message_search",
+        "orchestration_v2_message_cjk_search",
+      ]) {
+        const trigger = sql(`${index}_insert`);
+        yield* sql`DROP TRIGGER ${trigger}`;
+        yield* sql`
+          CREATE TRIGGER ${trigger} AFTER INSERT ON orchestration_v2_projection_messages
+          WHEN NOT EXISTS (
+            SELECT 1 FROM orchestration_v2_projection_threads
+            WHERE thread_id = new.thread_id AND json_extract(payload_json, '$.lineage.sideChat') IS 1
+          )
+          BEGIN
+            INSERT INTO ${sql(index)} (rowid, text) VALUES (new.rowid, json_extract(new.payload_json, '$.text'));
+          END
+        `;
+      }
+      yield* sql`
+        INSERT INTO orchestration_v2_projection_threads (
+          thread_id, project_id, title, default_provider, runtime_mode, interaction_mode,
+          created_at, updated_at, payload_json
+        ) VALUES ('side', 'project', 'side', 'codex', 'default', 'default',
+          ${now}, ${now}, '{"lineage":{"sideChat":true}}')
+      `;
+      yield* insert(sql, "old");
+      assert.lengthOf(yield* hits(sql), 0);
+    }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: dbPath })));
+
+    const version = yield* Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      assert.lengthOf(yield* hits(sql), 2);
+      yield* insert(sql, "new");
+      assert.lengthOf(yield* hits(sql), 4);
+      return yield* sql`PRAGMA schema_version`;
+    }).pipe(Effect.provide(SqlitePersistence.layerFromPath(dbPath)));
+
+    yield* Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      assert.deepStrictEqual(yield* sql`PRAGMA schema_version`, version);
+      assert.lengthOf(yield* hits(sql), 4);
+    }).pipe(Effect.provide(SqlitePersistence.layerFromPath(dbPath)));
+  }).pipe(Effect.provide(layerT3Home.pipe(Layer.provideMerge(NodeServices.layer)))),
+);
+
 it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("layerCliConfig", (it) => {
   it.effect("does not migrate a T3 home a running server owns", () =>
     Effect.gen(function* () {
