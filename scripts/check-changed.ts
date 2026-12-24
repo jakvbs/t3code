@@ -307,12 +307,13 @@ export const comparisonBase = Effect.fn("checkChanged.comparisonBase")(function*
 // CI's lint and knip also read Astro components' frontmatter.
 const CODE = /\.(?:[cm]?[jt]sx?|astro)$/;
 const TEST = /\.(?:test|spec|story)\.[cm]?[jt]sx?$/;
-// CI runs the .github/scripts tests with `node --test`; vitest passes a failing node:test file.
+// Vitest can pass a failing node:test file. The sandbox runner discovers its own suite.
+const SANDBOX_NODE_TEST = /^sandbox\/test\/[^/]+\.test\.mjs$/;
 const NODE_TEST = /^\.github\/scripts\//;
 export const splitTests = (tests: Iterable<string>, platform: NodeJS.Platform) => {
   const paths =
     platform === "win32" ? Array.from(tests, (file) => file.replaceAll("\\", "/")) : tests;
-  const all = [...new Set(paths)];
+  const all = [...new Set(paths)].filter((file) => !SANDBOX_NODE_TEST.test(file));
   return {
     vitestTests: all.filter((file) => !NODE_TEST.test(file)),
     nodeTests: all.filter((file) => NODE_TEST.test(file)),
@@ -441,8 +442,8 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
       install: yield* hashFiles(["node_modules/.modules.yaml", "node_modules/.pnpm/lock.yaml"]),
     };
     const keyHash = NodeCrypto.createHash("sha256");
-    // CI changes test behavior (vite.config.ts rejects .only under CI).
-    keyHash.update(`${process.version}\0${base}\0${ci}\0`);
+    // CI rejects .only, and only Linux runs the sandbox workspace tests.
+    keyHash.update(`${process.version}\0${platform}\0${base}\0${ci}\0`);
     for (const category of Object.keys(INPUT_CATEGORY_LABELS) as ReadonlyArray<InputCategory>) {
       keyHash.update(`${category}:${categories[category]}\0`);
     }
@@ -543,6 +544,20 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
         tests.add(path.join(dir, entry));
       }
     }
+  }
+  const runSandbox = files.some(
+    (file) =>
+      file.startsWith("sandbox/") ||
+      file.startsWith("apps/server/src/checkpointing/") ||
+      file.startsWith("apps/server/src/orchestration-v2/Checkpoint") ||
+      /^apps\/server\/src\/process\/(agentScope|hostBridge|outerSandbox|sessionWorkspace)\./.test(
+        file,
+      ),
+  );
+  if (runSandbox) {
+    tests.add("apps/server/src/process/agentScope.test.ts");
+    tests.add("apps/server/src/checkpointing/CheckpointDiffQuery.test.ts");
+    tests.add("apps/server/src/checkpointing/CheckpointStore.test.ts");
   }
   for (const test of docReaderTests(files)) tests.add(test);
   // It reads files other than the ones beside it, so no changed file selects it.
@@ -712,6 +727,9 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
           },
         ]
       : []),
+    ...(runSandbox && (platform === "linux" || platform === "darwin")
+      ? [command("sandbox", ["exec", "bash", "sandbox/test/run.sh"])]
+      : []),
     ...(nodeTests.length > 0
       ? [
           command(`node --test (${nodeTests.length} files)`, [
@@ -761,6 +779,13 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
     "release smoke": outputs.release_smoke,
   }).flatMap(([job, runs]) => (runs ? [job] : []));
   if (ciOnly.length > 0) summary.push(`  CI also runs: ${ciOnly.join(", ")}`);
+  if (runSandbox && platform !== "linux") {
+    summary.push(
+      platform === "darwin"
+        ? "  sandbox: Python tests run on Linux in CI"
+        : "  sandbox: Python and Node tests run on Linux in CI",
+    );
+  }
   if (!runPatchCheck) summary.push("  unused patch check skipped: no dependency files changed");
   if (!runKnip) summary.push("  knip skipped: no code or manifest changed");
   yield* Console.log(`\n${summary.join("\n")}`);
