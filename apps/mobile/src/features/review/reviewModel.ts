@@ -584,12 +584,12 @@ export function getReadyReviewCheckpoints(
 
 export function reviewTurnDiffsBySectionId(
   checkpoints: ReadonlyArray<Pick<ThreadCheckpointSummary, "checkpointTurnCount">>,
-  diffByTurnCount: Readonly<Record<number, string | undefined>>,
+  diffByTurnCount: Readonly<Record<number, { readonly diff: string } | undefined>>,
 ): Readonly<Record<string, string | undefined>> {
   return Object.fromEntries(
     checkpoints.map((checkpoint) => [
       getReviewSectionIdForCheckpoint(checkpoint),
-      diffByTurnCount[checkpoint.checkpointTurnCount],
+      diffByTurnCount[checkpoint.checkpointTurnCount]?.diff,
     ]),
   );
 }

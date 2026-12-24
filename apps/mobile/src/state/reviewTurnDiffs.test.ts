@@ -1,10 +1,15 @@
 import { describe, expect, it } from "@effect/vitest";
 import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { OrchestrationGetTurnDiffResult } from "@t3tools/contracts/checkpointDiff";
+import { mSource } from "gt-react-native";
 import * as Effect from "effect/Effect";
 import * as AtomRegistry from "effect/reactivity/AtomRegistry";
 
 import { buildReviewParsedDiff, reviewTurnDiffsBySectionId } from "../features/review/reviewModel";
-import { reviewTurnDiffText } from "@t3tools/client-runtime/state/thread-repositories";
+import {
+  reviewTurnDiffText,
+  unavailableRepositoriesNotice,
+} from "@t3tools/client-runtime/state/thread-repositories";
 import { lastReviewTurnDiffsAtom, recordReviewTurnDiffAnswer } from "./reviewTurnDiffs";
 
 const environmentId = EnvironmentId.make("env-1");
@@ -12,7 +17,7 @@ const threadId = ThreadId.make("thread-1");
 
 const answer = (
   registry: AtomRegistry.AtomRegistry,
-  range: { fromTurnCount: number; toTurnCount: number; diff: string },
+  range: Omit<OrchestrationGetTurnDiffResult, "threadId">,
   ignoreWhitespace = false,
 ) =>
   recordReviewTurnDiffAnswer(
@@ -92,8 +97,32 @@ describe("recordReviewTurnDiffAnswer", () => {
   it.effect("keeps loaded turn diffs for review after their queries are gone", () =>
     Effect.gen(function* () {
       const registry = AtomRegistry.make();
-      yield* answer(registry, { fromTurnCount: 0, toTurnCount: 1, diff: "turn one" });
-      yield* answer(registry, { fromTurnCount: 1, toTurnCount: 2, diff: "turn two" });
+      const first = {
+        fromTurnCount: 0,
+        toTurnCount: 1,
+        diff: "",
+        repositories: [
+          {
+            name: "web",
+            repositoryPath: "/work/web",
+            relativePath: "web",
+            diff: modified("a.ts", "new"),
+          },
+        ],
+      };
+      yield* answer(registry, {
+        ...first,
+        unavailableRepositories: [{ name: "api", reason: "baseline-missing" }],
+      });
+      yield* answer(registry, {
+        fromTurnCount: 1,
+        toTurnCount: 2,
+        diff: "",
+        unavailableRepositories: [
+          { name: "api", reason: "repository-missing" },
+          { name: "docs", reason: "checkpoint-missing" },
+        ],
+      });
 
       // A disconnected sheet mounts no turn query; every loaded turn still has its diff.
       const cached = registry.get(lastReviewTurnDiffsAtom(environmentId, threadId));
@@ -102,7 +131,20 @@ describe("recordReviewTurnDiffAnswer", () => {
           [{ checkpointTurnCount: 1 }, { checkpointTurnCount: 2 }, { checkpointTurnCount: 3 }],
           cached,
         ),
-      ).toEqual({ "turn:1": "turn one", "turn:2": "turn two", "turn:3": undefined });
+      ).toEqual({ "turn:1": modified("web/a.ts", "new"), "turn:2": "", "turn:3": undefined });
+      expect(unavailableRepositoriesNotice(cached[1]?.unavailableRepositories, mSource)).toBe(
+        "api (missing baseline)",
+      );
+      expect(unavailableRepositoriesNotice(cached[2]?.unavailableRepositories, mSource)).toBe(
+        "api (repository not found)\ndocs (missing checkpoint)",
+      );
+
+      // The patch can stay identical when the missing repository becomes readable again.
+      yield* answer(registry, first);
+      const refreshed = registry.get(lastReviewTurnDiffsAtom(environmentId, threadId));
+      expect(
+        unavailableRepositoriesNotice(refreshed[1]?.unavailableRepositories, mSource),
+      ).toBeNull();
       registry.dispose();
     }),
   );

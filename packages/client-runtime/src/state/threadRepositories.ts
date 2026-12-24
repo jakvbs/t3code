@@ -1,7 +1,10 @@
 import { mSource, msg, plural, part } from "gt-i18n";
 import type { M } from "gt-i18n";
 import type { CheckpointScopeId, RunId } from "@t3tools/contracts/baseSchemas";
-import type { ThreadTurnRepositoryDiff } from "@t3tools/contracts/checkpointDiff";
+import type {
+  ThreadTurnRepositoryDiff,
+  UnavailableRepositoryDiff,
+} from "@t3tools/contracts/checkpointDiff";
 import type { VcsStatusResult } from "@t3tools/contracts/git";
 import {
   repositoryRewindCheckpoint,
@@ -323,6 +326,25 @@ export function turnHasChanges(turn: TurnChangesSource): boolean {
 /** A repository file's path from the thread's folder, as the turn diff sections name it. */
 export function repositoryFilePath(relativePath: string, filePath: string): string {
   return relativePath === "" || relativePath === "." ? filePath : `${relativePath}/${filePath}`;
+}
+
+export function unavailableRepositoriesNotice(
+  repositories: ReadonlyArray<UnavailableRepositoryDiff> | undefined,
+  resolve: M,
+): string | null {
+  if (!repositories?.length) return null;
+  return repositories
+    .map(({ name, reason }) => {
+      switch (reason) {
+        case "repository-missing":
+          return resolve(msg`${{ name }} (repository not found)`);
+        case "baseline-missing":
+          return resolve(msg`${{ name }} (missing baseline)`);
+        case "checkpoint-missing":
+          return resolve(msg`${{ name }} (missing checkpoint)`);
+      }
+    })
+    .join("\n");
 }
 
 /**

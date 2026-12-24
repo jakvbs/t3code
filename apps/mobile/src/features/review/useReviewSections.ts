@@ -20,8 +20,11 @@ import { useAtomCommand } from "../../state/use-atom-command";
 import { useEnvironmentQuery } from "../../state/query";
 import { useEnvironmentConnection } from "../../state/presentation";
 import { lastReviewGitSectionsAtom, reviewEnvironment } from "../../state/review";
-import { reviewTurnDiffText } from "@t3tools/client-runtime/state/thread-repositories";
-import { lastReviewTurnDiffsAtom } from "../../state/reviewTurnDiffs";
+import {
+  reviewTurnDiffText,
+  unavailableRepositoriesNotice,
+} from "@t3tools/client-runtime/state/thread-repositories";
+import { EMPTY_TURN_DIFFS, lastReviewTurnDiffsAtom } from "../../state/reviewTurnDiffs";
 import { environmentSession } from "../../state/session";
 import { useSelectedThreadProjection } from "../../state/use-thread-detail";
 import { useSelectedThreadWorktree } from "../../state/use-selected-thread-worktree";
@@ -43,7 +46,7 @@ const NO_GIT_SECTIONS_ATOM = Atom.make<ReadonlyArray<ReviewDiffPreviewSource>>([
   Atom.keepAlive,
   Atom.withLabel("mobile:review:git-sections:null"),
 );
-const NO_TURN_DIFFS_ATOM = Atom.make<Readonly<Record<number, string>>>({}).pipe(
+const NO_TURN_DIFFS_ATOM = Atom.make(EMPTY_TURN_DIFFS).pipe(
   Atom.keepAlive,
   Atom.withLabel("mobile:review:turn-diffs:null"),
 );
@@ -171,12 +174,20 @@ export function useReviewSections(input: {
     [activeTurnDiffData],
   );
 
+  const selectedTurnDiff = selectedCheckpoint
+    ? (activeTurnDiffData ?? lastTurnDiffs[selectedCheckpoint.checkpointTurnCount])
+    : undefined;
+  const repositoryNotice = unavailableRepositoriesNotice(
+    selectedTurnDiff?.unavailableRepositories,
+    messages,
+  );
   const reviewSections = cachedSections.map((section): ReviewSectionItem => {
     if (section.kind === "turn") {
       return section.id === activeSectionId
         ? {
             ...section,
             diff: activeTurnDiffText ?? section.diff,
+            subtitle: repositoryNotice ? null : section.subtitle,
             isLoading: activeTurnDiff.isPending,
           }
         : section;
@@ -233,6 +244,7 @@ export function useReviewSections(input: {
   };
 
   return {
+    repositoryNotice,
     error:
       (selectedSection?.kind === "turn"
         ? activeTurnDiff.error

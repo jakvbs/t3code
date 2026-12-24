@@ -148,6 +148,7 @@ import {
   threadGitRepositories,
   turnChanges,
   turnDiffSections,
+  unavailableRepositoriesNotice,
   type TurnDiffSection,
 } from "@t3tools/client-runtime/state/thread-repositories";
 import { useOpenLink } from "../browser/useOpenLink";
@@ -805,6 +806,10 @@ export default function DiffPanel({
     toolCallSelection && toolCallItem?.type === "file_change"
       ? toolCallDiff(toolCallItem, activeCwd, messages)
       : null;
+  const repositoryNotice = unavailableRepositoriesNotice(
+    selectedTurn ? checkpointDiffData?.unavailableRepositories : undefined,
+    messages,
+  );
   const turnSections =
     selectedTurn && checkpointDiffData
       ? turnDiffSections(checkpointDiffData, threadFolderName)
@@ -2032,6 +2037,15 @@ export default function DiffPanel({
       ) : (
         <>
           <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-background">
+            {repositoryNotice && (
+              <div
+                role="status"
+                className="max-h-40 shrink-0 overflow-auto border-b border-warning/30 bg-warning/10 px-3 py-1.5 text-2xs text-warning-foreground"
+              >
+                <p className="font-medium">{gt`Partial diff`}</p>
+                <p className="wrap-anywhere whitespace-pre-line">{repositoryNotice}</p>
+              </div>
+            )}
             {preview?.incomplete && (selectedPatchError || !isLoadingSelectedPatch) && (
               <p className="shrink-0 border-b border-border/70 bg-muted/40 px-3 py-1.5 text-2xs text-muted-foreground">
                 {selectedPatchError
@@ -2078,7 +2092,7 @@ export default function DiffPanel({
             ) : !renderablePatch && !lazySource ? (
               isLoadingSelectedPatch ? (
                 <DiffPanelLoadingState label={selectedPatchLoadingLabel} />
-              ) : (
+              ) : repositoryNotice ? null : (
                 <div className="flex h-full items-center justify-center px-3 py-2 text-xs text-muted-foreground/70">
                   <p>
                     {hasNoNetChanges

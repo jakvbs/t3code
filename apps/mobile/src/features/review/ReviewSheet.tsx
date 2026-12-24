@@ -515,6 +515,7 @@ export function ReviewSheet(props: ReviewSheetProps) {
 
   const {
     error,
+    repositoryNotice,
     reviewSections,
     selectedSection,
     refreshSelectedSection,
@@ -721,8 +722,12 @@ export function ReviewSheet(props: ReviewSheetProps) {
     }
   };
 
-  const parsedDiffNotice =
-    parsedDiff.kind === "files" || parsedDiff.kind === "raw" ? parsedDiff.notice : null;
+  const parsedDiffNotice = [
+    repositoryNotice,
+    parsedDiff.kind === "files" || parsedDiff.kind === "raw" ? parsedDiff.notice : null,
+  ]
+    .filter(Boolean)
+    .join("\n");
   const hasCachedSelectedDiff = selectedSection?.diff != null;
   const hasAnyCachedDiff = reviewSections.some((section) => section.diff != null);
   const sectionMenu = buildReviewSectionMenu(reviewSections);
@@ -780,7 +785,7 @@ export function ReviewSheet(props: ReviewSheetProps) {
       children.push(<ReviewNotice key="review-notice" notice={parsedDiffNotice} />);
     }
 
-    if (selectedSection?.unlistedRepositories) {
+    if (!repositoryNotice && selectedSection?.unlistedRepositories) {
       children.push(
         <ContentBand key="review-unlisted-repositories">
           <Text className="text-xs leading-normal text-foreground-muted">
@@ -892,7 +897,13 @@ export function ReviewSheet(props: ReviewSheetProps) {
                 className="min-w-0 flex-1"
                 style={listHeader ? { paddingTop: topContentInset } : undefined}
               >
-                {listHeader}
+                {repositoryNotice ? (
+                  <ScrollView className="max-h-40 grow-0" alwaysBounceVertical={false}>
+                    {listHeader}
+                  </ScrollView>
+                ) : (
+                  listHeader
+                )}
                 <View className="min-w-0 flex-1" collapsable={false}>
                   {/* oxlint-disable-next-line react/static-components -- The resolver returns a cached native component with stable identity. */}
                   <NativeReviewDiffView
@@ -970,10 +981,12 @@ export function ReviewSheet(props: ReviewSheetProps) {
               ) : error && selectedSection.diff === null ? null : isFallbackLoadingStatus ? (
                 <ContentStatus loading detail={gt`Loading diff…`} />
               ) : parsedDiff.kind === "empty" ? (
-                <ContentStatus
-                  title={gt`No changes`}
-                  detail={selectedSection.subtitle ?? gt`This diff is empty.`}
-                />
+                repositoryNotice ? null : (
+                  <ContentStatus
+                    title={gt`No changes`}
+                    detail={selectedSection.subtitle ?? gt`This diff is empty.`}
+                  />
+                )
               ) : parsedDiff.kind === "raw" ? (
                 <ContentBand spacing="roomy">
                   <Text className="text-xs leading-normal text-foreground-muted">

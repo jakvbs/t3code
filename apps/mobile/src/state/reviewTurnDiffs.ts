@@ -5,7 +5,12 @@ import * as Effect from "effect/Effect";
 import * as Atom from "effect/reactivity/Atom";
 import type * as AtomRegistry from "effect/reactivity/AtomRegistry";
 
-const EMPTY_TURN_DIFFS = Object.freeze<Readonly<Record<number, string>>>({});
+interface ReviewTurnDiff {
+  readonly diff: string;
+  readonly unavailableRepositories: OrchestrationGetTurnDiffResult["unavailableRepositories"];
+}
+
+export const EMPTY_TURN_DIFFS = Object.freeze<Readonly<Record<number, ReviewTurnDiff>>>({});
 
 // The last answered diff of each single turn, keyed by its turn count, so review keeps showing
 // turns it already loaded while the environment is disconnected and no turn query is mounted.
@@ -37,6 +42,13 @@ export const recordReviewTurnDiffAnswer = (
     const atom = lastReviewTurnDiffsAtom(target.environmentId, value.threadId);
     const current = registry.get(atom);
     const diff = reviewTurnDiffText(value);
-    if (current[value.toTurnCount] === diff) return;
-    registry.set(atom, { ...current, [value.toTurnCount]: diff });
+    const previous = current[value.toTurnCount];
+    const { unavailableRepositories } = value;
+    if (previous?.diff === diff && previous.unavailableRepositories === unavailableRepositories) {
+      return;
+    }
+    registry.set(atom, {
+      ...current,
+      [value.toTurnCount]: { diff, unavailableRepositories },
+    });
   });

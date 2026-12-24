@@ -1,6 +1,9 @@
 import { useAtomValue } from "@effect/atom-react";
 import { deriveThreadCheckpointSummaries } from "@t3tools/client-runtime/state/thread-checkpoints";
-import { reviewTurnDiffText } from "@t3tools/client-runtime/state/thread-repositories";
+import {
+  reviewTurnDiffText,
+  unavailableRepositoriesNotice,
+} from "@t3tools/client-runtime/state/thread-repositories";
 import { buildCheckpointDiffTargets } from "@t3tools/client-runtime/state/threads";
 import {
   branchChangesStatusRevision,
@@ -20,7 +23,7 @@ import { msg, plural, part } from "gt-i18n";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Platform } from "nitro-ui-core";
 import { type StackNavigationProp, useNavigation, useRoute } from "nitro-ui-navigation";
-import { Text, View } from "nitro-ui-renderer";
+import { ScrollView, ScrollViewContent, Text, View } from "nitro-ui-renderer";
 
 import { useLocale, useMessages } from "../../i18n/messages.ts";
 import {
@@ -113,7 +116,7 @@ export function ThreadReviewScreen(props?: { readonly inspector?: ThreadReviewIn
   const m = useMessages();
   const locale = useLocale();
   const theme = useTheme();
-  const insets = useSafeArea("left", "right");
+  const insets = useSafeArea("top", "left", "right");
   const selectionBarBottom = useFloatingBottom(12);
   const quoteBarBottom = useFloatingBottom(16);
   const navigation = useNavigation<StackNavigationProp<DetailRoutes>>();
@@ -199,6 +202,7 @@ export function ThreadReviewScreen(props?: { readonly inspector?: ThreadReviewIn
   }, [checkpoint, environmentId, threadId]);
   const turnResult = useOptionalAtomValue(turnAtom);
   const turnDiff = turnResult === null ? null : AsyncResult.getOrElse(turnResult, () => null);
+  const repositoryNotice = unavailableRepositoriesNotice(turnDiff?.unavailableRepositories, m);
   const turnText = useMemo(
     () => (turnDiff === null ? null : reviewTurnDiffText(turnDiff)),
     [turnDiff],
@@ -445,7 +449,7 @@ export function ThreadReviewScreen(props?: { readonly inspector?: ThreadReviewIn
 
   const commentCount = pending.length;
   const subtitle = [
-    section?.subtitle,
+    repositoryNotice ? null : section?.subtitle,
     commentCount > 0
       ? m(
           msg`${plural({ count: commentCount }, { one: part`${{ count: commentCount }} comment`, other: part`${{ count: commentCount }} comments` })}`,
@@ -489,7 +493,9 @@ export function ThreadReviewScreen(props?: { readonly inspector?: ThreadReviewIn
             ...baseSections.map((option) => ({
               id: option.id,
               title: option.title,
-              ...(option.subtitle ? { subtitle: option.subtitle } : {}),
+              ...(option.subtitle && !(repositoryNotice && option.id === selectedId)
+                ? { subtitle: option.subtitle }
+                : {}),
               group: m(msg({ context: "menu section, diff selection" })`Diff`),
               on: option.id === selectedId,
             })),
@@ -516,10 +522,36 @@ export function ThreadReviewScreen(props?: { readonly inspector?: ThreadReviewIn
           },
         }}
       />
+      {repositoryNotice ? (
+        <ScrollView
+          contentInsetAdjustmentBehavior="never"
+          layout={{ flex: 0, maxHeight: 160, marginTop: insets.top }}
+          style={{ background: theme.warningBackground }}
+        >
+          <ScrollViewContent
+            layout={{
+              paddingTop: 8,
+              paddingBottom: 8,
+              paddingLeft: insets.left + 16,
+              paddingRight: insets.right + 16,
+            }}
+          >
+            <Text fontSize={12} fontWeight="bold" color={theme.warningForeground}>
+              {m(msg("Partial diff"))}
+            </Text>
+            <Text fontSize={12} color={theme.warningForeground} numberOfLines={0}>
+              {repositoryNotice}
+            </Text>
+          </ScrollViewContent>
+        </ScrollView>
+      ) : null}
       {empty ? (
-        <ListMessage {...empty} />
+        repositoryNotice ? null : (
+          <ListMessage {...empty} />
+        )
       ) : (
         <ReviewDiffView
+          belowHeader={repositoryNotice !== null}
           data={data}
           contentResetKey={sectionKey}
           initialFileId={
