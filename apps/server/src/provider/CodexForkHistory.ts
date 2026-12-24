@@ -2,7 +2,6 @@
 import * as NodeFSP from "node:fs/promises";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import { applyEdits, modify } from "jsonc-parser";
-import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Predicate from "effect/Predicate";
@@ -43,25 +42,24 @@ async function directory(
 }
 
 const forkDirectory = [".codex", "sessions", "t3-forks"];
-const rolloutName = /^rollout-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-(.+)\.jsonl$/;
+const uuid = /^[\da-f]{8}-[\da-f]{4}-7[\da-f]{3}-[\da-f]{4}-[\da-f]{12}$/;
+const rolloutName = /^rollout-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-([^_]+)(?:_([^_]+))?\.jsonl$/;
 const historyBase = Schema.Struct({
   thread_id: Schema.String,
   end_byte_offset: Schema.Int,
   end_ordinal_exclusive: Schema.Int,
 });
-const decodeHeader = Schema.decodeUnknownOption(
-  Schema.fromJsonString(
-    Schema.Struct({
-      type: Schema.Literal("session_meta"),
-      payload: Schema.Struct({
-        id: Schema.String,
-        session_id: Schema.optionalKey(Schema.String),
-        forked_from_id: Schema.optionalKey(Schema.String),
-        history_base: Schema.optionalKey(historyBase),
-      }),
-    }),
-  ),
-);
+const sessionMeta = Schema.Struct({
+  type: Schema.Literal("session_meta"),
+  ordinal: Schema.optionalKey(Schema.Int),
+  payload: Schema.Struct({
+    id: Schema.String,
+    session_id: Schema.optionalKey(Schema.String),
+    forked_from_id: Schema.optionalKey(Schema.String),
+    history_base: Schema.optionalKey(historyBase),
+  }),
+});
+const decodeHeader = Schema.decodeUnknownOption(Schema.fromJsonString(sessionMeta));
 const decodeEnd = Schema.decodeUnknownOption(
   Schema.fromJsonString(
     Schema.Struct({
@@ -72,37 +70,68 @@ const decodeEnd = Schema.decodeUnknownOption(
   ),
 );
 
-async function openRollout(home: string, id: string, ancestor: boolean) {
-  if (!/^[\da-f]{8}-[\da-f]{4}-7[\da-f]{3}-[\da-f]{4}-[\da-f]{12}$/.test(id))
-    throw new Error("Invalid Codex thread id");
-  // Codex dates the directory in local time. UUIDv7 records the creation time in UTC.
-  const date = DateTime.makeUnsafe(Number.parseInt(id.slice(0, 13).replace("-", ""), 16));
-  const candidates = [
-    ...(ancestor ? [forkDirectory] : []),
-    ...[0, -1, 1].map((days) => [
-      ".codex",
-      "sessions",
-      ...DateTime.formatIsoDateUtc(DateTime.add(date, { days })).split("-"),
-    ]),
-    [".codex", "archived_sessions"],
-  ];
-  for (const parts of candidates) {
+const decodeSettings = Schema.decodeUnknownOption(
+  Schema.fromJsonString(
+    Schema.Struct({
+      type: Schema.Literal("event_msg"),
+      ordinal: Schema.Int,
+      payload: Schema.Struct({
+        type: Schema.Literal("thread_settings_applied"),
+        thread_id: Schema.String,
+      }),
+    }),
+  ),
+);
+
+interface Rollout {
+  readonly parts: string[];
+  readonly name: string;
+  readonly threadId: string;
+  readonly segmentId: string | undefined;
+}
+
+// A revert can land on any later day. Index names only and never fall back from
+// the newest segment to an earlier one containing discarded turns.
+async function indexRollouts(home: string, sourceId: string) {
+  if (!uuid.test(sourceId)) throw new Error("Invalid Codex thread id");
+  const files = new Map<string, Rollout[]>();
+  let latestSegment: string | undefined;
+  let remaining = 100_000;
+  const dates = [/^\d{4}$/, /^(?:0[1-9]|1[0-2])$/, /^(?:0[1-9]|[12]\d|3[01])$/];
+  async function visit(parts: string[], depth = dates.length) {
     try {
       await using folder = await directory(home, parts);
-      const path = fdPath(folder);
-      const name = (await NodeFSP.readdir(path)).find(
-        (entry) => rolloutName.exec(entry)?.[1] === id,
-      );
-      if (name)
-        return {
-          name,
-          file: await NodeFSP.open(path + "/" + name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK),
-        };
+      for await (const { name } of await NodeFSP.opendir(fdPath(folder))) {
+        if (--remaining < 0) throw new Error("Too many Codex rollout entries");
+        if (depth < dates.length) {
+          if (dates[depth]!.test(name)) await visit([...parts, name], depth + 1);
+          continue;
+        }
+        const match = rolloutName.exec(name);
+        if (!match) continue;
+        const threadId = match[1]!;
+        const segmentId = match[2];
+        if (!uuid.test(threadId) || (segmentId !== undefined && !uuid.test(segmentId))) continue;
+        const id = segmentId ?? threadId;
+        if (
+          parts !== forkDirectory &&
+          threadId === sourceId &&
+          segmentId &&
+          (!latestSegment || segmentId > latestSegment)
+        )
+          latestSegment = segmentId;
+        const entries = files.get(id) ?? [];
+        entries.push({ parts, name, threadId, segmentId });
+        files.set(id, entries);
+      }
     } catch (error) {
       if (!isCode(error, "ENOENT")) throw error;
     }
   }
-  throw new Error("Missing Codex rollout");
+  await visit(forkDirectory);
+  await visit([".codex", "sessions"], 0);
+  await visit([".codex", "archived_sessions"]);
+  return { head: latestSegment ?? sourceId, files };
 }
 
 interface ForkSource {
@@ -112,91 +141,152 @@ interface ForkSource {
   readonly lastTurnId: string;
 }
 
-// Codex resolves paginated bases by UUID even on restart. A migrated child may already
-// index an older rollout for that UUID. Only edit identity fields, preserving byte offsets.
-function privateHeader(
-  line: string,
-  id: string,
-  sessionId: string | undefined,
-  parentId: string | undefined,
+async function readPrefix(
+  input: ForkSource,
+  rollout: Rollout,
+  base: typeof historyBase.Type | undefined,
+  budget: { remaining: number },
 ) {
-  const edits = modify(line, ["payload", "id"], id, {});
-  if (sessionId !== undefined) edits.push(...modify(line, ["payload", "session_id"], id, {}));
-  if (parentId !== undefined) {
-    edits.push(...modify(line, ["payload", "forked_from_id"], parentId, {}));
-    edits.push(...modify(line, ["payload", "history_base", "thread_id"], parentId, {}));
+  await using folder = await directory(input.sourceHome, rollout.parts);
+  await using file = await NodeFSP.open(
+    fdPath(folder) + "/" + rollout.name,
+    O_RDONLY | O_NOFOLLOW | O_NONBLOCK,
+  );
+  const stat = await file.stat();
+  if (!stat.isFile() || stat.nlink !== 1) throw new Error("Expected a private Codex rollout");
+  const limit = base?.end_byte_offset ?? Math.min(budget.remaining, stat.size);
+  if (limit <= 0 || limit > budget.remaining || limit > stat.size) return;
+  const lines: Buffer[] = [];
+  let size = 0;
+  let header: typeof sessionMeta.Type | undefined;
+  let selected = 0;
+  for await (const line of file.readLines({ end: limit - 1 })) {
+    const bytes = Buffer.from(line + "\n");
+    budget.remaining -= bytes.length;
+    size += bytes.length;
+    if (size > limit || !line.startsWith("{")) return;
+    if (!header) {
+      const decoded = decodeHeader(line);
+      if (decoded._tag === "None") return;
+      header = decoded.value;
+      const { id, session_id, history_base, forked_from_id } = header.payload;
+      if (
+        id !== rollout.threadId ||
+        (session_id !== undefined && !uuid.test(session_id)) ||
+        (history_base &&
+          (header.ordinal !== history_base.end_ordinal_exclusive ||
+            (!rollout.segmentId && !forked_from_id)))
+      )
+        return;
+    }
+    lines.push(bytes);
+    // A revert to the start of a segment can retain just its metadata and settings.
+    if (base && size === limit && lines.length === 2 && header.payload.history_base) {
+      const settings = decodeSettings(line);
+      if (
+        settings._tag === "Some" &&
+        settings.value.ordinal === base.end_ordinal_exclusive - 1 &&
+        settings.value.ordinal === header.payload.history_base.end_ordinal_exclusive + 1 &&
+        uuid.test(settings.value.payload.thread_id)
+      ) {
+        return { rollout, header, lines, selected };
+      }
+    }
+    if (!line.includes("task_complete")) continue;
+    const end = decodeEnd(line);
+    if (end._tag === "None") continue;
+    if (end.value.payload.turn_id === input.lastTurnId) selected = lines.length;
+    if (base ? size === limit && end.value.ordinal === base.end_ordinal_exclusive - 1 : selected) {
+      return { rollout, header, lines, selected };
+    }
   }
-  const updated = applyEdits(line, edits);
-  const header = decodeHeader(updated);
-  if (
-    Buffer.byteLength(updated) !== Buffer.byteLength(line) ||
-    header._tag === "None" ||
-    header.value.payload.id !== id ||
-    (sessionId !== undefined && header.value.payload.session_id !== id) ||
-    (parentId !== undefined &&
-      (header.value.payload.forked_from_id !== parentId ||
-        header.value.payload.history_base?.thread_id !== parentId))
-  )
-    throw new Error("Invalid Codex fork identity");
-  return updated;
+  // The selected turn may have survived a revert in the inherited prefix.
+  if (!base && header?.payload.history_base && size === stat.size) {
+    return { rollout, header, lines, selected };
+  }
+}
+
+type Prefix = NonNullable<Awaited<ReturnType<typeof readPrefix>>>;
+
+// Keep UUID widths and original JSON bytes so inherited offsets stay valid.
+function privateRollouts(history: Prefix[]) {
+  const aliases = new Map<string, string>();
+  function alias(id: string) {
+    const value = aliases.get(id) ?? SecureRandom.uuidV7Unsafe();
+    aliases.set(id, value);
+    return value;
+  }
+  const fork = history[0]!.rollout.threadId;
+  const rollouts = history.reverse().map(({ rollout, header, lines }) => {
+    const { id, session_id, forked_from_id, history_base } = header.payload;
+    const line = lines[0]!.toString();
+    const edits = modify(line, ["payload", "id"], alias(id), {});
+    if (session_id) edits.push(...modify(line, ["payload", "session_id"], alias(session_id), {}));
+    if (history_base) {
+      if (forked_from_id)
+        edits.push(...modify(line, ["payload", "forked_from_id"], alias(forked_from_id), {}));
+      edits.push(
+        ...modify(
+          line,
+          ["payload", "history_base", "thread_id"],
+          alias(history_base.thread_id),
+          {},
+        ),
+      );
+    }
+    const updated = applyEdits(line, edits);
+    const check = decodeHeader(updated);
+    if (
+      Buffer.byteLength(updated) !== lines[0]!.length ||
+      check._tag === "None" ||
+      check.value.payload.id !== alias(id) ||
+      (session_id && check.value.payload.session_id !== alias(session_id)) ||
+      (history_base &&
+        (check.value.payload.history_base?.thread_id !== alias(history_base.thread_id) ||
+          (forked_from_id && check.value.payload.forked_from_id !== alias(forked_from_id))))
+    )
+      throw new Error("Invalid Codex fork identity");
+    lines[0] = Buffer.from(updated);
+    let name = rollout.name.replace(id, alias(id));
+    if (rollout.segmentId) name = name.replace(rollout.segmentId, alias(rollout.segmentId));
+    return { name, lines };
+  });
+  return { forkId: alias(fork), rollouts };
 }
 
 async function prefixes(input: ForkSource) {
-  const history = new Map<string, { name: string; lines: Buffer[] }>();
-  const forkId = SecureRandom.uuidV7Unsafe();
-  let privateId = forkId;
-  let id = input.nativeThreadId;
-  let base: typeof historyBase.Type | undefined;
-  // Bound memory while validating the complete lineage before exposing any bytes to the child.
-  let remaining = 256 * 1024 * 1024;
-  while (!history.has(id)) {
-    const rollout = await openRollout(input.sourceHome, id, base !== undefined);
-    await using file = rollout.file;
-    const stat = await file.stat();
-    if (!stat.isFile() || stat.nlink !== 1) throw new Error("Expected a private Codex rollout");
-    const limit = base?.end_byte_offset ?? Math.min(remaining, stat.size);
-    if (limit <= 0 || limit > remaining || limit > stat.size) break;
-    const lines: Buffer[] = [];
-    let size = 0;
-    let parent: typeof historyBase.Type | undefined;
-    let parentId: string | undefined;
-    for await (let line of file.readLines({ end: limit - 1 })) {
-      if (!line.startsWith("{")) break;
-      if (lines.length === 0) {
-        const header = decodeHeader(line);
-        if (header._tag === "None") break;
-        const { payload } = header.value;
-        parent = payload.history_base;
-        if (
-          payload.id !== id ||
-          (payload.session_id !== undefined && payload.session_id !== id) ||
-          (parent && parent.thread_id !== payload.forked_from_id)
-        )
-          break;
-        parentId = parent ? SecureRandom.uuidV7Unsafe() : undefined;
-        line = privateHeader(line, privateId, payload.session_id, parentId);
-      }
-      const bytes = Buffer.from(line + "\n");
-      size += bytes.length;
-      if (size > limit) break;
-      lines.push(bytes);
-      if (base ? size !== limit : !line.includes("task_complete")) continue;
-      const end = decodeEnd(line);
-      if (end._tag === "None") continue;
-      if (
-        base
-          ? end.value.ordinal !== base.end_ordinal_exclusive - 1
-          : end.value.payload.turn_id !== input.lastTurnId
-      )
+  const { head, files } = await indexRollouts(input.sourceHome, input.nativeThreadId);
+  const visited = new Set<string>();
+  const history: Prefix[] = [];
+  let id = head;
+  let child: Prefix | undefined;
+  const budget = { remaining: 256 * 1024 * 1024 };
+  while (!visited.has(id)) {
+    visited.add(id);
+    const base = child?.header.payload.history_base;
+    let prefix: Prefix | undefined;
+    for (const rollout of files.get(id) ?? []) {
+      if (child) {
+        // A fork names its parent thread, but a revert can inherit its own earlier segment.
+        const sameThread = child.rollout.segmentId && rollout.threadId === child.rollout.threadId;
+        if (!sameThread && rollout.threadId !== child.header.payload.forked_from_id) continue;
+      } else if (rollout.parts === forkDirectory || rollout.threadId !== input.nativeThreadId) {
         continue;
-      history.set(id, { name: rollout.name.replace(id, privateId), lines });
-      remaining -= size;
+      }
+      prefix = await readPrefix(input, rollout, base, budget);
+      if (prefix) break;
+    }
+    if (!prefix) break;
+    if (history.length || prefix.selected) {
+      if (!history.length) prefix.lines.length = prefix.selected;
+      history.push(prefix);
+    }
+    const parent = prefix.header.payload.history_base;
+    if (!parent) {
+      if (history.length) return privateRollouts(history);
       break;
     }
-    if (!history.has(id)) break;
-    if (!parent || !parentId) return { forkId, rollouts: [...history.values()].reverse() };
-    privateId = parentId;
-    base = parent;
+    child = prefix;
     id = parent.thread_id;
   }
   throw new Error("Invalid Codex fork boundary or history base");

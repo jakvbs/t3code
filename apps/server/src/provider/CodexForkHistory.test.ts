@@ -40,6 +40,7 @@ const fixture = Effect.gen(function* () {
   return {
     fs,
     source,
+    day,
     target,
     prefix,
     sessions,
@@ -61,6 +62,17 @@ describe.skipIf(HostProcess.Platform.defaultValue() !== "linux")("Codex workspac
           history + "/" + name(parentId),
           base(parentId) + complete(2, "unrelated"),
         );
+        if (location !== "sessions/t3-forks") {
+          const stale = input.sourceHome + "/.codex/sessions/t3-forks";
+          yield* fs.makeDirectory(stale);
+          const old = base(parentId);
+          yield* fs.writeFileString(
+            stale + "/" + name(parentId),
+            location === "archived_sessions"
+              ? old.replace('"ordinal":1', '"ordinal":3')
+              : old.slice(0, -5),
+          );
+        }
         const prefix = (id: string, ancestor: string) =>
           row(2, "session_meta", {
             id,
@@ -87,6 +99,104 @@ describe.skipIf(HostProcess.Platform.defaultValue() !== "linux")("Codex workspac
         assert.equal(yield* fs.readFileString(folder + name(ancestorId)), base(ancestorId));
         assert.deepEqual(yield* fs.readDirectory(input.targetHome + "/.codex"), ["sessions"]);
       }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("follows the current revert segment, including a fork based on the segment", () =>
+    Effect.gen(function* () {
+      const { fs, input, source, sessions, day, prefix } = yield* fixture;
+      const segment = "01a2aa18-2a2c-7870-8685-797851895bc4";
+      const laterDay = input.sourceHome + "/.codex/sessions/2026/12/29";
+      yield* fs.makeDirectory(laterDay, { recursive: true });
+      const base = (thread_id: string, text: string, ordinal: number) => ({
+        thread_id,
+        end_byte_offset: Buffer.byteLength(text),
+        end_ordinal_exclusive: ordinal,
+      });
+      const afterRevert =
+        row(2, "session_meta", {
+          id: nativeThreadId,
+          session_id: nativeThreadId,
+          history_base: base(nativeThreadId, prefix, 2),
+        }) + complete(3, "four");
+      yield* fs.writeFileString(
+        laterDay + "/" + name(nativeThreadId + "_" + segment),
+        afterRevert + complete(4, "five"),
+      );
+      const fork = (lastTurnId: string, id = nativeThreadId) =>
+        withCodexForkHistory({ ...input, nativeThreadId: id, lastTurnId }, Effect.succeed);
+      yield* Effect.flip(fork("later"));
+      const retained = yield* fork(lastTurnId);
+      assert.equal(
+        yield* fs.readFileString(sessions + "/t3-forks/" + name(retained)),
+        prefix.replace(nativeThreadId, retained),
+      );
+      const privateId = yield* fork("four");
+      const child =
+        row(4, "session_meta", {
+          id: parentId,
+          session_id: parentId,
+          forked_from_id: nativeThreadId,
+          history_base: base(segment, afterRevert, 4),
+        }) + complete(5, "six");
+      yield* fs.writeFileString(day + "/" + name(parentId), child);
+      const childId = yield* fork("six", parentId);
+      const folder = sessions + "/t3-forks/";
+      const saved = yield* fs.readFileString(folder + name(childId));
+      const savedHeader = yield* decodeSavedHeader(saved.split("\n", 1)[0]);
+      const segmentId = savedHeader.payload.history_base.thread_id;
+      const entries = yield* fs.readDirectory(folder);
+      assert.isTrue(entries.some((file) => file.includes(privateId + "_")));
+      const inherited = entries.find((file) => file.endsWith("_" + segmentId + ".jsonl"))!;
+      const inheritedText = yield* fs.readFileString(folder + inherited);
+      const owner = (yield* decodeSavedHeader(inheritedText.split("\n", 1)[0])).payload.history_base
+        .thread_id;
+      assert.equal(inherited, name(owner + "_" + segmentId));
+      assert.equal(
+        saved,
+        child
+          .replaceAll(parentId, childId)
+          .replace(nativeThreadId, owner)
+          .replace(segment, segmentId),
+      );
+      assert.equal(inheritedText, afterRevert.replaceAll(nativeThreadId, owner));
+      assert.equal(
+        yield* fs.readFileString(folder + name(owner)),
+        prefix.replace(nativeThreadId, owner),
+      );
+      const path = laterDay + "/" + name(nativeThreadId + "_" + segment);
+      const settings =
+        afterRevert.split("\n", 1)[0] +
+        "\n" +
+        row(3, "event_msg", { type: "thread_settings_applied", thread_id: nativeThreadId });
+      yield* fs.writeFileString(path, settings + complete(4, "four"));
+      const next = "01a2aa18-2a5c-7ba3-8866-85aa1d19593e";
+      yield* fs.writeFileString(
+        laterDay + "/" + name(nativeThreadId + "_" + next),
+        row(4, "session_meta", { id: nativeThreadId, history_base: base(segment, settings, 4) }) +
+          complete(5, "seven"),
+      );
+      yield* fork("seven");
+      yield* Effect.flip(fork("four"));
+      yield* fs.writeFileString(path, afterRevert.replace(nativeThreadId, parentId));
+      yield* Effect.flip(fork("six", parentId));
+      yield* Effect.flip(fork("later"));
+      assert.equal(yield* fs.readFileString(source), prefix + complete(2, "later"));
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("gives a subagent a private session without reading its session owner's history", () =>
+    Effect.gen(function* () {
+      const { fs, source, sessions, input } = yield* fixture;
+      yield* fs.writeFileString(
+        source,
+        row(0, "session_meta", { id: nativeThreadId, session_id: parentId }) +
+          complete(1, lastTurnId),
+      );
+      const id = yield* withCodexForkHistory(input, Effect.succeed);
+      const saved = yield* fs.readFileString(sessions + "/t3-forks/" + name(id));
+      assert.include(saved, id);
+      assert.notInclude(saved, parentId);
+    }).pipe(Effect.provide(NodeServices.layer)),
   );
 
   it.effect("cleans up a rejected fork and never replaces an existing rollout", () =>
