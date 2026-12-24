@@ -15,6 +15,8 @@ export const sessionProjectRoot = Effect.gen(function* () {
 });
 
 const identifier = Schema.String.check(Schema.isPattern(/^[a-f0-9]{32}$/));
+// A caller with only a path and an ID has no proof the manager restored that volume.
+const prepared = Symbol("PreparedWorkspace");
 const decodeMount = Schema.decodeUnknownEffect(
   Schema.fromJsonString(
     Schema.Struct({
@@ -42,7 +44,7 @@ const mount = Effect.fn("SessionWorkspace.mount")(function* (
   if (row.owner !== request.owner) {
     return yield* new WorkspaceUnavailable({ message: "Workspace owner mismatch" });
   }
-  return { owner: row.owner, id: row.id, home: ownerHome(row.owner) } as const;
+  return { [prepared]: true, owner: row.owner, id: row.id, home: ownerHome(row.owner) } as const;
 });
 
 export type PreparedWorkspace = Effect.Success<ReturnType<typeof mount>>;
