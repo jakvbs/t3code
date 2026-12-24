@@ -31,20 +31,30 @@ async function checkHost() {
   NodeAssert.ok((await run("host", "status")) === "OFF", "Host access must be OFF");
 }
 
+async function hasRoute(port) {
+  const routes = await run("t3-env", "edge", "--list");
+  return routes.split("\n").some((line) => line.startsWith(port + "\t"));
+}
+
+async function closeRoute(port) {
+  if (await hasRoute(port)) await run("t3-env", "edge", "--close", port);
+}
+
 await checkHost();
+const path = "/edge/form?item=a%2Fb&view=full";
 const marker = NodeCrypto.randomUUID();
 const receipt = NodeCrypto.randomUUID();
 const server = NodeHttp.createServer(async (req, res) => {
   res.setHeader("Content-Type", "text/html; charset=utf-8");
   res.setHeader("Cache-Control", "no-store");
-  if (req.method === "GET" && req.url === "/") {
+  if (req.method === "GET" && req.url === path) {
     res.end(`<h1>${marker}</h1><form method="post">
       <button name="marker" value="${marker}">Send marker</button></form>`);
     return;
   }
   if (
     req.method === "POST" &&
-    req.url === "/" &&
+    req.url === path &&
     /\bEdg\//.test(req.headers["user-agent"]) &&
     (await NodeStreamConsumers.text(req).catch(() => "")) === `marker=${marker}`
   ) {
@@ -58,14 +68,14 @@ server.listen(0, "127.0.0.1");
 await NodeEvents.once(server, "listening");
 const port = String(server.address().port);
 try {
-  const edge = await run("t3-env", "edge", port);
+  NodeAssert.ok(!(await hasRoute(port)), "Test port already has an Edge route");
   let tab;
   try {
-    const url = edge.startsWith("{") ? parse(edge)?.url : edge;
-    NodeAssert.ok(/^https?:\/\//.test(url) && URL.canParse(url), "Expected an Edge URL");
+    const url = `http://localhost:${port}${path}`;
     const opened = parse(await run("browse", "navigate", url, "--keepVisible"));
     NodeAssert.ok(Number.isSafeInteger(opened?.tab) && opened.tab > 0, "Expected a new tab id");
     tab = String(opened.tab);
+    NodeAssert.ok(await hasRoute(port), "Navigation did not create an Edge route");
     const page = await run("browse", "snapshot", "--tab", tab);
     NodeAssert.ok(page.includes(marker), "Missing app marker");
     const ref = page.match(/button "Send marker" \[ref=(e\d+)\]/)?.[1];
@@ -74,13 +84,14 @@ try {
     const result = await run("browse", "snapshot", "--tab", tab);
     NodeAssert.ok(result.includes(receipt), "Missing Edge POST receipt");
   } finally {
-    const [closeTab, closeRoute] = await Promise.allSettled([
+    const [closeTab, routeCleanup] = await Promise.allSettled([
       tab && run("browse", "tabs", "close", "--tab", tab),
-      run("t3-env", "edge", "--close", port),
+      closeRoute(port),
     ]);
     NodeAssert.ok(closeTab.status === "fulfilled", "Could not close the test tab");
-    NodeAssert.ok(closeRoute.status === "fulfilled", "Could not close the Edge route");
+    NodeAssert.ok(routeCleanup.status === "fulfilled", "Could not close the Edge route");
   }
+  NodeAssert.ok(!(await hasRoute(port)), "Edge route still listed after close");
 } finally {
   server.close();
   server.closeAllConnections();

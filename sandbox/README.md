@@ -27,17 +27,19 @@ The login list covers Claude (`~/.claude/.credentials.json`), Codex (`~/.codex/a
 - Before pushing an existing branch, run `t3-env check-push` in the session checkout. It prints the ordinary push command only if HEAD includes the verified remote tip. Review missing commits before retrying. Git can still reject the push if another session advances the branch after the check.
 - Interactive terminals use Zsh with the Linux dotfiles. Scripts can still use Bash. On a provisioned workstation, trusted sessions may request development secrets explicitly through `ksecret`. The encrypted reader credential stays in the system service. Trial sessions and offline `t3-env test` commands have no direct mount of this socket. Use a separate machine for untrusted code.
 - `t3-env start` starts private PostgreSQL 16 and Redis on 5432 and 6379. Both are optional. `t3-env status` and `t3-env stop` inspect and stop them. Closing a session stops its processes and preserves its data. Volatile runtime files are lost on reboot. New sessions queue in arrival order under memory pressure. The agents slice enforces limits independently of command names.
-- Open a port from Jobs for a browser in that session. To share it with another session, run `t3-env share 3000` and use the returned connect command within five minutes. The single-use code preserves port 3000 by default. Pass `--port 3030` if needed. Apps may restrict the origin. `t3-env revoke 3000` closes the route and connections.
+- To share a port with another session, run `t3-env share 3000` and use the returned connect command within five minutes. The single-use code preserves port 3000 by default. Pass `--port 3030` if needed. Apps may restrict the origin. `t3-env revoke 3000` closes the route and connections.
 - `t3-env test -- COMMAND` uses loopback only. `t3-env test --online -- COMMAND` allows public networking. Ordinary development commands retain public networking. Commit in the child's private checkout. Run `t3-env publish` there and give the token to its parent. Specify `--base REV` for additional repositories. Use `t3-env integrate --branch main TOKEN -- COMMAND` in the clean parent checkout. It replays against the current head in a fresh checkout, verifies the assignment and runs the command before a fast-forward. Use `--verify-only` for review. SQL migrations require `--migrate FILE` and run against a fresh database. No integration writes to the Mac.
 - Pause holds automated follow-ups across restarts. Stop also terminates owned processes. Resume releases the queue. A developer can run another server on 127.0.0.1 inside a session with its own `--base-dir`. That preview cannot create other sessions.
 
 ## Preview a session app in Agent Edge
 
-Start an HTTP app in your Linux session. Run `t3-env edge PORT` with its listening port, for example `t3-env edge 5173`. Give the owner the printed URL to open on the Mac. To show the app in Agent Edge yourself, substitute that URL in `browse navigate URL --keepVisible`.
+Start an HTTP app in your Linux session. With an authenticated Mac Host Bridge that supports session previews, run `browse navigate http://localhost:5173/ --keepVisible` or `browse tabs new http://localhost:5173/` using your app's port. T3 creates the route on demand and opens a visible tab in Agent Edge on the Mac. In the primary environment, clicking a local HTTP link in chat or a discovered port in Jobs does the same.
 
-Each app gets a distinct Mac loopback origin. Run `t3-env edge --list` to see this session's links and `t3-env edge --close PORT` to close one. Stopping the session stops the app. Losing the bridge also closes the links. An open tab may still show the last page, but the link no longer serves a live app.
+Typing `localhost` in the Mac address bar still reaches the Mac. To get a URL you can paste there, run `t3-env edge 5173` in the session. Each app gets a distinct Mac loopback origin. If routing fails, T3 never falls back to Mac localhost.
 
-Both commands work with Host Access off and grant no Mac shell. Authenticated sessions share the Agent Edge profile, including its tabs and sign-ins. `browse --help` lists the browser-only allowlist. Close only tabs you opened.
+Run `t3-env edge --list` to see this session's links and `t3-env edge --close PORT` to close one. Stopping the session stops the app. Losing the bridge also closes the links. An open tab may still show the last page, but the link no longer serves a live app.
+
+Previews work with Host Access off and grant no Mac shell. Authenticated sessions share the Agent Edge profile, including its tabs and sign-ins. `browse --help` lists the browser-only allowlist. Close only tabs you opened.
 
 ## Host access
 
