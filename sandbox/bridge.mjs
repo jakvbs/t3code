@@ -36,6 +36,9 @@ const info = () => {
   NodeAssert.equal(config.forward_ssh_agent, false);
   return state === "running" ? obj : null;
 };
+function verifyMounts() {
+  NodeAssert.equal(run(orb, ["config", "get", "machine." + machine + ".mounts"]).trim(), "");
+}
 function sample(obj) {
   const stats = run("/usr/bin/vm_stat", []);
   const pageBytes = Number(stats.match(/page size of (\d+)/)[1]);
@@ -81,7 +84,7 @@ const { owner, origin } = (() => {
 // Boot only the enrolled machine, never a new guest reusing its name.
 if (!info()) run(orb, ["start", machineId], 60000);
 NodeAssert.ok(info(), "Expected the provisioned isolated machine");
-NodeAssert.equal(run(orb, ["config", "get", "machine." + machine + ".mounts"]).trim(), "");
+verifyMounts();
 run(
   orb,
   [
@@ -103,15 +106,8 @@ const grants = new SessionGrants();
 const calls = new Map();
 const pending = new Map();
 let online = false;
-
-const relay = NodeChildProcess.spawn(
-  orb,
-  ["run", "-m", machineId, "-u", "root", "-w", "/", "/usr/bin/python3", "-I", "/opt/t3/relay.py"],
-  {
-    stdio: ["pipe", "pipe", "inherit"],
-  },
-);
-const send = (msg) => relay.stdin.write(JSON.stringify(msg) + "\n");
+let connection;
+const send = (msg) => connection?.write(msg) ?? true;
 const reply = (id, fields) => send({ type: "reply", id, ...fields });
 function cancel(id) {
   const call = calls.get(id);
@@ -163,7 +159,7 @@ function launch({ id, threadId, op, args, input }) {
       if (!calls.has(id)) return;
       if (!reply(id, { out: chunk.toString("base64"), stderr: stream === child.stderr })) {
         stream.pause();
-        relay.stdin.once("drain", () => stream.resume());
+        connection.input.once("drain", () => stream.resume());
       }
     });
   }
@@ -174,50 +170,75 @@ function launch({ id, threadId, op, args, input }) {
     if (calls.delete(id)) reply(id, { code: code ?? 128 });
   });
 }
-NodeReadline.createInterface({ input: relay.stdout }).on("line", (line) => {
-  const msg = JSON.parse(line);
-  switch (msg.type) {
-    case "ready":
-      reset();
-      online = true;
-      break;
-    case "offline":
-      reset();
-      break;
-    case "state":
-      pending.get(msg.id)?.done(msg.accepted === true);
-      break;
-    case "revoke":
-      revoke(msg.threadId);
-      break;
-    case "request":
-      launch(msg);
-      break;
-    case "cancel":
-      cancel(msg.id);
-      break;
+function connectRelay() {
+  const relay = NodeChildProcess.spawn(
+    orb,
+    ["run", "-m", machineId, "-u", "root", "-w", "/", "/usr/bin/python3", "-I", "/opt/t3/relay.py"],
+    { stdio: ["pipe", "pipe", "inherit"] },
+  );
+  const write = (msg) =>
+    connection?.input === relay.stdin && relay.stdin.write(JSON.stringify(msg) + "\n");
+  const lines = NodeReadline.createInterface({ input: relay.stdout });
+  function disconnect() {
+    if (connection?.input !== relay.stdin) return;
+    connection = undefined;
+    reset();
+    lines.close();
+    relay.stdin.end();
+    relay.kill();
   }
-});
-function stop(code) {
-  reset();
-  relay.stdin.end();
-  process.exit(code);
+  connection = { input: relay.stdin, write, disconnect };
+
+  lines.on("line", (line) => {
+    if (connection?.input !== relay.stdin) return;
+    const msg = JSON.parse(line);
+    switch (msg.type) {
+      case "ready":
+        reset();
+        online = true;
+        break;
+      case "offline":
+        reset();
+        break;
+      case "state":
+        pending.get(msg.id)?.done(msg.accepted === true);
+        break;
+      case "revoke":
+        revoke(msg.threadId);
+        break;
+      case "request":
+        launch(msg);
+        break;
+      case "cancel":
+        cancel(msg.id);
+        break;
+    }
+  });
+  relay.once("exit", disconnect);
+  relay.once("error", disconnect);
+  relay.stdin.on("error", disconnect);
 }
-relay.on("exit", () => {
-  // A deliberate stop of the whole computer must not make launchd immediately boot it again.
-  reset();
-  try {
-    stop(info() ? 1 : 0);
-  } catch {
-    stop(1);
-  }
-});
-relay.stdin.on("error", () => stop(1));
-process.on("SIGTERM", () => stop(0));
-process.on("SIGINT", () => stop(0));
+function stop() {
+  connection?.disconnect();
+  process.exit(0);
+}
+process.on("SIGTERM", stop);
+process.on("SIGINT", stop);
 function metrics() {
-  const obj = info();
-  if (!obj) stop(0);
+  let obj;
+  try {
+    obj = info();
+    if (obj && !connection) verifyMounts();
+  } catch {
+    // OrbStack may be unavailable during a restart. Attach only after checking isolation.
+    connection?.disconnect();
+    return;
+  }
+  if (!obj) {
+    connection?.disconnect();
+    return;
+  }
+  if (!connection) connectRelay();
   send({ type: "metrics", value: sample(obj) });
 }
 metrics();
