@@ -3,7 +3,7 @@
 set -euo pipefail
 umask 077
 [[ $(id -u) == 1000 && $HOME == /Users/jakub && ! -e /mnt/mac ]]
-history_script=$(cd "$(dirname "$0")" && pwd)/history.py
+scripts=$(cd "$(dirname "$0")" && pwd)
 cd "$HOME"
 stage=${2:?use the uncommitted staging directory}
 [[ $stage =~ ^/var/lib/t3-seed\.[A-Za-z0-9]{8}$ ]]
@@ -14,10 +14,9 @@ shopt -s nullglob
 # Only the workstation's primary checkouts need preinstalled dependencies.
 # Other projects arrive on demand.
 projects=(.repos/{dotfiles,legible,t3code} skinbase-monorepo)
-accounts=(.claude.json .gemini .t3-fork/userdata/providers)
 tools=(.bashrc .profile .zshenv .agents .legible .gitconfig .config/{git,opencode,zsh,starship.toml}
-       .local/bin .bun .cargo .rustup .local/{share,state}/{pnpm,opencode}
-       .cache/{ms-playwright,pnpm,opencode} .local/share/legible/session-search)
+       .local/bin .bun .cargo .rustup .local/{share,state}/pnpm
+       .cache/{ms-playwright,pnpm} .local/share/legible/session-search)
 copy() {
   local files=() item
   for item in "$@"; do
@@ -34,18 +33,8 @@ copy() {
   fi
 }
 copy_accounts() {
-  local login profile
-  for login in .codex/auth.json .claude/.credentials.json; do
-    profile=${login%/*}
-    [[ ! -L $profile && ! -L $dest/$profile ]]
-    if [[ -d $profile ]]; then
-      rsync -a --delete --delete-excluded --exclude="/${login##*/}" -- "$profile/" "$dest/$profile/"
-    else
-      # An absent source profile cannot trigger rsync's deletion of a staged login.
-      rm -f -- "$dest/$login"
-    fi
-  done
-  copy "${accounts[@]}"
+  python3 -I -B "$scripts/store.py" stage-accounts "$dest"
+  copy .claude.json
 }
 action=${1:?create, projects, accounts or summaries}
 case "$action" in
@@ -67,7 +56,7 @@ test ! -e "$dest/.ssh"
 test -L "$dest/.t3-fork/userdata/attachments"
 test -d "$dest/.repos"
 case "$action" in
-  create|accounts) python3 -I "$history_script" stage "$stage";;
-  summaries) python3 -I "$history_script" summaries "$stage";;
+  create|accounts) python3 -I "$scripts/history.py" stage "$stage";;
+  summaries) python3 -I "$scripts/history.py" summaries "$stage";;
 esac
 chmod 700 "$dest"

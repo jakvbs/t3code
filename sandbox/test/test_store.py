@@ -9,7 +9,11 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "workspaces"))
 import store
 
-LOGINS = (".claude/.credentials.json", ".codex/auth.json")
+PROFILES = ".t3-fork/userdata/providers/antigravity"
+TOKEN = "antigravity-acp/antigravity-oauth-token"
+LOGINS = (".claude/.credentials.json", ".codex/auth.json", ".gemini/oauth_creds.json",
+          ".gemini/antigravity-cli/antigravity-oauth-token", ".local/share/opencode/auth.json",
+          ".pi/agent/auth.json", *(f"{PROFILES}/{letter * 64}/{TOKEN}" for letter in "af"))
 
 
 def write(home, name):
@@ -66,7 +70,8 @@ class Workspaces(unittest.TestCase):
         private = [*LOGINS, ".claude/session", ".codex/session", ".gemini/log", ".pi/agent/sessions/run.jsonl",
                    ".bb/pi-bridge-sessions/run.jsonl", ".t3/dev/providers/log",
                    ".t3/userdata/providers/log", ".t3-fork/userdata/account",
-                   ".local/share/legible/session-search/index.db",
+                   ".config/opencode/settings", ".local/share/opencode/db", ".local/state/opencode/log",
+                   ".cache/opencode/data", ".local/share/legible/session-search/index.db",
                    ".local/share/legible/session-search/index.db-wal"]
         keep = [".repos/project/dirty", ".bb/settings", ".t3/dev/file", ".t3/userdata/file",
                 ".t3-fork/worktrees/change", ".local/share/legible/other/file", ".local/bin/tool"]
@@ -107,7 +112,8 @@ class Workspaces(unittest.TestCase):
         return self.root / "work" / row["id"] / "upper"
 
     def test_new_volumes_get_private_current_linux_logins(self):
-        for name in (*LOGINS, ".codex/config.toml", ".claude/projects/session"):
+        for name in (*LOGINS, ".codex/config.toml", ".claude/projects/session",
+                     f"{PROFILES}/{'A' * 64}/{TOKEN}", f"{PROFILES}/short/{TOKEN}"):
             write(self.home, name).chmod(0o644)
         parent = self.store.prepare("a" * 32)
         for name in LOGINS:
@@ -187,9 +193,72 @@ class Workspaces(unittest.TestCase):
         login.unlink()
         os.mkfifo(login)
         rejected("fifo")
-        self.assertFalse(any((self.root / "work").rglob(".credentials.json")))
+        self.assertEqual(list((self.root / "work").iterdir()), [])
         self.assertEqual(self.mounts, [])
         self.assertEqual(outside.read_text(), "outside/auth.json")
+
+    def test_missing_parent_starts_clean_and_uses_current_logins(self):
+        write(self.home, LOGINS[-1])
+        row = self.store.prepare("a" * 32, "b" * 32)
+        self.assertEqual((self.upper(row) / LOGINS[-1]).read_text(), LOGINS[-1])
+        self.assertIsNone(self.store.get("b" * 32))
+
+    def test_cleanup_stops_at_registration_and_never_follows_cloned_links(self):
+        parent = self.store.prepare("a" * 32)
+        child = "b" * 32
+        outside = write(self.root, "outside/keep")
+
+        def partial_clone(owner, source, target):
+            (target / "link").symlink_to(outside.parent)
+            raise OSError("clone failed")
+
+        with patch.object(store, "clone", partial_clone), self.assertRaisesRegex(OSError, "clone"):
+            self.store.prepare(child, parent["owner"])
+        self.assertEqual(outside.read_text(), "outside/keep")
+        self.assertEqual(list((self.root / "work").iterdir()), [self.upper(parent).parent])
+        self.assertIsNone(self.store.get(child))
+        with patch.object(self.store, "mount", side_effect=OSError("mount")), self.assertRaises(OSError):
+            self.store.prepare(child, parent["owner"])
+        self.restart()
+        self.assertTrue(self.upper(self.store.get(child)).is_dir())
+
+    def test_nested_profile_links_block_seeding_and_staging(self):
+        outside = self.root / "outside"
+        login = write(outside, TOKEN)
+        lower = self.root / "images/initial/home"
+        for root in (self.home, lower):
+            profile = root / PROFILES / ("a" * 64)
+            profile.parent.mkdir(parents=True)
+            profile.symlink_to(outside)
+            if root == self.home:
+                with self.assertRaisesRegex(ValueError, "provider logins"):
+                    self.store.prepare("a" * 32)
+                self.assertEqual(list((self.root / "work").iterdir()), [])
+            else:
+                with self.assertRaisesRegex(ValueError, "image"):
+                    self.restart()
+            with self.assertRaises((ValueError, OSError)):
+                store.stage_accounts(self.home, lower)
+            self.assertEqual(login.read_text(), TOKEN)
+            profile.unlink()
+
+    def test_account_staging_excludes_logins_even_after_profiles_disappear(self):
+        lower = self.root / "images/initial/home"
+        history = (".gemini/settings.json", ".codex/history.jsonl", ".claude/projects/session",
+                   f"{PROFILES}/{'a' * 64}/antigravity-acp/brain/id/.system_generated/logs/transcript.jsonl")
+        for name in (*LOGINS, *history):
+            write(self.home, name)
+        store.stage_accounts(self.home, lower)
+        for name in LOGINS:
+            self.assertFalse(os.path.lexists(lower / name), name)
+            write(lower, name)
+        self.home.rename(self.root / "previous")
+        self.home.mkdir()
+        store.stage_accounts(self.home, lower)
+        for name in LOGINS:
+            self.assertFalse(os.path.lexists(lower / name), name)
+        for name in history:
+            self.assertEqual((lower / name).read_text(), name)
 
     def test_stale_image_login_cannot_reappear_after_logout(self):
         lower = self.root / "images/initial/home"

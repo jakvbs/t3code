@@ -12,6 +12,9 @@ import subprocess as sp
 import sys
 import time
 
+sys.path.insert(0, str(Path(__file__).parent))
+from history import directory, regular
+
 ROOT = Path("/var/lib/t3-workspaces")
 RUN = Path("/run/t3-workspaces")
 HOME = Path("/Users/jakub")
@@ -21,10 +24,16 @@ SCOPE = re.compile(r"app-t3code-agents-[a-f0-9]{12}\.slice/"
                    r"t3code-([a-zA-Z0-9_-]+)-owner([a-f0-9]{32})-[a-f0-9]{8}\.scope")
 USER = ["setpriv", "--no-new-privs", "--reuid=1000", "--regid=1000", "--clear-groups"]
 
-LOGINS = (Path(".claude/.credentials.json"), Path(".codex/auth.json"))
+PROFILES = Path(".t3-fork/userdata/providers/antigravity")
+LOGINS = (
+    Path(".claude/.credentials.json"), Path(".codex/auth.json"), Path(".gemini/oauth_creds.json"),
+    Path(".gemini/antigravity-cli/antigravity-oauth-token"), Path(".local/share/opencode/auth.json"),
+    Path(".pi/agent/auth.json"), PROFILES / "*" / "antigravity-acp/antigravity-oauth-token",
+)
 PRIVATE_PATHS = {Path(name) for name in (
     ".codex", ".claude", ".claude.json", ".gemini", ".ssh", ".gnupg", ".test-claude", ".test-codex",
     ".pi", ".bb/pi-bridge-sessions", ".t3/dev/providers", ".t3/userdata/providers",
+    ".config/opencode", ".local/share/opencode", ".local/state/opencode", ".cache/opencode",
     ".t3-fork/userdata", ".local/share/legible/session-search",
 )}
 PRIVATE_PARENTS = {parent for path in PRIVATE_PATHS for parent in path.parents}
@@ -104,16 +113,78 @@ def template_name(value):
     return value
 
 
-def seed_logins(home, upper):
-    # Reuse the descriptor-relative, no-follow checks used for transcript imports.
-    sys.path.insert(0, str(Path(__file__).parent))
-    from history import directory, regular
-
+@contextmanager
+def optional_directory(home, relative):
     with ExitStack() as stack:
+        try:
+            fd = stack.enter_context(directory(home, relative))
+        except FileNotFoundError:
+            fd = None
+        yield fd
+
+
+def login_paths(home):
+    for path in LOGINS:
+        if "*" not in path.parts:
+            yield path
+            continue
+        with optional_directory(home, PROFILES) as profiles:
+            if profiles is not None:
+                for name in os.listdir(profiles):
+                    if re.fullmatch("[0-9a-f]{64}", name):
+                        yield PROFILES / name / path.relative_to(PROFILES / "*")
+
+
+@contextmanager
+def login_parents(home):
+    # Validate all existing ancestors before any copy or deletion. Only profiles are optional.
+    with directory(home, Path()), ExitStack() as stack:
+        parents = {}
+        for path in login_paths(home):
+            parent = stack.enter_context(optional_directory(home, path.parent))
+            if parent is not None:
+                parents[path] = parent
+        yield parents
+
+
+def check_image(home, *, clear=False):
+    try:
+        with login_parents(home) as parents:
+            for path, parent in parents.items():
+                try:
+                    if clear:
+                        os.unlink(path.name, dir_fd=parent)
+                    else:
+                        os.stat(path.name, dir_fd=parent, follow_symlinks=False)
+                        raise ValueError("Rebuild the workspace image without provider logins")
+                except FileNotFoundError:
+                    pass
+    except OSError as error:
+        raise ValueError("Unsafe workspace image profile") from error
+
+
+def stage_accounts(home, dest):
+    # A missing source cannot trigger rsync deletion. Clear stale logins independently.
+    with login_parents(home):
+        check_image(dest, clear=True)
+        for root in (Path(".claude"), Path(".codex"), Path(".gemini"), PROFILES.parent):
+            with optional_directory(home, root) as source:
+                if source is None:
+                    continue
+                excludes = [f"--exclude=/{path.relative_to(root)}" for path in LOGINS
+                            if path.is_relative_to(root)]
+                with directory(dest, root, create=True) as target:
+                    sp.run(["rsync", "-a", "--delete", "--delete-excluded", *excludes, "--",
+                            f"/proc/self/fd/{source}/", f"/proc/self/fd/{target}/"],
+                           pass_fds=(source, target), check=True)
+    check_image(dest)
+
+
+def seed_logins(home, upper):
+    with login_parents(home) as parents, ExitStack() as stack:
         sources = {}
-        for path in LOGINS:
+        for path, profile in parents.items():
             try:
-                profile = stack.enter_context(directory(home, path.parent))
                 sources[path] = stack.enter_context(regular(profile, path.name))
             except FileNotFoundError:
                 continue
@@ -129,9 +200,7 @@ class Store:
         self.image = template_name((ROOT / "current").read_text().strip())
         self.trial = self.image == "check"
         self.lower = ROOT / "images" / self.image / "home"
-        for path in LOGINS:
-            if (self.lower / path.parent).is_symlink() or os.path.lexists(self.lower / path):
-                raise ValueError("Rebuild the workspace image without provider logins")
+        check_image(self.lower)
         self.db = sqlite3.connect(ROOT / "workspaces.db")
         self.db.row_factory = sqlite3.Row
         self.db.executescript("""
@@ -207,20 +276,26 @@ class Store:
         key = secrets.token_hex(16)
         base = ROOT / "work" / key
         base.mkdir(mode=0o711)
-        private(base / "data")
-        private(base / "upper")
-        (base / "overlay").mkdir(mode=0o700)
-        (base / "home").mkdir(mode=0o700)
-        if inherited:
-            clone(parent, ROOT / "work" / identifier(inherited["id"]) / "upper", base / "upper")
-        if not self.trial:
-            try:
-                run(*USER, sys.executable, "-I", "-B", __file__, HOME, base / "upper", stderr=sp.PIPE)
-            except sp.CalledProcessError:
-                raise ValueError("Cannot initialize private provider logins from the Linux home") from None
-        with self.db:
-            self.db.execute("INSERT INTO workspaces VALUES(?,?,?,?,?)",
-                            (key, self.image, owner, parent, int(time.time())))
+        try:
+            private(base / "data")
+            private(base / "upper")
+            (base / "overlay").mkdir(mode=0o700)
+            (base / "home").mkdir(mode=0o700)
+            if inherited:
+                clone(parent, ROOT / "work" / identifier(inherited["id"]) / "upper", base / "upper")
+            if not self.trial:
+                try:
+                    run(*USER, sys.executable, "-I", "-B", __file__, HOME, base / "upper", stderr=sp.PIPE)
+                except sp.CalledProcessError:
+                    raise ValueError("Cannot initialize private provider logins from the Linux home") from None
+            with self.db:
+                self.db.execute("INSERT INTO workspaces VALUES(?,?,?,?,?)",
+                                (key, self.image, owner, parent, int(time.time())))
+        except BaseException:
+            # Even an interruption immediately after commit must leave the registered volume intact.
+            if not self.db.execute("SELECT 1 FROM workspaces WHERE id=?", (key,)).fetchone():
+                shutil.rmtree(base)
+            raise
         return self.mount(self.get(owner))
 
     def mount(self, row):
@@ -254,4 +329,11 @@ class Store:
 
 
 if __name__ == "__main__":
-    seed_logins(Path(sys.argv[1]), Path(sys.argv[2]))
+    if sys.argv[1] == "stage-accounts":
+        dest = Path(sys.argv[2])
+        if (os.getuid() != 1000 or Path.home() != HOME or dest.resolve(strict=True) != dest
+                or not re.fullmatch(r"/var/lib/t3-seed\.[A-Za-z0-9]{8}/home", str(dest))):
+            raise ValueError("Use image.sh with an unpublished staging directory as the Linux owner")
+        stage_accounts(HOME, dest)
+    else:
+        seed_logins(Path(sys.argv[1]), Path(sys.argv[2]))
