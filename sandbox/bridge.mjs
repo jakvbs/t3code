@@ -17,10 +17,10 @@ const orb = NodeOS.homedir() + "/.orbstack/bin/orb";
 process.title = "T3 Host Bridge " + machine;
 
 const exec = NodeUtil.promisify(NodeChildProcess.execFile);
-const run = async (bin, args, timeout = 4000) =>
-  (await exec(bin, args, { encoding: "utf8", timeout, killSignal: "SIGKILL" })).stdout;
+const run = async (bin, args, timeout = 4000, signal) =>
+  (await exec(bin, args, { encoding: "utf8", timeout, killSignal: "SIGKILL", signal })).stdout;
 const inspect = () =>
-  inspectMachine((args, timeout) => run(orb, args, timeout), machine, machineId);
+  inspectMachine((args, timeout, signal) => run(orb, args, timeout, signal), machine, machineId);
 
 const cpu = () =>
   NodeOS.cpus().reduce(
@@ -103,7 +103,13 @@ function openRelay() {
   );
 }
 
-const bridge = createBridge({ inspect, openRelay, sample, startCommand });
+const bridge = createBridge({
+  inspect,
+  openRelay,
+  sample,
+  startCommand,
+  report: (reason) => console.warn("T3 Host Bridge", reason),
+});
 function stop() {
   bridge.stop();
   process.exit(0);

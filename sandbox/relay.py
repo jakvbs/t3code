@@ -42,8 +42,12 @@ class Relay(asyncio.Protocol):
     def connection_lost(self, exc):
         self.pump.cancel()
 
+    def close_output(self):
+        if not self.output.is_closing():
+            self.output.abort()
+
     def emit(self, value):
-        if not self.closing:
+        if not self.closing and not self.output.is_closing():
             self.output.write(encode(value))
 
     def accept(self, reader, writer):
@@ -146,10 +150,17 @@ class Relay(asyncio.Protocol):
                 self.emit({"type": "offline"})
                 if not self.closing:
                     for task, client in self.clients.items():
-                        if client is not writer:
+                        if client is writer:
+                            continue
+                        if client.is_closing():
+                            # The final reply is already queued. Let a slow reader
+                            # finish it, with the same bound as relay shutdown.
+                            timer = asyncio.get_running_loop().call_later(1, client.transport.abort)
+                            task.add_done_callback(lambda _, handle=timer: handle.cancel())
+                        else:
                             client.transport.abort()
                             task.cancel()
-            if self.pending.pop(key, None) and session:
+            if self.pending.pop(key, None) and session and not writer.is_closing():
                 self.emit({"type": "cancel", "id": key})
             writer.close()
             with suppress(OSError):
@@ -186,8 +197,8 @@ async def serve(path):
         loop.add_signal_handler(signal.SIGTERM, relay.pump.cancel)
         stack.callback(loop.remove_signal_handler, signal.SIGTERM)
         stack.push_async_callback(relay.stop_pump)
-        output, _ = await loop.connect_write_pipe(lambda: relay, sys.stdout)
-        stack.callback(output.abort)
+        await loop.connect_write_pipe(lambda: relay, sys.stdout)
+        stack.callback(relay.close_output)
         server = await asyncio.start_unix_server(relay.accept, path, limit=MAX_LINE)
         stack.push_async_callback(relay.close, server)
         path.chmod(0o666)

@@ -3,15 +3,33 @@ import * as NodeCrypto from "node:crypto";
 import * as NodeReadline from "node:readline";
 import { SessionGrants } from "./grants.mjs";
 
+class ProbeError extends Error {}
+
 export async function inspectMachine(orb, machine, machineId) {
-  // Split each four-second probe budget. Only timeouts get a second
-  // attempt. A returned record or mount list must pass validation immediately.
+  // Keep the first probe alive for its full budget. Race a second read if it
+  // stalls, or retry on command failure. Validate the first returned data once.
   async function probe(args) {
+    const abort = new AbortController();
+    const request = async (ms) => orb(args, ms, abort.signal);
+    const deadline = performance.now() + 4000;
+    const first = request(4000);
+    const retry = Promise.withResolvers();
+    first.catch(retry.resolve);
+    const timer = setTimeout(retry.resolve, 2000);
     try {
-      return await orb(args, 2000);
-    } catch (error) {
-      if (!error?.killed || error.signal !== "SIGKILL") throw error;
-      return orb(args, 2000);
+      return await Promise.any([
+        first,
+        retry.promise.then(() => {
+          const left = Math.floor(deadline - performance.now());
+          if (left <= 0) throw new Error("Probe deadline elapsed");
+          return request(left);
+        }),
+      ]);
+    } catch {
+      throw new ProbeError("orb " + args[0] + " unavailable");
+    } finally {
+      clearTimeout(timer);
+      abort.abort();
     }
   }
   const obj = JSON.parse(await probe(["info", "-f", "json", machineId]));
@@ -25,7 +43,7 @@ export async function inspectMachine(orb, machine, machineId) {
   return state === "running" ? obj : null;
 }
 
-export function createBridge({ inspect, openRelay, sample, startCommand }) {
+export function createBridge({ inspect, openRelay, sample, startCommand, report = () => {} }) {
   const grants = new SessionGrants();
   const calls = new Map();
   const pending = new Map();
@@ -105,13 +123,14 @@ export function createBridge({ inspect, openRelay, sample, startCommand }) {
   function connectRelay() {
     const relay = openRelay();
     const lines = NodeReadline.createInterface({ input: relay.stdout });
-    function disconnect() {
+    function disconnect(reason) {
       if (connection?.input !== relay.stdin) return;
       connection = undefined;
       reset();
       lines.close();
       relay.stdin.destroy();
       relay.kill();
+      if (!stopped) report(typeof reason === "string" ? reason : "relay disconnected");
     }
     function write(msg) {
       try {
@@ -165,6 +184,7 @@ export function createBridge({ inspect, openRelay, sample, startCommand }) {
 
   let checking = false;
   let sampling = false;
+  let stale = false;
   let stopped = false;
 
   async function refresh() {
@@ -176,13 +196,15 @@ export function createBridge({ inspect, openRelay, sample, startCommand }) {
       obj = await inspect();
       if (stopped) return;
       if (!obj) {
-        connection?.disconnect();
+        connection?.disconnect("machine stopped");
         return;
       }
       if (previous !== generation) return;
       if (!connection) connectRelay();
-    } catch {
-      connection?.disconnect();
+    } catch (error) {
+      connection?.disconnect(
+        error instanceof ProbeError ? error.message : "machine verification failed",
+      );
       return;
     } finally {
       checking = false;
@@ -194,9 +216,17 @@ export function createBridge({ inspect, openRelay, sample, startCommand }) {
     const current = generation;
     try {
       const value = await sample(obj);
-      if (generation === current) send({ type: "metrics", value });
+      if (generation === current) {
+        send({ type: "metrics", value });
+        if (stale) report("metrics restored");
+        stale = false;
+      }
     } catch {
       // The guest expires the last successful sample.
+      if (generation === current && !stale) {
+        stale = true;
+        report("metrics unavailable");
+      }
     } finally {
       sampling = false;
     }

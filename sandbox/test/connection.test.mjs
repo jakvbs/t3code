@@ -24,17 +24,20 @@ function setup(t) {
   const host = {
     record,
     mounts: "",
+    config: t.mock.fn(() => host.mounts),
+    report: t.mock.fn(),
     sample: t.mock.fn(async () => ({ usedCores: 1 })),
     info: t.mock.fn(async () => JSON.stringify({ record })),
     relays: [],
     jobs: [],
   };
-  function orb(args, timeout) {
-    if (args[0] === "info" && args[3] === machineId) return host.info(timeout);
-    if (args.join(" ") === "config get machine.t3-work.mounts") return host.mounts;
+  function orb(args, timeout, signal) {
+    if (args[0] === "info" && args[3] === machineId) return host.info(timeout, signal);
+    if (args.join(" ") === "config get machine.t3-work.mounts") return host.config(timeout, signal);
     throw new Error("Unexpected OrbStack command");
   }
   const bridge = createBridge({
+    report: host.report,
     inspect: () => inspectMachine(orb, "t3-work", machineId),
     openRelay() {
       const relay = processWithPipes();
@@ -95,6 +98,10 @@ NodeTest.test(
     await refresh();
     NodeAssert.equal((await access("thread")).value.enabled, true);
     NodeAssert.equal(job.kill.mock.callCount(), 0);
+    NodeAssert.deepEqual(
+      host.report.mock.calls.map((c) => c.arguments[0]),
+      ["metrics unavailable"],
+    );
     job.stdout.write("ok");
     NodeAssert.equal(sent.at(-1).out, Buffer.from("ok").toString("base64"));
     NodeAssert.ok(!sent.some((msg) => msg.type === "metrics"));
@@ -128,14 +135,58 @@ NodeTest.test("one slow orb info gets a retry within the trust check budget", as
   NodeAssert.equal((await access("thread")).value?.enabled, true);
   NodeAssert.equal(host.jobs[0].kill.mock.callCount(), 0);
   NodeAssert.equal(host.info.mock.callCount(), 3);
-  const attempts = host.info.mock.calls.slice(1);
-  NodeAssert.ok(attempts.reduce((sum, call) => sum + call.arguments[0], 0) <= 4000);
+  NodeAssert.equal(host.info.mock.calls[1].arguments[0], 4000);
+  NodeAssert.ok(host.info.mock.calls[2].arguments[0] <= 4000);
   host.info.mock.mockImplementation(timeout);
   await refresh();
   NodeAssert.equal(host.info.mock.callCount(), 5);
   NodeAssert.equal((await access("thread")).code, 503);
   NodeAssert.equal(host.jobs[0].kill.mock.callCount(), 1);
   NodeAssert.equal(relay.kill.mock.callCount(), 1);
+  NodeAssert.equal(host.report.mock.calls.at(-1).arguments[0], "orb info unavailable");
+});
+
+NodeTest.test("a slow first probe and its retry can each win and cancel their peer", async (t) => {
+  const { host, refresh, access } = setup(t);
+  await refresh();
+  host.relays[0].receive({ type: "ready" });
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  for (const winner of [0, 1]) {
+    const probes = [];
+    host.info.mock.mockImplementation((timeout, signal) => {
+      const { promise, resolve, reject } = Promise.withResolvers();
+      probes.push({ timeout, signal, resolve });
+      signal.addEventListener("abort", () => reject(new Error("cancelled")));
+      return promise;
+    });
+    const pending = refresh();
+    NodeAssert.equal(probes[0].timeout, 4000);
+    t.mock.timers.tick(2000);
+    await Promise.resolve();
+    NodeAssert.equal(probes.length, 2);
+    const peer = probes[1 - winner].signal;
+    NodeAssert.equal(peer.aborted, false);
+    t.mock.timers.tick(1500);
+    probes[winner].resolve(JSON.stringify({ record: host.record }));
+    await pending;
+    NodeAssert.equal(peer.aborted, true);
+    NodeAssert.equal((await access("thread")).code, 200);
+  }
+});
+
+NodeTest.test("retry a failed mount command once, never a returned mount list", async (t) => {
+  const { host, refresh } = setup(t);
+  host.config.mock.mockImplementationOnce(() => {
+    throw new Error("temporary");
+  });
+  await refresh();
+  NodeAssert.equal(host.config.mock.callCount(), 2);
+  NodeAssert.equal(host.relays.length, 1);
+  host.mounts = "/Users";
+  await refresh();
+  NodeAssert.equal(host.config.mock.callCount(), 3);
+  NodeAssert.equal(host.relays[0].relay.kill.mock.callCount(), 1);
+  NodeAssert.equal(host.report.mock.calls.at(-1).arguments[0], "machine verification failed");
 });
 
 NodeTest.test(
@@ -195,9 +246,11 @@ NodeTest.test(
     await started.promise;
     await refresh();
     NodeAssert.equal(host.sample.mock.callCount(), 2);
-    host.info.mock.mockImplementationOnce(async () => {
+    const unavailable = async () => {
       throw new Error("orb unavailable");
-    });
+    };
+    host.info.mock.mockImplementationOnce(unavailable);
+    host.info.mock.mockImplementationOnce(unavailable, host.info.mock.callCount() + 1);
     await refresh();
     NodeAssert.equal((await access("thread")).code, 503);
     await refresh();
