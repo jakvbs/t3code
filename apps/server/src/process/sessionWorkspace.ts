@@ -131,6 +131,11 @@ export function logicalWorkspacePath(realPath: string) {
   return realPath.replace(view, "/Users/jakub");
 }
 
+// enter.py exposes both manager-owned home aliases verbatim, but mounts a separate /tmp.
+export function sessionVcsHome(cwd: string) {
+  return sandboxActive() ? view.exec(cwd)?.[0] : undefined;
+}
+
 export function sessionVcsLaunch(cwd: string, command: string, args: readonly string[]) {
   const match = view.exec(cwd);
   if (!match || !sandboxActive()) return undefined;

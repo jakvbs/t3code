@@ -31,6 +31,7 @@ import { workspaceFoldersTestLayer } from "../../testkit/CheckpointFixtures.ts";
 import * as Base64Url from "effect/encoding/Base64Url";
 import { parseTurnDiffFilesFromNumstat } from "./Diffs.ts";
 import * as CheckpointStore from "./CheckpointStore.ts";
+import { importedHead } from "./sessionRepositories.ts";
 import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
 import * as ServerConfig from "../config.ts";
@@ -172,13 +173,25 @@ it.layer(layerTest)("CheckpointStore.layer", (it) => {
           yield* initRepoWithCommit(checkout(name));
           yield* fs.remove(NodePath.join(checkout(name), ".git/logs"), { recursive: true });
         }
-        for (const name of ["web", "docs", "api"]) {
+        expect(yield* importedHead(checkout("api"))).toBeNull();
+        yield* git(root, ["clone", "api", "clone"]);
+        for (const name of ["web", "docs", "api", "clone"]) {
           yield* writeTextFile(NodePath.join(checkout(name), "README.md"), name + "\n");
         }
         yield* git(checkout("web"), ["commit", "-am", "session edit"]);
+        yield* git(checkout("clone"), [
+          "-c",
+          "user.name=Test",
+          "-c",
+          "user.email=test@test.com",
+          "commit",
+          "-am",
+          "after clone",
+        ]);
         const scopes = yield* service.repositoryScopes({ ...thread, rootScope: scope });
         expect(scopes.map((entry) => entry.cwd).sort()).toEqual([
           checkout("api"),
+          checkout("clone"),
           checkout("docs"),
           checkout("web"),
         ]);

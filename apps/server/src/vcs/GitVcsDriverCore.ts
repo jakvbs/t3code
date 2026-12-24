@@ -61,7 +61,7 @@ import { decodeJsonResult } from "@t3tools/shared/schemaJson";
 import { resolveSpawnCommand, runsGitWithoutConsole } from "@t3tools/shared/shell";
 import { parseT3ProjectFile } from "@t3tools/shared/t3ProjectFile";
 import { resolveProjectFileBackedSetting } from "@t3tools/shared/projectSettings";
-import { sessionVcsLaunch } from "../process/sessionWorkspace.ts";
+import { sessionVcsHome, sessionVcsLaunch } from "../process/sessionWorkspace.ts";
 import { gitCommandDuration, gitCommandsTotal, withMetrics } from "../observability/Metrics.ts";
 import { collapseBinaryFormatPatches, isBinaryFormat } from "./binaryFormatDiff.ts";
 import { gitBool } from "./checkpointCaptureIndex.ts";
@@ -1136,7 +1136,11 @@ const createTrace2Monitor = Effect.fnUntraced(function* (
   // Git's detached auto-maintenance inherits GIT_TRACE2_EVENT and can append after the command
   // exits, so removing the directory can fail with ENOTEMPTY. A leftover temp file is harmless.
   const traceFilePath = yield* Effect.acquireRelease(
-    fs.makeTempFile({ prefix: `t3code-git-trace2-${process.pid}-`, suffix: ".json" }),
+    fs.makeTempFile({
+      directory: sessionVcsHome(input.cwd),
+      prefix: `t3code-git-trace2-${process.pid}-`,
+      suffix: ".json",
+    }),
     (file) => Effect.ignore(fs.remove(path.dirname(file), { recursive: true })),
   );
   const hookStartByChildKey = new Map<
@@ -1765,9 +1769,27 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       run === null ? null : { files: run.files, commands: run.commands, digest: run.digest },
     );
 
+  // A probe in a writable workspace must run under the same mounts as the hook itself.
+  const spawnHookProbe = Effect.fn("GitVcsDriver.spawnHookProbe")(function* (
+    cwd: string,
+    probe: string,
+    directory: string,
+  ) {
+    const session = sessionVcsLaunch(cwd, probe, []);
+    return yield* commandSpawner.spawn(
+      ChildProcess.make(session?.command ?? probe, session?.args ?? [], {
+        cwd: session?.cwd ?? directory,
+        env: session ? yield* HostProcess.Environment : {},
+        stdin: "ignore",
+        stdout: "ignore",
+        stderr: "ignore",
+      }),
+    );
+  });
+
   /**
    * The approved push's hooks directory: one launcher per approved hook, each starting the hook
-   * by its own path as husky's `$0` lookups need, in the server's state directory. Git skips a
+   * by its own path as husky's `$0` lookups need, where Git can see it. Git skips a
    * hook it may not execute, so this fails unless a script written here the same way ran.
    */
   const approvedHooksDirectory = Effect.fnUntraced(function* (
@@ -1779,8 +1801,9 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       yield* fileSystem.chmod(file, 0o755);
     });
     const write = Effect.gen(function* () {
-      const parent = path.join(stateDir, "push-hooks");
-      yield* fileSystem.makeDirectory(parent, { recursive: true });
+      const home = sessionVcsHome(input.cwd);
+      const parent = home ?? path.join(stateDir, "push-hooks");
+      if (!home) yield* fileSystem.makeDirectory(parent, { recursive: true });
       const directory = yield* fileSystem.makeTempDirectoryScoped({
         directory: parent,
         prefix: "push-",
@@ -1818,15 +1841,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       });
     const started = Effect.gen(function* () {
       yield* writeScript(probe, "#!/bin/sh\nexit 0\n");
-      const child = yield* commandSpawner.spawn(
-        ChildProcess.make(probe, [], {
-          cwd: directory,
-          env: {},
-          stdin: "ignore",
-          stdout: "ignore",
-          stderr: "ignore",
-        }),
-      );
+      const child = yield* spawnHookProbe(input.cwd, probe, directory);
       const exitCode = yield* child.exitCode;
       yield* fileSystem.remove(probe);
       return exitCode;
@@ -2922,23 +2937,13 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         const hookStarts =
           hostPlatform === "win32"
             ? Effect.succeed(true)
-            : commandSpawner
-                .spawn(
-                  ChildProcess.make(hook, [], {
-                    cwd: privateObjects,
-                    env: {},
-                    stdin: "ignore",
-                    stdout: "ignore",
-                    stderr: "ignore",
-                  }),
-                )
-                .pipe(
-                  Effect.flatMap((child) => child.exitCode),
-                  Effect.scoped,
-                  Effect.timeoutOption(PUSH_HOOKS_START_TIMEOUT),
-                  Effect.map((exitCode) => Option.isSome(exitCode) && exitCode.value === 0),
-                  Effect.catchCause(() => Effect.succeed(false)),
-                );
+            : spawnHookProbe(fetchCwd, hook, privateObjects).pipe(
+                Effect.flatMap((child) => child.exitCode),
+                Effect.scoped,
+                Effect.timeoutOption(PUSH_HOOKS_START_TIMEOUT),
+                Effect.map((exitCode) => Option.isSome(exitCode) && exitCode.value === 0),
+                Effect.catchCause(() => Effect.succeed(false)),
+              );
         const hookReady = Effect.gen(function* () {
           if (!(yield* gitAtLeast(fetchCwd, 28))) return false;
           yield* writeHook;
@@ -6016,6 +6021,29 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
   ];
   const diffCached = [...commitDiff, "--cached"];
 
+  // The server can follow an absolute symlink to a different checkout than Git sees.
+  const resolveIndexFile = Effect.fn("GitVcsDriver.resolveIndexFile")(function* (
+    cwd: string,
+    index: string,
+    mode: "copy" | "replace",
+  ) {
+    const home = sessionVcsHome(cwd);
+    const hasIndex = yield* fileSystem.exists(index);
+    if (!home && mode === "copy") return { indexPath: index, hasIndex };
+    const indexPath = hasIndex
+      ? yield* fileSystem.realPath(index)
+      : path.join(yield* fileSystem.realPath(path.dirname(index)), path.basename(index));
+    if (home && !isPathWithinRoot(yield* fileSystem.realPath(home), indexPath)) {
+      return yield* new GitCommandError({
+        operation: "GitVcsDriver.resolveIndexFile",
+        command: "git rev-parse --git-path index",
+        cwd,
+        detail: "The Git index resolves outside the session.",
+      });
+    }
+    return { indexPath, hasIndex };
+  });
+
   const prepareCommitContext: GitVcsDriver.GitVcsDriver["Service"]["prepareCommitContext"] =
     Effect.fn("prepareCommitContext")(function* (cwd, filePaths, options) {
       return yield* Effect.scoped(
@@ -6033,8 +6061,8 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
               : [yield* readGitPaths(["index"]), yield* readGitPaths(["objects"])];
           // Git's relative paths use the physical cwd, even when the project uses a symlink.
           const physicalCwd = yield* fileSystem.realPath(cwd);
-          const indexPath = path.resolve(physicalCwd, indexValue);
           const directory = yield* fileSystem.makeTempDirectoryScoped({
+            directory: sessionVcsHome(cwd),
             prefix: "t3code-commit-index-",
           });
           const tempIndexPath = path.join(directory, "index");
@@ -6060,13 +6088,13 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
             "-c",
             "splitIndex.sharedIndexExpire=never",
           ];
-          if (yield* fileSystem.exists(indexPath)) {
-            const { mtime } = yield* fileSystem.stat(indexPath);
-            yield* fileSystem.copyFile(indexPath, tempIndexPath);
-            const indexTime = Option.isSome(mtime)
-              ? Math.max(0, Math.floor(mtime.value.getTime() / 1000))
-              : 0;
-            yield* fileSystem.utimes(tempIndexPath, indexTime, indexTime);
+          const { indexPath, hasIndex } = yield* resolveIndexFile(
+            cwd,
+            path.resolve(physicalCwd, indexValue),
+            "copy",
+          );
+          if (hasIndex) {
+            yield* copyIndexFile(indexPath, tempIndexPath);
             yield* runGit(
               "GitVcsDriver.prepareCommitContext.expandSplitIndex",
               cwd,
@@ -6155,11 +6183,11 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         "index",
       ]);
       const physicalCwd = yield* fileSystem.realPath(cwd);
-      const indexLink = path.resolve(physicalCwd, indexLocation.replace(/\n$/, ""));
-      const hasIndex = yield* fileSystem.exists(indexLink);
-      const indexPath = hasIndex
-        ? yield* fileSystem.realPath(indexLink)
-        : path.join(yield* fileSystem.realPath(path.dirname(indexLink)), path.basename(indexLink));
+      const { indexPath, hasIndex } = yield* resolveIndexFile(
+        cwd,
+        path.resolve(physicalCwd, indexLocation.replace(/\n$/, "")),
+        "replace",
+      );
       const directory = yield* fileSystem.makeTempDirectoryScoped({
         directory: path.dirname(indexPath),
         prefix: "t3code-commit-index-",
@@ -6277,8 +6305,10 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     return yield* Effect.scoped(
       Effect.gen(function* () {
         const physicalCwd = yield* fileSystem.realPath(cwd);
-        const indexPath = yield* fileSystem.realPath(
+        const { indexPath } = yield* resolveIndexFile(
+          cwd,
           path.resolve(physicalCwd, indexLocation.replace(/\n$/, "")),
+          "replace",
         );
         const lockPath = `${indexPath}.lock`;
         const directory = yield* fileSystem.makeTempDirectoryScoped({
@@ -7240,6 +7270,9 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
   // External filters can change behavior without any of those changing.
   const readReviewIndexStamp = Effect.fn("GitVcsDriver.review.indexStamp")(
     function* (cwd: string, indexPath: string) {
+      // A cached copy must stay private between reads. Session Git cannot see server temp
+      // files, and a copy in its writable home could change without the real index moving.
+      if (sessionVcsHome(cwd)) return null;
       // Git 2.41 added --attr-source, needed to pin conversions during refresh.
       if (hostPlatform !== "linux" || !(yield* gitAtLeast(cwd, 41))) return null;
       const device = yield* Effect.tryPromise({
@@ -7600,9 +7633,11 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     const prefix = `t3code-review-index-${process.pid}-`;
     // The pathspec excludes every other entry, so an index holding only the added paths diffs
     // the same as a copy of the real one. Git reads the missing file as an empty index.
-    const tempIndexPath = isolated
-      ? path.join(yield* fileSystem.makeTempDirectoryScoped({ prefix }), "index")
-      : yield* fileSystem.makeTempFileScoped({ prefix });
+    const directory = yield* fileSystem.makeTempDirectoryScoped({
+      directory: sessionVcsHome(cwd),
+      prefix,
+    });
+    const tempIndexPath = path.join(directory, "index");
     const env = { GIT_INDEX_FILE: tempIndexPath } satisfies NodeJS.ProcessEnv;
     const tempIndexConfig = [
       ...gitConfigArgs,
@@ -7613,8 +7648,11 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     ];
     let refresh: Fiber.Fiber<void> | undefined;
     if (!isolated) {
-      const indexPath = knownIndexPath ?? path.resolve(cwd, indexValue.replace(/\n$/, ""));
-      const exists = yield* fileSystem.exists(indexPath);
+      const { indexPath, hasIndex: exists } = yield* resolveIndexFile(
+        cwd,
+        knownIndexPath ?? path.resolve(cwd, indexValue.replace(/\n$/, "")),
+        "copy",
+      );
       const stamp = exists ? ((yield* readReviewIndexStamp(cwd, indexPath))?.key ?? null) : null;
       const copy = reviewIndexCopies.get(indexPath);
       const copiedRefreshed =

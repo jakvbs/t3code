@@ -3350,6 +3350,56 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
       }),
     );
 
+    it.effect("reviews tracked and new files with a private temp directory without staging", () =>
+      Effect.gen(function* () {
+        const home = yield* makeTmpDir();
+        const privateTmp = yield* makeTmpDir();
+        const cwd = NodePath.join(home, "repo");
+        yield* initRepoWithCommit(cwd);
+        yield* writeTextFile(cwd, "README.md", "edited\n");
+        yield* writeTextFile(cwd, "new.txt", "added\n");
+        const fs = yield* FileSystem.FileSystem;
+        const index = NodePath.join(cwd, ".git", "index");
+        const before = yield* fs.readFile(index);
+        using _home = vi.spyOn(SessionWorkspace, "sessionVcsHome").mockReturnValue(home);
+        const delegate = yield* ChildProcessSpawner.ChildProcessSpawner;
+        // A server temp file has no contents in Git's mount namespace.
+        const spawner = ChildProcessSpawner.make((command) => {
+          if (!ChildProcess.isStandardCommand(command)) return delegate.spawn(command);
+          const env = command.options.env;
+          const file = env?.GIT_INDEX_FILE;
+          if (typeof file !== "string" || file.startsWith(home + NodePath.sep))
+            return delegate.spawn(command);
+          return delegate.spawn(
+            ChildProcess.make(command.command, command.args, {
+              ...command.options,
+              env: { ...env, GIT_INDEX_FILE: NodePath.join(privateTmp, NodePath.basename(file)) },
+            }),
+          );
+        });
+        const driver = yield* makeGitVcsDriverCore().pipe(
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+        );
+        const preview = yield* driver.getReviewDiffPreview({ cwd });
+        const patch = preview.sources.find((source) => source.kind === "working-tree")?.diff ?? "";
+        assert.include(patch, "+edited");
+        assert.include(patch, "+added");
+        assert.notInclude(patch, "deleted file mode");
+        const context = yield* driver.prepareCommitContext(cwd);
+        assert.include(context?.stagedPatch ?? "", "+edited");
+        assert.include(context?.stagedPatch ?? "", "+added");
+        assert.deepStrictEqual(yield* fs.readFile(index), before);
+
+        if (symlinksSupported) {
+          const outside = NodePath.join(privateTmp, "outside-index");
+          yield* fs.rename(index, outside);
+          yield* fs.symlink(outside, index);
+          const error = yield* driver.prepareCommitContext(cwd).pipe(Effect.flip);
+          assert.include(error.detail, "outside the session");
+        }
+      }).pipe(Effect.provide(layerServerConfig)),
+    );
+
     it.effect("keeps commit previews in the session alias without rewriting patch text", () =>
       Effect.gen(function* () {
         const cwd = yield* makeTmpDir();

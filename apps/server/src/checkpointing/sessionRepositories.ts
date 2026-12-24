@@ -75,10 +75,17 @@ export const importedHead = Effect.fn("CheckpointService.importedHead")(
     if (headType === undefined) return "HEAD";
     if (headType !== "File") return null;
     const log = yield* fs.open(head);
-    const bytes = yield* log.readAlloc(65);
+    const bytes = yield* log.readAlloc(4096);
     if (Option.isNone(bytes)) return null;
-    const old = /^([0-9a-f]{40}|[0-9a-f]{64}) /.exec(new TextDecoder().decode(bytes.value))?.[1];
-    return old && !/^0+$/.test(old) ? old : null;
+    const first = new TextDecoder().decode(bytes.value).split("\n", 1)[0]!;
+    const old = /^([0-9a-f]{40}|[0-9a-f]{64}) /.exec(first)?.[1];
+    if (!old || !/^0+$/.test(old)) return old ?? null;
+    // A clone records the starting commit as the new HEAD. A first local commit also
+    // starts from zero, but belongs to the turn and must not become its baseline.
+    const cloned = /^([0-9a-f]{40}|[0-9a-f]{64}) [^\t]*\tclone: /.exec(
+      first.slice(old.length + 1),
+    )?.[1];
+    return cloned?.length === old.length && !/^0+$/.test(cloned) ? cloned : null;
   },
   Effect.scoped,
   Effect.orElseSucceed(() => null),
