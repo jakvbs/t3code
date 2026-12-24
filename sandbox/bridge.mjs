@@ -151,7 +151,8 @@ const server = NodeHttp.createServer(async (req, res) => {
       body += part;
       if (body.length > 4096) return finish(413);
     }
-    const { threadId, enabled, expected, environmentId } = JSON.parse(body);
+    const request = JSON.parse(body);
+    const { threadId, enabled, environmentId } = request;
     if (
       typeof threadId !== "string" ||
       !/^[a-zA-Z0-9:_.%-]{1,512}$/.test(threadId) ||
@@ -180,7 +181,11 @@ const server = NodeHttp.createServer(async (req, res) => {
       environment.environmentId !== environmentId
     )
       return finish(403);
-    const { code, value } = await bridge.access(threadId, enabled, expected, () => res.destroyed);
+    if (res.destroyed) return;
+    const client = new AbortController();
+    res.once("close", () => client.abort());
+    const { code, value } = await bridge.control(request, client.signal);
+    if (res.destroyed) return;
     return finish(code, value);
   } catch {
     return finish(503);

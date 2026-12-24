@@ -32,6 +32,7 @@ function setup(t) {
     info: t.mock.fn(async () => JSON.stringify({ record })),
     relays: [],
     jobs: [],
+    commands: new NodeEvents.EventEmitter(),
     tunnels: [],
   };
   function orb(args, timeout, signal) {
@@ -66,6 +67,7 @@ function setup(t) {
       const child = processWithPipes();
       child.args = args;
       host.jobs.push(child);
+      host.commands.emit("start", child);
       return { child, stop: child.kill };
     },
   });
@@ -526,5 +528,140 @@ NodeTest.test(
     await refresh();
     NodeAssert.equal(host.relays.length, 2);
     NodeAssert.equal((await access("thread")).code, 503);
+  },
+);
+
+const target = { threadId: "thread", environmentId: "local" };
+const suffix = "/items/a%2Fb?q=a+b#offers";
+const local = "http://localhost:5173" + suffix;
+const click = { ...target, action: "openEdge", url: local };
+
+NodeTest.test(
+  "web click and CLI share only their own thread's preview with Host Access off",
+  async (t) => {
+    const { host, control, refresh } = setup(t);
+    await refresh();
+    const { receive, sent } = host.relays[0];
+    const { signal } = new AbortController();
+    NodeAssert.equal((await control(click, signal)).code, 503);
+    receive({ type: "ready" });
+    const state = await control(target, signal);
+    NodeAssert.equal(state.value.edgePreview, true);
+    NodeAssert.equal(state.value.enabled, false);
+    const before = sent.length;
+    const opening = control(click, signal);
+    const [watch] = host.tunnels;
+    NodeAssert.equal(watch.owner, "39200d1e8a8dbbb6d7bcea51e02b99f0");
+    NodeAssert.equal(watch.port, 5173);
+    const started = NodeEvents.once(host.commands, "start");
+    watch.child.stdout.write("42:40000:12345\n");
+    const [job] = await started;
+    const origin = new URL(job.args[2]).origin;
+    NodeAssert.match(origin, /^http:\/\/[a-f0-9]{32}\.localhost:\d+$/);
+    NodeAssert.deepEqual(job.args, [
+      NodeOS.homedir() + "/.local/bin/browse",
+      "navigate",
+      origin + suffix,
+      "--keepVisible",
+    ]);
+    job.stdout.write("private output");
+    job.emit("close", 0);
+    NodeAssert.deepEqual(await opening, { code: 200, value: { opened: true } });
+    NodeAssert.equal(sent.length, before);
+    NodeAssert.deepEqual(await control(target, signal), state);
+    receive(command);
+    NodeAssert.equal(sent.at(-1).code, 126);
+
+    for (const threadId of ["thread", "child"]) {
+      const next = NodeEvents.once(host.commands, "start");
+      receive({
+        ...browse,
+        threadId,
+        args: ["tabs", "new", "--json", JSON.stringify({ url: local })],
+      });
+      if (threadId === "child") {
+        const other = host.tunnels[1];
+        NodeAssert.notEqual(other.owner, watch.owner);
+        NodeAssert.equal(other.port, watch.port);
+        other.child.stdout.write("43:40001:12346\n");
+      }
+      const [tab] = await next;
+      const { url } = JSON.parse(tab.args[3]);
+      NodeAssert.equal(url.endsWith(suffix), true);
+      NodeAssert.equal(new URL(url).origin === origin, threadId === "thread");
+      tab.emit("close", 0);
+      NodeAssert.equal(sent.at(-1).code, 0);
+    }
+    NodeAssert.equal(host.tunnels.length, 2);
+  },
+);
+
+NodeTest.test(
+  "the web action cannot open arbitrary URLs, supply commands or change a grant",
+  async (t) => {
+    const { host, control, refresh } = setup(t);
+    await refresh();
+    const { receive, sent } = host.relays[0];
+    receive({ type: "ready" });
+    const { signal } = new AbortController();
+    const state = await control(target, signal);
+    for (const url of [
+      null,
+      {},
+      "about:blank",
+      "https://localhost:5173",
+      "http://localhost.example:5173",
+      "http://user@localhost:5173",
+      "http://127.0.0.1:0",
+      "http://app.localhost:5173",
+      "file:///tmp/app",
+      "http://[::1]:5173/\\path",
+    ])
+      NodeAssert.equal((await control({ ...click, url }, signal)).code, 400);
+    for (const extra of [
+      { action: "exec" },
+      { args: ["status"] },
+      { enabled: true, expected: state.value.revision },
+    ])
+      NodeAssert.equal((await control({ ...click, ...extra }, signal)).code, 400);
+    NodeAssert.deepEqual(await control(target, signal), state);
+    NodeAssert.equal(host.jobs.length + host.tunnels.length, 0);
+    NodeAssert.ok(!sent.some((msg) => msg.type === "set"));
+  },
+);
+
+NodeTest.test(
+  "unavailable and cancelled local navigations never fall back to the host",
+  async (t) => {
+    const { host, control, refresh } = setup(t);
+    await refresh();
+    const { receive, sent, relay } = host.relays[0];
+    receive({ type: "ready" });
+    const cli = { ...browse, args: ["navigate", local] };
+    receive(cli);
+    const client = new AbortController();
+    const opening = control(click, client.signal);
+    receive({ type: "cancel", id: browse.id });
+    NodeAssert.equal(sent.at(-1).code, 126);
+    NodeAssert.equal(host.tunnels[0].child.kill.mock.callCount(), 0);
+    client.abort();
+    NodeAssert.equal((await opening).code, 503);
+    NodeAssert.equal(host.tunnels[0].child.kill.mock.callCount(), 1);
+    receive(cli);
+    const failed = NodeEvents.once(relay.stdin, "data");
+    host.tunnels[1].child.emit("exit", 1);
+    await failed;
+    NodeAssert.equal(sent.at(-1).code, 1);
+    NodeAssert.match(sent.at(-1).error, /No running HTTP app/);
+    NodeAssert.equal(host.jobs.length, 0);
+
+    const started = NodeEvents.once(host.commands, "start");
+    const pending = control(click, new AbortController().signal);
+    host.tunnels[2].child.stdout.write("42:40000:12345\n");
+    const [job] = await started;
+    host.tunnels[2].child.emit("exit", 1);
+    job.emit("close", 0);
+    NodeAssert.equal((await pending).code, 503);
+    NodeAssert.equal(job.kill.mock.callCount(), 1);
   },
 );

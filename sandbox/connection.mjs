@@ -1,7 +1,7 @@
 import * as NodeAssert from "node:assert/strict";
 import * as NodeCrypto from "node:crypto";
 import * as NodeReadline from "node:readline";
-import { browseRequest } from "./browse.mjs";
+import { browseRequest, openEdgeRequest } from "./browse.mjs";
 import { SessionGrants } from "./grants.mjs";
 
 class ProbeError extends Error {}
@@ -70,16 +70,23 @@ export function createBridge({
   }
   const send = (msg) => connection?.write(msg) ?? true;
   const reply = (id, fields) => send({ type: "reply", id, ...fields });
+  function finish(id, call, result) {
+    if (calls.get(id) !== call) return;
+    calls.delete(id);
+    call.cleanup?.();
+    if (call.web)
+      call.web(result.code === 0 ? { code: 200, value: { opened: true } } : { code: 503 });
+    else reply(id, result);
+  }
   function cancel(id) {
     const call = calls.get(id);
     if (!call) return;
-    calls.delete(id);
-    call.stop?.();
     const error =
       call.op === "exec"
         ? "Host access revoked or client disconnected."
         : "Agent Edge call cancelled.";
-    reply(id, { code: 126, error });
+    finish(id, call, { code: 126, error });
+    call.stop?.();
   }
   function revoke(threadId, sessionEnded = false) {
     const changed = grants.revoke(threadId);
@@ -96,20 +103,61 @@ export function createBridge({
     for (const id of calls.keys()) cancel(id);
     for (const item of pending.values()) item.done(false);
   }
-  async function preview({ id, threadId, op, action, port }) {
-    const current = generation;
-    const call = { threadId, op };
+  async function preview(id, call, action, port, navigate) {
+    const { threadId } = call;
+    const pendingOpen = new AbortController();
+    call.stop = () => pendingOpen.abort();
     calls.set(id, call);
-    let result;
+    // The guest CLI has an eight-second first-reply budget, shorter than a cold open.
+    if (navigate && !call.web) reply(id, {});
     try {
       const owner = NodeCrypto.createHash("sha256").update(threadId).digest("hex").slice(0, 32);
-      result = await edge.handle({ threadId, owner, action, port });
+      const { code, out, error, origin, signal } = await edge.handle(
+        { threadId, owner, action, port },
+        pendingOpen.signal,
+      );
+      if (calls.get(id) !== call) return;
+      if (!navigate || code !== 0) return finish(id, call, { code, out, error });
+      signal.throwIfAborted();
+      const lost = () => cancel(id);
+      signal.addEventListener("abort", lost, { once: true });
+      call.cleanup = () => signal.removeEventListener("abort", lost);
+      run(id, call, navigate(origin), "");
     } catch {
-      result = { code: 1, out: "", error: "Preview unavailable." };
+      finish(id, call, { code: 1, out: "", error: "Preview unavailable." });
     }
-    if (generation !== current || calls.get(id) !== call) return;
-    calls.delete(id);
-    reply(id, result);
+  }
+
+  async function control(body, signal) {
+    const { threadId, enabled, expected, action, url } = body;
+    if (action === undefined) return access(threadId, enabled, expected, () => signal.aborted);
+    if (
+      action !== "openEdge" ||
+      Object.keys(body).some((key) => !["threadId", "environmentId", "action", "url"].includes(key))
+    )
+      return { code: 400 };
+    const request = openEdgeRequest(url);
+    if (!request) return { code: 400 };
+    if (!online || signal.aborted) return { code: 503 };
+    if (calls.size >= 32) return { code: 429 };
+    const id = Symbol();
+    const { promise, resolve } = Promise.withResolvers();
+    const abort = () => cancel(id);
+    signal.addEventListener("abort", abort, { once: true });
+    const timer = setTimeout(abort, 20000);
+    try {
+      void preview(
+        id,
+        { threadId, op: "browse", web: resolve },
+        "open",
+        request.port,
+        request.navigate,
+      );
+      return await promise;
+    } finally {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", abort);
+    }
   }
 
   function launch(msg) {
@@ -133,7 +181,8 @@ export function createBridge({
       return reply(id, { code: 126, error: "Host access OFF. Continue in Linux." });
     if (calls.has(id) || calls.size >= 32)
       return reply(id, { code: 125, error: "Invalid arguments or too many commands." });
-    if (op === "edge") return preview(msg);
+    const call = { threadId, op };
+    if (op === "edge") return preview(id, call, msg.action, msg.port);
     let { args, input } = msg;
     if (op === "browse") {
       const request = input == null && browseRequest(args);
@@ -144,6 +193,7 @@ export function createBridge({
         });
       if (request.help)
         return reply(id, { code: 0, out: Buffer.from(request.help).toString("base64") });
+      if (request.navigate) return preview(id, call, "open", request.port, request.navigate);
       args = request.args;
       input = "";
     } else if (
@@ -154,19 +204,28 @@ export function createBridge({
       input.length > 11200000
     )
       return reply(id, { code: 125, error: "Invalid arguments or too many commands." });
+    calls.set(id, call);
+    reply(id, {});
+    run(id, call, args, input);
+  }
+
+  function run(id, call, args, input) {
+    if (calls.get(id) !== call) return;
     let operation;
     try {
       operation = startCommand(args);
     } catch {
-      return reply(id, { code: 127, error: "Host command failed to start." });
+      return finish(id, call, { code: 127, error: "Host command failed to start." });
     }
     const { child, stop } = operation;
-    const call = { threadId, op, stop };
-    calls.set(id, call);
-    reply(id, {});
+    call.stop = stop;
     child.stdin.on("error", () => {});
     child.stdin.end(Buffer.from(input, "base64"));
     for (const stream of [child.stdout, child.stderr]) {
+      if (call.web) {
+        stream.resume();
+        continue;
+      }
       stream.on("data", (chunk) => {
         if (calls.get(id) !== call) return;
         if (!reply(id, { out: chunk.toString("base64"), stderr: stream === child.stderr })) {
@@ -176,11 +235,10 @@ export function createBridge({
       });
     }
     child.once("error", () => {
-      if (calls.get(id) === call && calls.delete(id))
-        reply(id, { code: 127, error: "Host command failed to start." });
+      finish(id, call, { code: 127, error: "Host command failed to start." });
     });
     child.once("close", (code) => {
-      if (calls.get(id) === call && calls.delete(id)) reply(id, { code: code ?? 128 });
+      finish(id, call, { code: code ?? 128 });
     });
   }
 
@@ -305,7 +363,7 @@ export function createBridge({
   async function access(threadId, enabled, expected, isClosed) {
     if (!online) return { code: 503 };
     const status = () => grants.status(threadId);
-    if (enabled === undefined) return { code: 200, value: status() };
+    if (enabled === undefined) return { code: 200, value: { ...status(), edgePreview: true } };
     const token = enabled ? grants.begin(threadId, expected) : null;
     if (enabled && !token) return { code: status().retryMs ? 429 : 409, value: status() };
     if (!enabled) {
@@ -333,5 +391,5 @@ export function createBridge({
     return { code: 200, value: status() };
   }
 
-  return { refresh, stop, access };
+  return { refresh, stop, access, control };
 }

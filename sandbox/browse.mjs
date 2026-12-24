@@ -23,9 +23,39 @@ const ref = (v) => text(v) && /^@?(?:f\d+)?[ae]\d+$/.test(v);
 
 function webUrl(v) {
   if (v === "about:blank") return true;
-  if (!text(v) || !/^https?:\/\//i.test(v) || /[\s\\]/.test(v)) return false;
+  if (!text(v) || !/^https?:\/\//i.test(v) || /[\s\\\p{Cc}]/u.test(v)) return false;
   const url = URL.parse(v);
   return !!url && !url.username && !url.password;
+}
+
+// Keep the raw suffix, including empty query/fragment delimiters and escaped separators.
+function localApp(value, command) {
+  const match =
+    /^http:\/\/(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])(?::(\d+))?([/?#].*)?$/i.exec(value);
+  if (!match) return;
+  const port = Number(match[1] ?? 80);
+  if (!port || port > 65535) return;
+  return { port, navigate: (origin) => command(origin + (match[2] ?? "/")) };
+}
+
+export function openEdgeRequest(url) {
+  if (!webUrl(url)) return;
+  return localApp(url, (resolved) => [executable, "navigate", resolved, "--keepVisible"]);
+}
+
+function pageRequest(name, values) {
+  const command = (args) => [executable, name, "--json", JSON.stringify(args)];
+  if ((name === "navigate" || name === "tabs") && values.url) {
+    const { hostname } = new URL(values.url);
+    // Unsupported loopback spellings and HTTPS must never fall through to Mac localhost.
+    if (
+      /^(?:localhost\.?|127\.[\d.]+|0\.0\.0\.0|\[::(?:1|ffff:7f[\da-f]{2}:[\da-f]+)?\])$/.test(
+        hostname,
+      )
+    )
+      return localApp(values.url, (url) => command({ ...values, url }));
+  }
+  return { args: command(values) };
 }
 
 const target = { ref, selector: nonempty };
@@ -245,8 +275,8 @@ Text and JSON go to Linux stdout. Image and file operations are unavailable.
 Authenticated sessions share the Agent Edge profile. Close only tabs you opened.
 The browser-only allowlist works with Host Access off and grants no Mac shell.
 
-For a running session app, t3-env edge PORT prints a Mac loopback URL unique to that app.
-Give the owner the printed link or use browse navigate URL --keepVisible to show it.
+Use browse navigate http://localhost:5173 --keepVisible or tabs new with your session app URL.
+For a shareable Mac loopback link to that app, run t3-env edge PORT.
 Use t3-env edge --list to see links and t3-env edge --close PORT to close one.
 Stopping the session leaves no live app behind the link.
 `;
@@ -278,7 +308,7 @@ export function browseRequest(args) {
     };
   try {
     const values = parse(name, [...args.slice(0, index), ...args.slice(index + 1)]);
-    if (values) return { args: [executable, name, "--json", JSON.stringify(values)] };
+    if (values) return pageRequest(name, values);
   } catch (error) {
     if (!(error instanceof SyntaxError)) throw error;
   }

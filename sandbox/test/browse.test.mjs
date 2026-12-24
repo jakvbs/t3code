@@ -120,3 +120,56 @@ NodeTest.test("CLI mode changes, file operations and undeclared arguments are re
   ])
     NodeAssert.equal(browseRequest(args), undefined, JSON.stringify(args));
 });
+
+NodeTest.test("only navigation targets are resolved, after parsing every CLI form", () => {
+  const suffix = "/item/a%2Fb?price=a+b&x=%23#offers";
+  const origin = "http://" + "a".repeat(32) + ".localhost:43000";
+  const url = origin + suffix;
+  for (const [args, tool, expected] of [
+    [
+      ["navigate", "http://localhost:5173" + suffix, "--keepVisible"],
+      "navigate",
+      { url, keepVisible: true },
+    ],
+    [
+      ["--tab=42", "navigate", "goto", "--url=http://127.0.0.1:5173" + suffix],
+      "navigate",
+      { url, tab: "42", action: "goto" },
+    ],
+    [
+      ["tabs", "new", "--url", "http://[::1]:5173" + suffix, "--id", "work"],
+      "tabs",
+      { action: "new", url, id: "work" },
+    ],
+    [
+      ["--json", JSON.stringify({ action: "new", url: "http://0.0.0.0:5173" + suffix }), "tabs"],
+      "tabs",
+      { action: "new", url },
+    ],
+    [
+      ["navigate", "--json=" + JSON.stringify({ tab: 5, url: "http://LOCALHOST:5173" + suffix })],
+      "navigate",
+      { url, tab: 5 },
+    ],
+  ]) {
+    const request = browseRequest(args);
+    NodeAssert.equal(request.port, 5173);
+    const [bin, name, flag, json] = request.navigate(origin);
+    NodeAssert.deepEqual([bin, name, flag], [executable, tool, "--json"]);
+    NodeAssert.deepEqual(JSON.parse(json), expected);
+  }
+  for (const target of [url, "https://example.org/a?next=http://localhost:5173", "about:blank"])
+    NodeAssert.deepEqual(browseRequest(["navigate", target]).args, [
+      executable,
+      "navigate",
+      "--json",
+      JSON.stringify({ url: target }),
+    ]);
+  const match = "http://localhost:5173";
+  NodeAssert.equal(
+    JSON.parse(browseRequest(["wait_for", "--tab=1", "--url", match]).args[3]).url,
+    match,
+  );
+  for (const denied of ["https://localhost:5173", "http://127.0.0.1:0", "http://127.0.0.2:5173"])
+    NodeAssert.equal(browseRequest(["tabs", "new", denied]), undefined);
+});

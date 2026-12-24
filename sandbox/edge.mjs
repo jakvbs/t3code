@@ -237,7 +237,7 @@ export function createEdge({ openTunnel }) {
       route.host =
         NodeCrypto.randomBytes(16).toString("hex") + ".localhost:" + server.address().port;
       route.origin = "http://" + route.host;
-      return success(route.origin + "/\n");
+      return { ...success(route.origin + "/\n"), origin: route.origin, signal: abort.signal };
     } catch {
       drop(route);
       return unavailable();
@@ -246,7 +246,22 @@ export function createEdge({ openTunnel }) {
     }
   }
 
-  async function handle({ threadId, owner, action, port }) {
+  // A cancelled cold open should release its watch unless another caller still needs it.
+  async function waitForOpen(route, signal) {
+    route.waiters++;
+    function release() {
+      if (--route.waiters === 0 && !route.origin) drop(route);
+    }
+    signal?.addEventListener("abort", release, { once: true });
+    try {
+      return await route.ready;
+    } finally {
+      signal?.removeEventListener("abort", release);
+      if (!signal?.aborted) release();
+    }
+  }
+
+  async function handle({ threadId, owner, action, port }, signal) {
     if (
       typeof owner !== "string" ||
       !/^[0-9a-f]{32}$/.test(owner) ||
@@ -273,20 +288,22 @@ export function createEdge({ openTunnel }) {
       return success("Closed preview on port " + port + ".\n");
     }
     if (action !== "open") return failure("Invalid preview operation.");
-    if (existing) return existing.ready;
+    if (signal?.aborted) return unavailable();
+    if (existing) return waitForOpen(existing, signal);
     if (own.length >= 8 || routes.size >= 32) return failure("Close an unused preview first.");
     const route = {
       owner,
       port,
       threadId,
       abort: new AbortController(),
+      waiters: 0,
       children: new Set(),
       clients: new Set(),
       server: NodeHttp.createServer({ headersTimeout: 10000, requestTimeout: 60000 }),
     };
     routes.add(route);
     route.ready = open(route);
-    return route.ready;
+    return waitForOpen(route, signal);
   }
 
   function revoke(threadId) {
