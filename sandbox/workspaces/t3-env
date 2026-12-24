@@ -140,22 +140,30 @@ def remember():
 
 
 def check_push():
-    ref = git("symbolic-ref", "HEAD")
-    if not ref.startswith("refs/heads/"):
+    # -I omits the script directory. The installed sibling is on the read-only /usr mount.
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import t3_upstream as upstream
+
+    repo = Path.cwd()
+    branch = upstream.current_branch(repo)
+    if not branch:
         raise SystemExit("Check out a branch before pushing")
-    url = git("remote", "get-url", "--all", "origin")
-    if "\n" in url or url != git("remote", "get-url", "--push", "--all", "origin"):
-        raise SystemExit("Fetch and push destinations differ")
-    remote = "refs/remotes/origin/" + ref.removeprefix("refs/heads/")
-    if not sp.run(["/usr/bin/git", "symbolic-ref", "-q", remote], capture_output=True).returncode:
-        raise SystemExit("Expected a direct remote-tracking ref")
-    try:
-        git("fetch", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head",
-            "--refmap=", "origin", ref + ":" + remote)
-    except sp.CalledProcessError:
-        raise SystemExit("Cannot verify the remote branch. Check connectivity, credentials and branch name.")
-    if sp.run(["/usr/bin/git", "merge-base", "--is-ancestor", remote, "HEAD"]).returncode:
-        raise SystemExit(f"Remote changes missing from HEAD. Review git log HEAD..{remote} before pushing.")
+    ref = "refs/heads/" + branch
+    url = upstream.origin(repo)
+    if not url:
+        raise SystemExit("Expected a GitHub origin without credentials")
+    fetch = upstream.git(repo, "remote", "get-url", "--all", "origin", network=True)
+    push = upstream.git(repo, "remote", "get-url", "--push", "--all", "origin", network=True)
+    if push != fetch or fetch != upstream.origin_url(repo):
+        raise SystemExit("Fetch and push destinations differ or are rewritten")
+    status, tip = upstream.resolve(repo, url, branch)
+    if status == "missing-branch":
+        raise SystemExit("Branch missing on origin")
+    if status not in upstream.FRESH:
+        raise SystemExit(f"Cannot verify the remote branch ({status}). A fresh check is required.")
+    print(f"origin/{branch} {status} {tip}", file=sys.stderr)
+    if upstream.git(repo, "merge-base", "--is-ancestor", tip, "HEAD", optional=True) is None:
+        raise SystemExit(f"Remote changes missing from HEAD. Review git log HEAD..{tip} before pushing.")
     print(shlex.join(["git", "push", "origin", ref + ":" + ref]))
 
 

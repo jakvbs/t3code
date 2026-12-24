@@ -1,5 +1,9 @@
 """Private imports use the Linux catalog even when the Mac bridge is absent."""
 import asyncio
+from contextlib import chdir, redirect_stderr, redirect_stdout
+from io import StringIO
+import json
+import runpy
 import os
 import shutil
 import subprocess as sp
@@ -12,6 +16,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "workspaces"))
 import catalog
 import store
+import t3_upstream
 
 CLI = Path(catalog.__file__).with_name("t3-env")
 URL = "https://github.com/org/demo.git"
@@ -33,6 +38,7 @@ class LinuxCatalog(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
+        self.enterContext(patch.object(os, "getuid", return_value=1000))
         self.root = Path(temp.name).resolve()
         self.repos = self.root / "station" / ".repos"
         self.project = self.repos / "sample"
@@ -106,22 +112,152 @@ class LinuxCatalog(unittest.TestCase):
     def upstream(self):
         bare = self.root / "remote"
         git(self.root, "init", "-q", "--bare", "-b", "main", bare)
-        git(self.project, "push", "-q", bare, "main")
+        git(self.project, "push", "-q", bare.as_uri(), "main")
         git(self.project, "remote", "add", "origin", URL)
         git(self.project, "config", "branch.main.remote", "origin")
         git(self.project, "config", "branch.main.merge", "refs/heads/main")
-        original = catalog.git
+        original = t3_upstream.git
 
         def local(repo, *args, network=False, **kwargs):
-            if network and "fetch" in args:
-                args = tuple(str(bare) if arg == URL else arg for arg in args)
-                network = False
-            return original(repo, *args, network=network, **kwargs)
+            if network and ("fetch" in args or "--exit-code" in args):
+                self.assertIn(URL, args)
+                args = tuple(bare.as_uri() if arg == URL else arg for arg in args)
+            return original(repo, *args, network=False, **kwargs)
 
-        transport = patch.object(catalog, "git", local)
-        transport.start()
-        self.addCleanup(transport.stop)
+        self.enterContext(patch.object(t3_upstream, "git", local))
         return bare
+
+    def check_push(self, repo, failure=None):
+        out, err = StringIO(), StringIO()
+        with chdir(repo), redirect_stdout(out), redirect_stderr(err), patch.object(sys, "path", sys.path.copy()):
+            check = runpy.run_path(str(CLI))["check_push"]
+            if failure:
+                with self.assertRaisesRegex(SystemExit, failure):
+                    check()
+                self.assertEqual(out.getvalue(), "")
+            else:
+                check()
+                self.assertEqual(out.getvalue(), "git push origin refs/heads/main:refs/heads/main\n")
+        return err.getvalue()
+
+    def test_isolated_cli_loads_only_installed_sibling(self):
+        installed = self.root / "usr/local/bin"
+        installed.mkdir(parents=True)
+        for script in (CLI, CLI.with_name("t3_upstream.py")):
+            shutil.copy(script, installed)
+        (self.project / "t3_upstream.py").write_text("raise AssertionError()")
+        git(self.project, "remote", "add", "origin", "https://user:example@github.com/org/demo")
+        probe = ("import os,runpy,sys; os.getuid=lambda:1000; "
+                 "runpy.run_path(sys.argv[1])['check_push']()")
+        result = sp.run([sys.executable, "-I", "-B", "-c", probe, installed / "t3-env"],
+                        cwd=self.project, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stderr.strip(), "Expected a GitHub origin without credentials")
+        self.assertEqual(result.stdout, "")
+
+    def test_rewritten_branch_seeds_new_sessions_without_touching_local_work(self):
+        bare = self.upstream()
+        previous = catalog.inspect("sample")
+        image = self.root / "image"
+        catalog.snapshot("sample", image, previous)
+        writer = self.root / "writer"
+        git(self.root, "clone", "-q", bare.as_uri(), writer)
+        git(writer, "checkout", "-q", "--orphan", "new")
+        new = commit(writer, "replacement")
+        git(writer, "tag", "other")
+        git(writer, "push", "-q", "--force", "origin", "new:main", "other")
+        local = commit(self.project, "local")
+        (self.project / "code").write_text("dirty")
+        git(self.project, "config", "remote.origin.fetch", "+refs/heads/*:refs/heads/*")
+        git(self.project, "config", "fetch.prune", "true")
+        git(self.project, "config", "fetch.pruneTags", "true")
+        git(self.project, "tag", "keep")
+        info = catalog.inspect("sample")
+        self.assertEqual((info["status"], info["commit"]), ("rewritten", new))
+        self.assertEqual(git(self.project, "rev-parse", "origin/main"), new)
+        self.assertEqual(git(self.project, "rev-parse", "HEAD"), local)
+        self.assertEqual((self.project / "code").read_text(), "dirty")
+        self.assertEqual(git(self.project, "tag"), "keep")
+        self.assertFalse((self.project / ".git/FETCH_HEAD").exists())
+        self.assertIn("rewritten", self.check_push(image, "Remote changes"))
+        self.assertEqual(git(image, "rev-parse", "origin/main"), new)
+        fresh = shutil.copytree(image, self.root / "fresh")
+        catalog.snapshot("sample", fresh, info, seeded=True)
+        self.assertEqual(git(fresh, "rev-parse", "HEAD"), new)
+        self.assertEqual(git(image, "rev-parse", "HEAD"), self.base)
+        self.assertEqual(catalog.inspect("sample")["status"], "verified")
+
+    def test_missing_branch_is_not_an_offline_cache_hit(self):
+        bare = self.upstream()
+        catalog.inspect("sample")
+        local = commit(self.project, "local")
+        git(bare, "update-ref", "-d", "refs/heads/main")
+        info = catalog.inspect("sample")
+        self.assertEqual((info["status"], info["commit"]), ("missing-branch", local))
+        self.assertNotIn("remote", info)
+        self.check_push(self.project, "Branch missing")
+        self.assertEqual(git(self.project, "rev-parse", "origin/main"), self.base)
+
+    def test_background_result_predating_rewind_cannot_seed_a_new_session(self):
+        bare = self.upstream()
+        advanced = commit(self.project, "advanced")
+        git(self.project, "push", "-q", bare.as_uri(), "main")
+
+        async def exercise():
+            started, release = asyncio.Event(), asyncio.Event()
+
+            async def receive():
+                info = catalog.inspect("sample")
+                started.set()
+                await release.wait()
+                return json.dumps(info).encode(), None
+
+            with patch.dict(catalog.latest, clear=True), patch.object(
+                    asyncio, "create_subprocess_exec") as spawn, patch.object(catalog.time, "time") as now:
+                now.return_value = 100
+                proc = spawn.return_value
+                proc.returncode = 0
+                proc.communicate.side_effect = receive
+                background = asyncio.create_task(catalog.refresh("sample", background=True))
+                await started.wait()
+                git(bare, "update-ref", "refs/heads/main", self.base, advanced)
+                asyncio.get_running_loop().call_soon(release.set)
+                fresh = await catalog.refresh("sample")
+                self.assertEqual((await background)["commit"], advanced)
+                self.assertEqual((fresh["status"], fresh["commit"]), ("rewritten", self.base))
+                self.assertEqual(fresh["verifiedAt"], 100)
+                self.assertIn("verified", self.check_push(self.project))
+                bare.rename(self.root / "offline")
+                now.return_value = 101
+                cached = await catalog.refresh("sample")
+                self.assertEqual((cached["status"], cached["commit"]), ("offline-cache", self.base))
+                self.assertEqual((cached["checked"], cached["verifiedAt"]), (101, 100))
+                git(self.project, "update-ref", "-d", "refs/remotes/origin/main")
+                unavailable = await catalog.refresh("sample")
+                self.assertEqual((unavailable["status"], unavailable["commit"]), ("unavailable", advanced))
+                self.check_push(self.project, "unavailable")
+
+        asyncio.run(exercise())
+
+    def test_refuses_indirect_tracking_and_ambiguous_destinations(self):
+        self.upstream()
+        local = commit(self.project, "mine")
+        tracking = "refs/remotes/origin/main"
+        git(self.project, "symbolic-ref", tracking, "refs/heads/main")
+        self.assertEqual(catalog.inspect("sample")["status"], "unavailable")
+        self.check_push(self.project, "unavailable")
+        self.assertEqual(git(self.project, "symbolic-ref", tracking), "refs/heads/main")
+        self.assertEqual(git(self.project, "rev-parse", "HEAD"), local)
+        git(self.project, "symbolic-ref", "--delete", tracking)
+        git(self.project, "symbolic-ref", "refs/remotes/origin/HEAD", tracking)
+        self.assertEqual(t3_upstream.resolve(self.project, URL, "HEAD"), ("unavailable", None))
+        self.assertEqual(git(self.project, "symbolic-ref", "refs/remotes/origin/HEAD"), tracking)
+        git(self.project, "config", "remote.origin.pushurl", "https://github.com/org/other")
+        self.check_push(self.project, "destinations differ")
+        git(self.project, "config", "url.https://example.org/.insteadOf", "https://github.com/")
+        self.assertEqual(catalog.inspect("sample")["status"], "unavailable")
+        with patch.object(os, "getuid", return_value=1234), self.assertRaises(PermissionError):
+            catalog.inspect("sample")
 
     def test_two_coordinators_and_worker(self):
         bare = self.upstream()
@@ -130,7 +266,6 @@ class LinuxCatalog(unittest.TestCase):
             info = catalog.inspect("sample")
             self.assertEqual(info["status"], "verified")
             catalog.snapshot("sample", folder, info)
-            git(folder, "remote", "set-url", "origin", bare)
         (first / "draft").write_text("private")
         worker = self.root / "worker"
         worker.mkdir()
@@ -147,14 +282,10 @@ class LinuxCatalog(unittest.TestCase):
         new = commit(first, "one")
         other = commit(second, "two")
         (second / "draft").write_text("mine")
-        command = [sys.executable, "-I", "-B", "-c", "import runpy,sys; runpy.run_path(sys.argv[1])['check_push']()", CLI]
-        check = sp.run(command, cwd=first, capture_output=True, text=True, check=True)
-        self.assertIn("git push origin", check.stdout)
+        self.assertIn("verified", self.check_push(first))
         self.assertEqual(git(bare, "rev-parse", "main"), self.base)
-        git(first, "push", "-q", "origin", "main")
-        conflict = sp.run(command, cwd=second, capture_output=True, text=True)
-        self.assertNotEqual(conflict.returncode, 0)
-        self.assertIn("Remote changes", conflict.stderr)
+        git(first, "push", "-q", bare.as_uri(), "main")
+        self.check_push(second, "Remote changes")
         self.assertEqual(git(second, "rev-parse", "HEAD"), other)
         self.assertEqual((second / "draft").read_text(), "mine")
         (self.project / "code").write_text("Linux WIP")
@@ -164,9 +295,9 @@ class LinuxCatalog(unittest.TestCase):
         self.assertEqual((self.project / "code").read_text(), "Linux WIP")
         bare.rename(self.root / "offline")
         cached = catalog.inspect("sample")
-        self.assertEqual(cached["status"], "offline-or-unavailable")
+        self.assertEqual(cached["status"], "offline-cache")
         self.assertEqual(cached["commit"], new)
-        self.assertNotEqual(sp.run(command, cwd=first, capture_output=True).returncode, 0)
+        self.check_push(first, "offline-cache")
 
     def test_updated_image_tracks_origin_for_every_project_and_preserves_dependencies(self):
         bare = self.upstream()
@@ -178,7 +309,7 @@ class LinuxCatalog(unittest.TestCase):
         (image / "node_modules/tool").touch()
         fresh = shutil.copytree(image, self.root / "fresh")
         writer = self.root / "writer"
-        git(self.root, "clone", "-q", bare, writer)
+        git(self.root, "clone", "-q", bare.as_uri(), writer)
         (writer / ".env.example").write_text("template")
         (writer / "fixture.key").write_text("fixture")
         (writer / ".gitignore").write_text(".env\n")
@@ -221,25 +352,31 @@ class LinuxCatalog(unittest.TestCase):
         catalog.snapshot("sample", image, info, seeded=True)
         self.assertEqual(config.stat().st_mtime, 1)
 
-    def test_shallow_offline_import_preserves_history_boundary(self):
-        self.upstream()
+    def test_shallow_import_and_refresh_preserve_history_boundary(self):
+        bare = self.upstream()
         tip = commit(self.project, "new")
         shallow = self.repos / "shallow"
         git(self.root, "clone", "-q", "--depth=1", self.project.as_uri(), shallow)
         git(shallow, "remote", "set-url", "origin", URL)
-        with patch.object(catalog, "fetch", side_effect=sp.TimeoutExpired("fetch", 8)):
+        with patch.object(t3_upstream, "advertised", side_effect=sp.TimeoutExpired("fetch", 8)):
             info = catalog.inspect("shallow")
-        self.assertEqual((info["status"], info["commit"]), ("offline-or-unavailable", tip))
+        self.assertEqual((info["status"], info["commit"]), ("offline-cache", tip))
         dest = self.archive / "snapshot"
         catalog.snapshot("shallow", dest, info)
         self.assertEqual(git(dest, "rev-list", "HEAD"), tip)
         self.assertFalse((dest / ".git/logs/HEAD").exists())
+        next_tip = commit(self.project, "advance")
+        git(self.project, "push", "-q", bare.as_uri(), "main")
+        info = catalog.inspect("shallow")
+        self.assertEqual((info["status"], info["commit"]), ("verified", next_tip))
+        self.assertEqual(git(shallow, "rev-list", "origin/main"), next_tip + "\n" + tip)
+        self.assertEqual(git(shallow, "rev-parse", "HEAD"), tip)
 
     def test_record_base_outside_git_is_quiet(self):
         result = sp.run([sys.executable, "-I", "-B", CLI, "record-base"], cwd=self.repos, capture_output=True)
         self.assertEqual((result.returncode, result.stdout, result.stderr), (0, b"", b""))
 
-    def test_parallel_refreshes_share_a_recent_result_then_retry(self):
+    def test_parallel_refreshes_share_only_in_flight_work(self):
         async def exercise():
             with patch.dict(catalog.latest, clear=True), patch.object(
                     asyncio, "create_subprocess_exec") as spawn, patch.object(catalog.time, "time") as now:
@@ -262,8 +399,9 @@ class LinuxCatalog(unittest.TestCase):
                     await first
                 release.set()
                 self.assertEqual((await other)["commit"], "first")
-                await catalog.refresh("sample")
                 self.assertEqual(spawn.await_count, 1)
+                await catalog.refresh("sample")
+                self.assertEqual(spawn.await_count, 2)
                 now.return_value = 160
                 proc.communicate.side_effect = OSError("unavailable")
                 with self.assertRaises(OSError):

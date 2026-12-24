@@ -14,6 +14,9 @@ import sys
 import time
 import weakref
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from t3_upstream import FRESH, current_branch, git, origin, origin_url, resolve
+
 REPOS = Path("/Users/jakub/.repos")
 IMPORTS = Path("/var/lib/t3-workspaces/imports")
 AS_USER = ("setpriv", "--no-new-privs", "--reuid=1000", "--regid=1000", "--clear-groups")
@@ -73,49 +76,12 @@ def repositories():
     return sorted(p.name for p in REPOS.iterdir() if valid(p.name) and checkout(p))
 
 
-def git(repo, *args, optional=False, network=False, data=None):
-    if os.getuid() != 1000:
-        raise PermissionError("Git requires the Linux owner")
-    env = dict(PATH="/usr/local/bin:/usr/bin:/bin", HOME=str(REPOS.parent), USER="jakub",
-               GIT_TERMINAL_PROMPT="0", GIT_ALLOW_PROTOCOL="https" if network else "file",
-               GIT_NO_REPLACE_OBJECTS="1", LC_ALL="C")
-    if not network:
-        env.update(GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1")
-    result = sp.run(["/usr/bin/git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
-                     "-c", "core.askPass=/bin/false", *args], cwd=repo, env=env, input=data,
-                    capture_output=True, timeout=8 if network else 110, check=not optional)
-    if result.returncode == 0:
-        return os.fsdecode(result.stdout).rstrip("\n")
-
-
-def origin_url(repo):
-    return git(repo, "config", "--local", "--no-includes", "--get", "remote.origin.url", optional=True)
-
-
-def origin(repo):
-    match = re.fullmatch(r"(?:(?:https://|ssh://git@)github\.com/|git@github\.com:)([\w.-]+/[\w.-]+)/?",
-                         origin_url(repo) or "", re.ASCII)
-    if match and not {".", ".."}.intersection(match[1].split("/")):
-        return "https://github.com/" + match[1]
-
-
-def fetch(repo, url, branch):
-    if git(repo, "symbolic-ref", "-q", f"refs/remotes/origin/{branch}", optional=True):
-        raise ValueError("Expected a direct tracking ref")
-    if git(repo, "ls-remote", "--get-url", url, network=True) != url:
-        raise ValueError("Unexpected Git URL rewrite")
-    git(repo, "-c", "http.followRedirects=false", "-c", "http.sslVerify=true", "fetch", "--no-tags",
-        "--no-write-fetch-head", "--no-recurse-submodules", "--no-auto-maintenance", url,
-        f"refs/heads/{branch}:refs/remotes/origin/{branch}", network=True)
-
-
 def inspect(name):
     if not valid(name) or REPOS.is_symlink() or not checkout(REPOS / name):
         raise ValueError("Unknown Linux repository")
     repo = REPOS / name
     local = git(repo, "rev-parse", "--verify", "HEAD^{commit}")
-    ref = git(repo, "symbolic-ref", "-q", "HEAD", optional=True)
-    branch = ref.removeprefix("refs/heads/") if ref else None
+    branch = current_branch(repo)
     url = origin(repo)
     result = dict(branch=branch, url=url, local=local, commit=local, status="no-upstream")
     if not branch or not url:
@@ -124,14 +90,7 @@ def inspect(name):
     merge = git(repo, "config", "--local", "--get", f"branch.{branch}.merge", optional=True)
     if remote != "origin" or merge != "refs/heads/" + branch:
         return result
-    try:
-        fetch(repo, url, branch)
-        result["status"] = "verified"
-    except (ValueError, sp.SubprocessError):
-        result["status"] = "offline-or-unavailable"
-    tip = git(repo, "rev-parse", "--verify", f"refs/remotes/origin/{branch}^{{commit}}", optional=True)
-    if not tip and result["status"] == "verified":
-        result["status"] = "unavailable"
+    result["status"], tip = resolve(repo, url, branch)
     if tip:
         ahead, behind = map(int, git(repo, "rev-list", "--left-right", "--count", local + "..." + tip).split())
         result.update(remote=tip, ahead=ahead, behind=behind)
@@ -142,29 +101,41 @@ def inspect(name):
 # The manager only holds public catalog metadata. The owner performs every Git operation.
 latest = {}
 _refreshes = {}
-_connections = asyncio.Semaphore(3)
+_connections = asyncio.Semaphore(len(PRIMARY) + 1)  # Keep room for the background probe.
 
 
-async def refresh(name):
-    cached = latest.get(name)
-    if cached and "commit" in cached and 0 <= time.time() - cached["checked"] < REFRESH_INTERVAL:
-        return cached
-    if name not in _refreshes:
-        _refreshes[name] = asyncio.create_task(_check_remote(name))
-    return await asyncio.shield(_refreshes[name])
+async def refresh(name, *, background=False):
+    task, started_in_background = _refreshes.get(name, (None, False))
+    if task is None or (started_in_background and not background):
+        # A background probe may already have read origin before this session began.
+        task = asyncio.create_task(_check_remote(name, task))
+        _refreshes[name] = task, background
+    return await asyncio.shield(task)
 
 
-async def _check_remote(name):
+async def _check_remote(name, previous):
     try:
+        if previous:
+            prior = await asyncio.shield(previous)
+            if prior["status"] in ("offline-cache", "unavailable"):
+                return prior
         async with _connections:
             process = await asyncio.create_subprocess_exec(
                 *AS_USER, "/usr/bin/python3", "-I", "-B", __file__, "refresh", name, stdout=sp.PIPE)
             output, _ = await process.communicate()
         info = json.loads(output) if process.returncode == 0 else {"status": "unavailable"}
-        latest[name] = dict(info, checked=int(time.time()))
-        return latest[name]
+        info["checked"] = int(time.time())
+        if info["status"] in FRESH:
+            info["verifiedAt"] = info["checked"]
+        elif info["status"] == "offline-cache":
+            last = latest.get(name, {})
+            info["verifiedAt"] = (last.get("verifiedAt") if all(
+                last.get(k) == info[k] for k in ("url", "branch", "remote")) else None)
+        latest[name] = info
+        return info
     finally:
-        del _refreshes[name]
+        if _refreshes.get(name, (None,))[0] is asyncio.current_task():
+            del _refreshes[name]
 
 
 async def background():
@@ -172,7 +143,7 @@ async def background():
         names = repositories()
         for name in names:
             try:
-                await refresh(name)
+                await refresh(name, background=True)
             except OSError:
                 latest[name] = {"status": "unavailable"}
             await asyncio.sleep(REFRESH_INTERVAL)
@@ -243,7 +214,7 @@ def snapshot(name, destination, info=None, *, seeded=False):
         git(destination, "config", "remote.origin.url", info["url"])
         git(destination, "config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*")
     if remote:
-        git(destination, "update-ref", "refs/remotes/origin/" + branch, remote)
+        git(destination, "update-ref", "--no-deref", "refs/remotes/origin/" + branch, remote)
         git(destination, "config", f"branch.{branch}.remote", "origin")
         git(destination, "config", f"branch.{branch}.merge", "refs/heads/" + branch)
 

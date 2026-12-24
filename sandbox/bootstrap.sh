@@ -18,6 +18,7 @@ DEBIAN_FRONTEND=noninteractive xargs apt-get install -y --no-install-recommends 
 ln -sfn /usr/bin/fdfind /usr/local/bin/fd
 loginctl enable-linger jakub
 test "$(getent passwd jakub | cut -d: -f6)" = /Users/jakub
+install -m 644 /opt/t3/workspaces/t3_upstream.py /usr/local/bin/t3_upstream.py
 install -m 755 /opt/t3/workspaces/t3-env /usr/local/bin/t3-env
 install -m 644 /opt/t3/t3-workspaces.service /etc/systemd/system/
 install -d -m755 /var/lib/t3-workspaces/{images,work,output,shared} /opt/t3/templates/postgres
