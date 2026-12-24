@@ -1,9 +1,8 @@
 import { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
-import {
-  isListedThreadLineage,
-  type OrchestrationV2SearchThreadsInput,
-  type OrchestrationV2SearchThreadsResult,
-  type OrchestrationV2ThreadFamily,
+import type {
+  OrchestrationV2SearchThreadsInput,
+  OrchestrationV2SearchThreadsResult,
+  OrchestrationV2ThreadFamily,
 } from "@t3tools/contracts/orchestrationV2";
 import {
   OrchestrationSearchThreadsInput,
@@ -178,22 +177,22 @@ export function threadTitleMatchesQuery(title: string, query: string): boolean {
 }
 
 /**
- * Filters a thread list to top-level searchable conversations: excludes archived
- * threads, subagents, remote delegates (`delegatedFrom`), side chats, workflow
- * steps, and departed handoff copies.
+ * Pickers and recents list top-level conversations. A search also reaches side chats.
  */
 export function filterSearchableThreads<
   T extends Pick<EnvironmentThreadShell, "archivedAt" | "lineage"> & {
     readonly delegatedFrom?: EnvironmentThreadShell["delegatedFrom"] | undefined;
     readonly handoff?: EnvironmentThreadShell["handoff"] | undefined;
   },
->(threads: ReadonlyArray<T>): T[] {
+>(threads: ReadonlyArray<T>, options: { readonly includeSideChats?: boolean } = {}): T[] {
   return threads.filter(
     (thread) =>
       thread.archivedAt === null &&
       thread.handoff?.state !== "departed" &&
       thread.delegatedFrom == null &&
-      isListedThreadLineage(thread.lineage),
+      thread.lineage.relationshipToParent !== "subagent" &&
+      thread.lineage.workflowStep !== true &&
+      (options.includeSideChats === true || thread.lineage.sideChat !== true),
   );
 }
 

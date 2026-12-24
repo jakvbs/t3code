@@ -469,7 +469,7 @@ export const olderSettledTitleCandidatesQuery = (
     ${projectIds === null ? sql`` : sql`AND threads.project_id IN (SELECT value FROM json_each(${projectIds}))`}
 `;
 
-// Filter hidden subagents and side chats before the hit limit; JS checks word starts and ranking.
+// Filter hidden threads before the hit limit; JS checks word starts and ranking.
 // Both paths narrow Latin tokens with Latin-1 and Extended-A/B/Additional accent variants.
 // Without an index that serves the query, scan the same eligible messages;
 // accented queries and non-Latin case can still miss: "fermée"/"fermee", "ОШИБКА"/"ошибка".

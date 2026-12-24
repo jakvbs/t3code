@@ -626,18 +626,21 @@ export function checkMigrationHistory(
         "Cannot upgrade V2 preview with unexpected later migrations. Start the build that wrote this database.",
     };
   }
-  const latest = history.at(-1)?.id ?? 0;
+  const last = history.at(-1);
+  const latest = last?.id ?? 0;
+  // Only the released fork ending at 180 is known to have this alternate history.
+  const sideChatUpgrade = last?.id === 180 && last.name === "SideChatSearch" && throughId >= 180;
   const names = new Map(history.map(({ id, name }) => [id, name]));
   for (const [id, name] of migrationManifest) {
     if (id < FIRST_V2_MIGRATION_ID || id > latest || id > throughId) continue;
     const actual = names.get(id);
-    if (actual !== name) {
+    if (actual !== name && !(sideChatUpgrade && id === 180)) {
       return {
         reason: `This database's migration history would skip ${id}_${name} (recorded: ${actual ?? "nothing"}). Start the build that wrote it, or report this migration history so an upgrade path can be added.`,
       };
     }
   }
-  return { history, latest, preview: history !== recorded };
+  return { history, latest, preview: history !== recorded, sideChatUpgrade };
 }
 
 export const checkMigrations = Effect.fn("checkMigrations")(function* (throughId?: number) {
@@ -645,7 +648,7 @@ export const checkMigrations = Effect.fn("checkMigrations")(function* (throughId
   const tables = yield* sql`
     SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'effect_sql_migrations'
   `;
-  if (tables.length === 0) return { latest: 0, preview: false };
+  if (tables.length === 0) return { latest: 0, preview: false, sideChatUpgrade: false };
   const recorded = yield* sql<MigrationRow>`
     SELECT migration_id AS id, name FROM effect_sql_migrations ORDER BY migration_id
   `;
@@ -655,14 +658,14 @@ export const checkMigrations = Effect.fn("checkMigrations")(function* (throughId
   }
   const divergent = result.history.flatMap(({ id, name }) => {
     const expected = manifestNames.get(id);
-    return expected === name ? [] : [`${id}:${name} (this build: ${expected ?? "unknown"})`];
+    return expected === name || (result.sideChatUpgrade && id === 180) ? [] : [`${id}:${name} (this build: ${expected ?? "unknown"})`];
   });
   if (divergent.length > 0) {
     yield* Effect.logWarning(
       "Database migration history diverges from this build; recorded migration ids are skipped, not reconciled by name.",
     ).pipe(Effect.annotateLogs({ divergent }));
   }
-  return { latest: result.latest, preview: result.preview };
+  return { latest: result.latest, preview: result.preview, sideChatUpgrade: result.sideChatUpgrade };
 });
 
 export const isDatabaseBusy = (cause: unknown) =>
@@ -698,19 +701,33 @@ export const runMigrations = Effect.fn("runMigrations")(function* ({
   toMigrationInclusive,
 }: RunMigrationsOptions = {}) {
   const progress = yield* Effect.serviceOption(DatabaseMigrationProgress.DatabaseMigrationProgress);
-  const { latest: latestRecordedId, preview } = yield* checkMigrations(toMigrationInclusive);
+  const { latest: latestRecordedId, preview, sideChatUpgrade } = yield* checkMigrations(toMigrationInclusive);
   // The desktop waits past its readiness budget until the finished line follows this one.
-  if (preview || latestRecordedId < (toMigrationInclusive ?? BUILD_MIGRATION_HEAD)) {
+  if (preview || sideChatUpgrade || latestRecordedId < (toMigrationInclusive ?? BUILD_MIGRATION_HEAD)) {
     yield* Effect.log(DATABASE_MIGRATIONS_STARTED_MESSAGE);
   }
   const previewMigrations = preview ? yield* reconcileV2PreviewMigration() : [];
+  if (sideChatUpgrade) {
+    // Replace the recorded name only after installing the scoped triggers. A failed
+    // transaction leaves the original fork usable and the upgrade safe to retry.
+    const sql = yield* SqlClient.SqlClient;
+    const scoped = yield* Effect.promise(() => import("./Migrations/180_ScopedMessageSearchThreadTriggers.ts"));
+    yield* sql.withTransaction(Effect.gen(function* () {
+      yield* scoped.default;
+      yield* sql`UPDATE effect_sql_migrations SET name = 'ScopedMessageSearchThreadTriggers'
+        WHERE migration_id = 180 AND name = 'SideChatSearch'`;
+    }));
+  }
   const pending = migrationEntries.filter(
     ([id]) =>
       id > latestRecordedId && (toMigrationInclusive === undefined || id <= toMigrationInclusive),
   );
   // One transaction per migration: an index build on a large database can take minutes, and a
   // restart then resumes after the last finished migration instead of rolling all of them back.
-  const executedMigrations: Array<readonly [id: number, name: string]> = [...previewMigrations];
+  const executedMigrations: Array<readonly [id: number, name: string]> = [
+    ...previewMigrations,
+    ...(sideChatUpgrade ? [[180, "ScopedMessageSearchThreadTriggers"] as const] : []),
+  ];
   yield* Effect.gen(function* () {
     const prefetch =
       latestRecordedId > 0 && pending.some(([id]) => id === 139 || id === 149 || id === 153)

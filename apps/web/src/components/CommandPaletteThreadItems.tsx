@@ -148,6 +148,7 @@ type PaletteActiveThread = {
  * threads alone and keep their identity while the query changes.
  */
 function useThreadActionItems(input: {
+  readonly includeSideChats: boolean;
   readonly activeThread: PaletteActiveThread | null;
   readonly runThread: (thread: SidebarThreadSummary) => Promise<void>;
 }) {
@@ -163,6 +164,7 @@ function useThreadActionItems(input: {
   return buildThreadActionItems(
     {
       threads,
+      includeSideChats: input.includeSideChats,
       ...(projectEnvironmentLocationById.size > 1
         ? {
             environmentLabelOf: (thread: (typeof threads)[number]) =>
@@ -267,7 +269,11 @@ export function useCommandPaletteThreadItems(input: {
       params: buildThreadRouteParams(scopeThreadRef(thread.environmentId, thread.id)),
     });
   });
-  const threadItems = useThreadActionItems({ activeThread, runThread });
+  const threadItems = useThreadActionItems({
+    activeThread,
+    runThread,
+    includeSideChats: threadSearchQuery.trim().length > 0 && !threadSearchQuery.startsWith(">"),
+  });
 
   const itemByValue = new Map(threadItems.map((item) => [item.value, item]));
   const itemForMatch = (match: EnvironmentThreadSearchMatch) =>

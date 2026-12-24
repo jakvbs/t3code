@@ -75,14 +75,17 @@ export function useThreadListSearchMatches(input: {
   const subjectByKey = useMemo(
     () =>
       new Map(
-        (hasMatches ? filterSearchableThreads(input.threads) : []).map((thread) => [
-          threadSearchMatchKey({ environmentId: thread.environmentId, threadId: thread.id }),
-          threadSearchSubject(
-            thread,
-            projectTitleByKey.get(scopedProjectKey(thread.environmentId, thread.projectId)) ?? null,
-            environmentLabelById?.get(thread.environmentId) ?? null,
-          ),
-        ]),
+        (hasMatches ? filterSearchableThreads(input.threads, { includeSideChats: true }) : []).map(
+          (thread) => [
+            threadSearchMatchKey({ environmentId: thread.environmentId, threadId: thread.id }),
+            threadSearchSubject(
+              thread,
+              projectTitleByKey.get(scopedProjectKey(thread.environmentId, thread.projectId)) ??
+                null,
+              environmentLabelById?.get(thread.environmentId) ?? null,
+            ),
+          ],
+        ),
       ),
     [environmentLabelById, hasMatches, input.threads, projectTitleByKey],
   );

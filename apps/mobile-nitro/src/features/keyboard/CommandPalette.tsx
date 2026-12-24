@@ -398,6 +398,7 @@ function OpenCommandPaletteContent() {
     [search.matches],
   );
 
+  const includeSideChats = query.trim().length > 0 && !query.startsWith(">");
   const items = useMemo((): CommandPaletteItem[] => {
     const runCommand = (cmd: HardwareKeyboardCommand) => paletteCommandRunner?.(cmd);
     const actions: CommandPaletteItem[] = [
@@ -621,7 +622,9 @@ function OpenCommandPaletteContent() {
         };
       });
 
-    const threadItems: CommandPaletteItem[] = filterSearchableThreads(threads).map((thread) => {
+    const threadItems: CommandPaletteItem[] = filterSearchableThreads(threads, {
+      includeSideChats,
+    }).map((thread) => {
       const project = projectByKey.get(scopedKey(thread.environmentId, thread.projectId));
       const environment =
         labelByEnvironmentId.get(thread.environmentId) ?? String(thread.environmentId);
@@ -671,6 +674,7 @@ function OpenCommandPaletteContent() {
     projectOrder,
     projects,
     threads,
+    includeSideChats,
     triageEnvironmentId,
   ]);
 

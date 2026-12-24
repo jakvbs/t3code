@@ -491,14 +491,16 @@ function useThreadListSearchMatches(input: {
   const subjectByKey = useMemo(
     () =>
       new Map(
-        (hasMatches ? filterSearchableThreads(threads) : []).map((thread) => [
-          threadSearchMatchKey({ environmentId: thread.environmentId, threadId: thread.id }),
-          threadSearchSubject(
-            thread,
-            projectTitleByKey.get(`${thread.environmentId}:${thread.projectId}`) ?? null,
-            environmentLabelById?.get(thread.environmentId) ?? null,
-          ),
-        ]),
+        (hasMatches ? filterSearchableThreads(threads, { includeSideChats: true }) : []).map(
+          (thread) => [
+            threadSearchMatchKey({ environmentId: thread.environmentId, threadId: thread.id }),
+            threadSearchSubject(
+              thread,
+              projectTitleByKey.get(`${thread.environmentId}:${thread.projectId}`) ?? null,
+              environmentLabelById?.get(thread.environmentId) ?? null,
+            ),
+          ],
+        ),
       ),
     [environmentLabelById, hasMatches, projectTitleByKey, threads],
   );

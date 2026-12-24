@@ -1326,7 +1326,7 @@ export function buildThreadListItems(input: {
     // the web sidebar use. Each row keeps its shelf's look.
     const { projectTitleByKey, environmentLabelById } = input;
     const { results, contentMatches } = searchThreadList(
-      filterSearchableThreads(partition.searchableThreads),
+      filterSearchableThreads(partition.searchableThreads, { includeSideChats: true }),
       input.searchQuery,
       input.messageMatches,
       Date.parse(now),

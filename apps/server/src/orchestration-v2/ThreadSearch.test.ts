@@ -418,8 +418,8 @@ it.layer(layerTest)("ThreadSearch", (it) => {
           ),
           thread(subagent, project, { subagentOf: parent }),
           message(subagent, "subagent", "assistant", "ThreadSearchService renamed"),
-          thread(sideChat, project, { sideChatOf: parent, title: "ThreadSearchService question" }),
-          message(sideChat, "side-chat", "user", "Why rename ThreadSearchService?"),
+          thread(sideChat, project, { sideChatOf: parent, title: "Pytanie poboczne" }),
+          message(sideChat, "side-chat", "user", "Rozpoznanie obsługiwanego wzorca"),
         ],
         projections.apply,
         { discard: true },
@@ -430,6 +430,23 @@ it.layer(layerTest)("ThreadSearch", (it) => {
         result.matches.map((match) => [match.threadId, match.snippet]),
         [[parent, "Rename ThreadSearchService before shipping"]],
       );
+      const query = "Rozpoznanie obsługiwanego wzorca";
+      assert.deepEqual(
+        (yield* search.search({ query })).matches.map((m) => m.threadId),
+        [sideChat],
+      );
+      for (const [term, source] of [
+        [query, "user"],
+        ["Pytanie poboczne", "title"],
+      ] as const) {
+        assert.deepEqual(
+          (yield* search.searchThreads({ query: term, projectId: project })).matches.map((m) => [
+            m.threadId,
+            m.source,
+          ]),
+          [[sideChat, source]],
+        );
+      }
       // A snippet cut inside a webhook URL shows its token as withheld, and the token is not searchable.
       assert.deepEqual(
         (yield* search.search({ query: "7f3a9c1e" })).matches.map((match) => match.snippet),

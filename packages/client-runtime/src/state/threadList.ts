@@ -126,30 +126,47 @@ export function filterVisibleThreadListThreads<T extends VisibleThreadListThread
   threads: readonly T[],
   options: FilterVisibleThreadListOptions = {},
 ): T[] {
+  return splitThreadList(threads, options).listed;
+}
+
+function splitThreadList<T extends VisibleThreadListThread>(
+  threads: readonly T[],
+  options: FilterVisibleThreadListOptions,
+) {
+  const sideChats: T[] = [];
   const delegatedUnderParent = options.delegatedUnderParent ?? EMPTY_KEYS;
   const environmentId = options.environmentId ?? null;
   const scopedProjectKeys = options.scopedProjectKeys ?? null;
-  const listed = threads.filter(
-    (thread) =>
-      thread.archivedAt === null &&
-      !isShownUnderParent(
-        { environmentId: thread.environmentId, threadId: thread.id },
-        thread.lineage,
-        delegatedUnderParent,
-      ) &&
-      (environmentId === null || thread.environmentId === environmentId) &&
-      (scopedProjectKeys === null ||
-        scopedProjectKeys.has(`${thread.environmentId}:${thread.projectId}`)),
-  );
+  const listed = threads.filter((thread) => {
+    if (
+      thread.archivedAt !== null ||
+      (environmentId !== null && thread.environmentId !== environmentId) ||
+      (scopedProjectKeys !== null &&
+        !scopedProjectKeys.has(`${thread.environmentId}:${thread.projectId}`))
+    )
+      return false;
+    if (thread.lineage.sideChat === true) {
+      sideChats.push(thread);
+      return false;
+    }
+    return !isShownUnderParent(
+      { environmentId: thread.environmentId, threadId: thread.id },
+      thread.lineage,
+      delegatedUnderParent,
+    );
+  });
   // Only a continuation the list shows hides its source; otherwise both would vanish.
   const movedCopies = movedThreadCopyKeys(listed);
-  if (movedCopies.size === 0) return listed;
-  return listed.filter(
-    (thread) =>
-      !movedCopies.has(
-        threadEntityKey({ environmentId: thread.environmentId, threadId: thread.id }),
-      ),
-  );
+  if (movedCopies.size === 0) return { listed, sideChats };
+  return {
+    sideChats,
+    listed: listed.filter(
+      (thread) =>
+        !movedCopies.has(
+          threadEntityKey({ environmentId: thread.environmentId, threadId: thread.id }),
+        ),
+    ),
+  };
 }
 
 export function resolveThreadListSection(input: {
@@ -237,11 +254,7 @@ export interface ThreadListPartition<T> {
 export function partitionThreadList<T extends PartitionableThread>(
   input: PartitionThreadListInput<T>,
 ): ThreadListPartition<T> {
-  const visibleThreads = filterVisibleThreadListThreads(input.threads, {
-    environmentId: input.environmentId,
-    scopedProjectKeys: input.scopedProjectKeys,
-    delegatedUnderParent: input.delegatedUnderParent,
-  });
+  const { listed: visibleThreads, sideChats } = splitThreadList(input.threads, input);
   const workingShelfEnabled = input.workingShelfEnabled === true;
   const checkWorking = input.isWorking ?? isThreadWorking;
   const queuedThreadKeys = input.queuedThreadKeys?.size ? input.queuedThreadKeys : undefined;
@@ -321,6 +334,7 @@ export function partitionThreadList<T extends PartitionableThread>(
       ...workingThreads,
       ...snoozedThreads,
       ...settledThreads,
+      ...sideChats,
     ],
     nextSnoozeWakeAt,
   };
