@@ -1,3 +1,7 @@
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import { vi } from "vite-plus/test";
+import * as OuterSandbox from "../../process/outerSandbox.ts";
+import * as Control from "../../process/workspaceControl.ts";
 import * as Path from "effect/Path";
 import * as CodexSampleUsage from "../../usage/CodexSampleUsage.ts";
 import { ServerConfig } from "../../config.ts";
@@ -626,6 +630,91 @@ describe("CodexAdapter fork boundary", () => {
         rollbackTurnCount: 0,
       });
     }),
+  );
+
+  it.effect.skipIf(HostProcess.Platform.defaultValue() !== "linux")(
+    "forks from the active workspace even when Codex already knows a stale source id",
+    () =>
+      Effect.gen(function* () {
+        const { harness, controller } = yield* openCodexHarness({
+          scenario: "codex-workspace-fork",
+          ensureThread: false,
+        });
+        const fs = yield* FileSystem.FileSystem;
+        const root = yield* fs.makeTempDirectoryScoped();
+        const now = yield* DateTime.now;
+        const source = makeProviderThread(now);
+        const id = "01a2a784-652e-7692-9e29-90c05bd2f330";
+        const selected = makeProviderTurn("selected", 19, "turn-19", now);
+        const home = (owner: string) => root + "/" + owner;
+        using _sandbox = vi.spyOn(OuterSandbox, "sandboxActive").mockReturnValue(true);
+        using _home = vi.spyOn(Control, "ownerHome").mockImplementation(home);
+        let unavailable: Control.WorkspaceUnavailable | undefined;
+        using _mount = vi
+          .spyOn(Control, "workspaceCommand")
+          .mockImplementation(({ owner }) =>
+            unavailable && owner === OuterSandbox.scopeOwner(source.appThreadId!)
+              ? Effect.fail(unavailable)
+              : Effect.succeed(
+                  encodeUnknownJson({ id: owner, owner, image: "test", parent: null, created: 1 }),
+                ),
+          );
+        const sessions = (thread: string) =>
+          home(OuterSandbox.scopeOwner(thread)) + "/.codex/sessions";
+        const parent = sessions(source.appThreadId!) + "/2026/12/24";
+        const child = sessions(harness.defaultThreadId);
+        const file = (uuid: string) => "/rollout-2026-12-24T11-06-41-" + uuid + ".jsonl";
+        const header = (uuid: string) =>
+          encodeUnknownJson({ type: "session_meta", payload: { id: uuid } }) + "\n";
+        const event = (type: string, turn_id: string) =>
+          encodeUnknownJson({ type: "event_msg", payload: { type, turn_id } }) + "\n";
+        const done = event("task_complete", "turn-19");
+        yield* fs.makeDirectory(parent, { recursive: true });
+        yield* fs.writeFileString(
+          parent + file(id),
+          header(id) + done + event("task_started", "turn-20"),
+        );
+        const stale = [child + "/2026/12/24", child + "/t3-forks"];
+        for (const folder of stale) {
+          yield* fs.makeDirectory(folder, { recursive: true });
+          yield* fs.writeFileString(folder + file(id), header(id));
+        }
+        const fork = harness.session.forkThread({
+          sourceProviderThread: {
+            ...source,
+            nativeThreadRef: { driver: CODEX_DRIVER_KIND, nativeId: id, strength: "strong" },
+          },
+          sourceProviderTurns: [selected],
+          providerTurnId: selected.id,
+          targetThreadId: harness.defaultThreadId,
+        });
+        const forked = yield* fork;
+        const requests = controller.requests().filter((r) => r.method === "thread/fork");
+        assert.lengthOf(requests, 1);
+        const params = requests[0]!.params as CodexSchema.V2ThreadForkParams;
+        assert.notEqual(params.threadId, id);
+        assert.equal(params.lastTurnId, "turn-19");
+        assert.equal(forked.forkedFrom?.providerThreadId, source.id);
+        assert.equal(
+          yield* fs.readFileString(child + "/t3-forks" + file(params.threadId)),
+          header(params.threadId) + done,
+        );
+        for (const folder of stale)
+          assert.equal(yield* fs.readFileString(folder + file(id)), header(id));
+
+        // Only a never-assigned parent may use the migrated image, even if it has this turn.
+        yield* fs.writeFileString(child + "/2026/12/24" + file(id), header(id) + done);
+        unavailable = new Control.WorkspaceUnavailable({ message: "transferred" });
+        yield* Effect.flip(fork);
+        unavailable = Object.assign(new Control.WorkspaceUnavailable({ message: "unassigned" }), {
+          reason: "unassigned",
+        });
+        yield* fork;
+        assert.lengthOf(
+          controller.requests().filter((r) => r.method === "thread/fork"),
+          2,
+        );
+      }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
   );
 
   it.effect("keeps the rollback-count fallback when the boundary turn lacks a native id", () =>

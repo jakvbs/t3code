@@ -11745,8 +11745,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                 threadInput.runtimePolicy?.cwd,
                 mcpServerNames,
               );
-              const fork = client.request("thread/fork", {
-                threadId,
+              const params = {
                 excludeTurns: true,
                 ...(boundary.lastTurnId === undefined ? {} : { lastTurnId: boundary.lastTurnId }),
                 ...codexThreadRuntimeParams({
@@ -11768,67 +11767,57 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                     ? {}
                     : { runtimePolicy: threadInput.runtimePolicy }),
                 }),
-              });
-              const response = yield* ensureInitialized.pipe(
-                Effect.andThen(
-                  fork.pipe(
-                    Effect.catchTags({
-                      CodexAppServerRequestError: (cause) => {
-                        if (
-                          /\bsession \S+ is archived\b|\bcodex unarchive\b/i.test(
-                            cause.errorMessage,
-                          )
-                        ) {
-                          return client.raw.request("thread/unarchive", { threadId }).pipe(
-                            Effect.tap(() => Effect.sync(() => archivedThreads.delete(threadId))),
-                            Effect.andThen(fork),
-                          );
-                        }
-                        const source = threadInput.sourceProviderThread.appThreadId;
-                        if (
-                          sandboxActive() &&
-                          cause.code === -32600 &&
-                          /\bno rollout found for thread id\b/i.test(cause.errorMessage) &&
-                          source !== null &&
-                          source !== threadInput.targetThreadId &&
-                          input.threadId === threadInput.targetThreadId &&
-                          boundary.lastTurnId !== undefined
-                        ) {
-                          const lastTurnId = boundary.lastTurnId;
-                          return Effect.all(
-                            [
-                              restoreWorkspace(source),
-                              restoreWorkspace(threadInput.targetThreadId),
-                            ],
-                            { concurrency: 2 },
-                          ).pipe(
-                            Effect.flatMap(([from, to]) =>
-                              withCodexForkHistory(
-                                {
-                                  sourceHome: from.home,
-                                  targetHome: to.home,
-                                  nativeThreadId: threadId,
-                                  lastTurnId,
-                                },
-                                fork,
-                              ),
-                            ),
-                          );
-                        }
-                        return Effect.fail(cause);
-                      },
-                    }),
+              };
+              const fork = (id: string) =>
+                client.request("thread/fork", { threadId: id, ...params });
+              const source = threadInput.sourceProviderThread.appThreadId;
+              const { lastTurnId } = boundary;
+              yield* ensureInitialized;
+              let response: CodexSchema.V2ThreadForkResponse;
+              if (
+                sandboxActive() &&
+                source !== null &&
+                source !== threadInput.targetThreadId &&
+                input.threadId === threadInput.targetThreadId &&
+                lastTurnId !== undefined
+              ) {
+                // Only a parent never assigned a workspace can still live in the migrated image.
+                const restoreSource = restoreWorkspace(source).pipe(
+                  Effect.catchIf(
+                    (error) => "reason" in error && error.reason === "unassigned",
+                    () => Effect.undefined,
                   ),
-                ),
-                Effect.mapError(
-                  (cause) =>
-                    new ProviderAdapter.ProviderAdapterForkThreadError({
-                      driver: CODEX_PROVIDER,
-                      providerThreadId: threadInput.sourceProviderThread.id,
-                      cause,
-                    }),
-                ),
-              );
+                );
+                const [from, to] = yield* Effect.all(
+                  [restoreSource, restoreWorkspace(threadInput.targetThreadId)],
+                  { concurrency: 2 },
+                );
+                response = yield* withCodexForkHistory(
+                  {
+                    sourceHome: from?.home ?? to.home,
+                    targetHome: to.home,
+                    nativeThreadId: threadId,
+                    lastTurnId,
+                  },
+                  fork,
+                );
+              } else {
+                response = yield* fork(threadId).pipe(
+                  Effect.catchTags({
+                    CodexAppServerRequestError: (cause) => {
+                      if (
+                        /\bsession \S+ is archived\b|\bcodex unarchive\b/i.test(cause.errorMessage)
+                      ) {
+                        return client.raw.request("thread/unarchive", { threadId }).pipe(
+                          Effect.tap(() => Effect.sync(() => archivedThreads.delete(threadId))),
+                          Effect.andThen(fork(threadId)),
+                        );
+                      }
+                      return Effect.fail(cause);
+                    },
+                  }),
+                );
+              }
               recordLoad(
                 response.thread.id,
                 mcpServerNames,

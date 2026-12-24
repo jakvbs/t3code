@@ -1,5 +1,7 @@
 // oxlint-disable-next-line effecttsgo/node-builtin-import -- FileSystem lacks O_NOFOLLOW and directory-relative opens.
 import * as NodeFSP from "node:fs/promises";
+import * as SecureRandom from "effect/crypto/SecureRandom";
+import { applyEdits, modify } from "jsonc-parser";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -53,6 +55,7 @@ const decodeHeader = Schema.decodeUnknownOption(
       type: Schema.Literal("session_meta"),
       payload: Schema.Struct({
         id: Schema.String,
+        session_id: Schema.optionalKey(Schema.String),
         forked_from_id: Schema.optionalKey(Schema.String),
         history_base: Schema.optionalKey(historyBase),
       }),
@@ -74,16 +77,15 @@ async function openRollout(home: string, id: string, ancestor: boolean) {
     throw new Error("Invalid Codex thread id");
   // Codex dates the directory in local time. UUIDv7 records the creation time in UTC.
   const date = DateTime.makeUnsafe(Number.parseInt(id.slice(0, 13).replace("-", ""), 16));
-  const candidates = ancestor
-    ? [forkDirectory]
-    : [
-        ...[0, -1, 1].map((days) => [
-          ".codex",
-          "sessions",
-          ...DateTime.formatIsoDateUtc(DateTime.add(date, { days })).split("-"),
-        ]),
-        [".codex", "archived_sessions"],
-      ];
+  const candidates = [
+    ...(ancestor ? [forkDirectory] : []),
+    ...[0, -1, 1].map((days) => [
+      ".codex",
+      "sessions",
+      ...DateTime.formatIsoDateUtc(DateTime.add(date, { days })).split("-"),
+    ]),
+    [".codex", "archived_sessions"],
+  ];
   for (const parts of candidates) {
     try {
       await using folder = await directory(home, parts);
@@ -110,8 +112,39 @@ interface ForkSource {
   readonly lastTurnId: string;
 }
 
+// Codex resolves paginated bases by UUID even on restart. A migrated child may already
+// index an older rollout for that UUID. Only edit identity fields, preserving byte offsets.
+function privateHeader(
+  line: string,
+  id: string,
+  sessionId: string | undefined,
+  parentId: string | undefined,
+) {
+  const edits = modify(line, ["payload", "id"], id, {});
+  if (sessionId !== undefined) edits.push(...modify(line, ["payload", "session_id"], id, {}));
+  if (parentId !== undefined) {
+    edits.push(...modify(line, ["payload", "forked_from_id"], parentId, {}));
+    edits.push(...modify(line, ["payload", "history_base", "thread_id"], parentId, {}));
+  }
+  const updated = applyEdits(line, edits);
+  const header = decodeHeader(updated);
+  if (
+    Buffer.byteLength(updated) !== Buffer.byteLength(line) ||
+    header._tag === "None" ||
+    header.value.payload.id !== id ||
+    (sessionId !== undefined && header.value.payload.session_id !== id) ||
+    (parentId !== undefined &&
+      (header.value.payload.forked_from_id !== parentId ||
+        header.value.payload.history_base?.thread_id !== parentId))
+  )
+    throw new Error("Invalid Codex fork identity");
+  return updated;
+}
+
 async function prefixes(input: ForkSource) {
   const history = new Map<string, { name: string; lines: Buffer[] }>();
+  const forkId = SecureRandom.uuidV7Unsafe();
+  let privateId = forkId;
   let id = input.nativeThreadId;
   let base: typeof historyBase.Type | undefined;
   // Bound memory while validating the complete lineage before exposing any bytes to the child.
@@ -126,14 +159,22 @@ async function prefixes(input: ForkSource) {
     const lines: Buffer[] = [];
     let size = 0;
     let parent: typeof historyBase.Type | undefined;
-    for await (const line of file.readLines({ end: limit - 1 })) {
+    let parentId: string | undefined;
+    for await (let line of file.readLines({ end: limit - 1 })) {
       if (!line.startsWith("{")) break;
       if (lines.length === 0) {
         const header = decodeHeader(line);
         if (header._tag === "None") break;
         const { payload } = header.value;
         parent = payload.history_base;
-        if (payload.id !== id || (parent && parent.thread_id !== payload.forked_from_id)) break;
+        if (
+          payload.id !== id ||
+          (payload.session_id !== undefined && payload.session_id !== id) ||
+          (parent && parent.thread_id !== payload.forked_from_id)
+        )
+          break;
+        parentId = parent ? SecureRandom.uuidV7Unsafe() : undefined;
+        line = privateHeader(line, privateId, payload.session_id, parentId);
       }
       const bytes = Buffer.from(line + "\n");
       size += bytes.length;
@@ -148,12 +189,13 @@ async function prefixes(input: ForkSource) {
           : end.value.payload.turn_id !== input.lastTurnId
       )
         continue;
-      history.set(id, { name: rollout.name, lines });
+      history.set(id, { name: rollout.name.replace(id, privateId), lines });
       remaining -= size;
       break;
     }
     if (!history.has(id)) break;
-    if (!parent) return [...history.values()].reverse();
+    if (!parent || !parentId) return { forkId, rollouts: [...history.values()].reverse() };
+    privateId = parentId;
     base = parent;
     id = parent.thread_id;
   }
@@ -161,7 +203,10 @@ async function prefixes(input: ForkSource) {
 }
 
 // A paginated fork references its source by id and byte offset even after a restart.
-export const withCodexForkHistory = <A, E, R>(input: ForkSource, fork: Effect.Effect<A, E, R>) =>
+export const withCodexForkHistory = <A, E, R>(
+  input: ForkSource,
+  fork: (id: string) => Effect.Effect<A, E, R>,
+) =>
   Effect.acquireUseRelease(
     Effect.tryPromise({
       try: async () => ({
@@ -173,15 +218,17 @@ export const withCodexForkHistory = <A, E, R>(input: ForkSource, fork: Effect.Ef
     ({ folder, created }) =>
       Effect.tryPromise({
         try: async () => {
-          for (const { name, lines } of await prefixes(input)) {
+          const { forkId, rollouts } = await prefixes(input);
+          for (const { name, lines } of rollouts) {
             const path = fdPath(folder) + "/" + name;
             await using file = await NodeFSP.open(path, "wx", 0o600);
             created.set(path, (await file.stat({ bigint: true })).ino);
             await NodeFSP.writeFile(file, lines);
           }
+          return forkId;
         },
         catch: failure,
-      }).pipe(Effect.uninterruptible, Effect.andThen(fork)),
+      }).pipe(Effect.uninterruptible, Effect.flatMap(fork)),
     ({ folder, created }, exit) =>
       Effect.tryPromise({
         try: async () => {
