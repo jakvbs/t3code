@@ -11,10 +11,7 @@ stage=${2:?use the uncommitted staging directory}
 dest=$stage/home
 [[ $(stat -c '%u:%a:%F' "$dest") == '1000:700:directory' ]]
 shopt -s nullglob
-# Only the workstation's primary checkouts need preinstalled dependencies.
-# Other projects arrive on demand.
-projects=(.repos/{dotfiles,legible,t3code} skinbase-monorepo)
-tools=(.bashrc .profile .zshenv .agents .legible .gitconfig .config/{git,opencode,zsh,starship.toml}
+tools=(.bashrc .profile .zshenv .agents .gitconfig .config/{git,opencode,zsh,starship.toml}
        .local/bin .bun .cargo .rustup .local/{share,state}/pnpm
        .cache/{ms-playwright,pnpm} .local/share/legible/session-search)
 copy() {
@@ -32,6 +29,9 @@ copy() {
     fi
   fi
 }
+copy_projects() {
+  python3 -I -B "$scripts/projects.py" "$dest"
+}
 copy_accounts() {
   python3 -I -B "$scripts/store.py" stage-accounts "$dest"
   copy .claude.json
@@ -40,12 +40,13 @@ action=${1:?create, projects, accounts or summaries}
 case "$action" in
   create)
     [[ -z $(ls -A "$dest") ]]
-    copy "${projects[@]}" "${tools[@]}"
+    copy_projects
+    copy "${tools[@]}"
     copy_accounts
-    mkdir -p "$dest"/{.repos,.t3-fork/userdata,.local/share/legible}
+    mkdir -p "$dest"/{.t3-fork/userdata,.local/share/legible}
     ln -s /run/t3-attachments "$dest/.t3-fork/userdata/attachments"
     ;;
-  projects) copy "${projects[@]}";;
+  projects) copy_projects;;
   accounts) copy_accounts;;
   summaries) ;;
   *) exit 2;;
