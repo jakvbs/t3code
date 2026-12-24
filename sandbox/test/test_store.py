@@ -1,9 +1,12 @@
 """Offline workspace checks with private homes, an actual SQLite store and GNU cp."""
 import asyncio
+import json
 import os
 from pathlib import Path
+import socket
 import sys
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -102,14 +105,172 @@ class Workspaces(unittest.TestCase):
         bridge.symlink_to(self.home)
         start(error=NotADirectoryError)
 
+    def prepare(self, owner, parent=None, predecessor=None):
+        request = dict(op="prepare", owner=owner, parent=parent, predecessor=predecessor,
+                       revision=owner if predecessor else None)
+        with patch.object(manager.catalog, "primary", return_value={}):
+            return asyncio.run(self.service().control(None, request))
+
+    def service(self):
+        with patch.object(manager, "Store", return_value=self.store):
+            return manager.Manager()
+
+    def test_restore_only_remounts_a_registered_owner_after_restart(self):
+        parent, owner, retired, revision = (letter * 32 for letter in "abcd")
+        self.prepare(parent)
+        self.prepare(retired, parent)
+        row = self.store.assign(owner, parent, retired, revision)
+        write(self.upper(row), ".repos/project/dirty")
+        (self.root / "run").rename(self.root / "before")
+        (self.root / "run").mkdir()
+        self.restart()
+        control = self.service().control
+
+        async def exercise():
+            request = dict(op="restore", owner=owner)
+            with self.assertRaises(PermissionError):
+                await control(parent, request)
+            for key, message in ((retired, "transferred"), ("e" * 32, "Unknown"), ("?", "Invalid")):
+                with self.assertRaisesRegex(ValueError, message):
+                    await control(None, dict(request, owner=key))
+            with (patch.object(self.store, "volume", side_effect=AssertionError),
+                  patch.object(manager.catalog, "primary", side_effect=AssertionError),
+                  patch.object(manager.catalog, "bring", side_effect=AssertionError)):
+                self.assertEqual(await control(None, request), row)
+                self.assertEqual(await control(None, dict(request, revision=parent, predecessor=parent,
+                                                          cwd=str(manager.HOME / ".repos/project"))), row)
+            self.assertEqual((self.upper(row) / ".repos/project/dirty").read_text(), ".repos/project/dirty")
+            alias = self.root / "run" / owner
+            self.assertEqual((alias / "home").resolve(), self.upper(row).parent / "home")
+            self.assertEqual((alias / "data").resolve(), self.upper(row).parent / "data")
+            self.assertEqual(json.loads((alias / "session/context.json").read_text())["taskRevision"], revision)
+            self.assertEqual(self.store.revision(owner), revision)
+            self.assertEqual(len(list((self.root / "work").iterdir())), 2)
+
+        asyncio.run(exercise())
+
+    def test_snapshot_is_private_until_copy_finishes(self):
+        parent, owner, other = (letter * 32 for letter in "abc")
+        source = self.prepare(parent)
+        write(self.upper(source), "dirty")
+        self.prepare(other)
+        knobs = []
+        for i in ("0", "1"):
+            scope = self.root / f"scopes/app.slice/t3code-test-owner{parent}-0000000{i}.scope"
+            write(scope, "cgroup.events").write_text("populated 1\nfrozen 1\n")
+            knob = write(scope, "cgroup.freeze")
+            knob.write_text(i)
+            knobs.append(knob)
+
+        async def exercise():
+            service = self.service()
+            control = service.control
+            request = dict(op="prepare", owner=owner, parent=parent)
+            loop = asyncio.get_running_loop()
+            spawn = store.sp.Popen
+            main = threading.get_ident()
+
+            def command(args, **kwargs):
+                if args[0] != "cp":
+                    return spawn(args, **kwargs)
+                self.assertNotEqual(threading.get_ident(), main, "cp blocked the event loop")
+                self.assertIn("--parents", args)
+                process = spawn([sys.executable, "-I", "-B", "-c",
+                                 "import os,sys; sys.stdin.read(1) == '0' or sys.exit(1); "
+                                 "os.execvp('cp', sys.argv[1:])", *args],
+                                stdin=store.sp.PIPE, **kwargs)
+                loop.call_soon_threadsafe(started.set_result, process)
+                return process
+
+            async def through_socket(sock):
+                reader, writer = await asyncio.open_unix_connection(sock=sock)
+                with patch.object(manager, "peer", return_value=None):
+                    await service.handle(reader, writer)
+                await writer.wait_closed()
+
+            def discard(base):
+                self.assertNotEqual(threading.get_ident(), main, "cleanup blocked the event loop")
+                self.assertIsNotNone(process.returncode)
+                self.assertEqual([k.read_text() for k in knobs], ["0", "1"])
+                remove(base)
+
+            remove = store.discard
+            for outcome in ("cancel", "disconnect", "timeout", "failure", "revision", "retired", "success"):
+                started = loop.create_future()
+                deadline = asyncio.timeout(60)
+                with (self.subTest(outcome=outcome), patch.object(store.sp, "Popen", command),
+                      patch.object(store, "discard", discard), patch.object(asyncio, "timeout", return_value=deadline)):
+                    if outcome in ("disconnect", "success"):
+                        client, server = socket.socketpair()
+                        self.addCleanup(client.close)
+                        client.sendall(json.dumps(request).encode() + b"\n")
+                        client.shutdown(socket.SHUT_WR)
+                        task = asyncio.create_task(through_socket(server))
+                    else:
+                        task = asyncio.create_task(control(None, request))
+                    await asyncio.wait((task, started), return_when=asyncio.FIRST_COMPLETED)
+                    if task.done():
+                        await task
+                        self.fail("Published without waiting for cp")
+                    process = started.result()
+                    self.assertFalse(service.lock.locked())
+                    self.assertIsNone(self.store.get(owner))
+                    self.assertFalse((self.root / "run" / owner).exists())
+                    self.assertEqual([k.read_text() for k in knobs], ["1", "1"])
+                    self.assertEqual((await control(None, dict(op="status")))["image"], "initial")
+                    self.assertEqual(await control(None, dict(op="ports", owner=other)), {"ports": []})
+                    if outcome == "cancel":
+                        task.cancel()
+                        loop.call_soon(task.cancel)
+                        with self.assertRaises(asyncio.CancelledError):
+                            await task
+                    elif outcome == "disconnect":
+                        client.close()
+                        await task
+                    elif outcome == "timeout":
+                        deadline.reschedule(loop.time())
+                        with self.assertRaisesRegex(TimeoutError, "timed out"):
+                            await task
+                    else:
+                        if outcome == "revision":
+                            self.store.assign(parent, None, None, "d" * 32)
+                        if outcome == "retired":
+                            with self.store.db:
+                                self.store.db.execute("INSERT INTO retired VALUES(?, ?)", (owner, other))
+                        if outcome == "success":
+                            duplicate = asyncio.create_task(control(None, request))
+                            restored = asyncio.create_task(control(None, dict(op="restore", owner=owner)))
+                        process.stdin.write(b"1" if outcome == "failure" else b"0")
+                        process.stdin.flush()
+                        if outcome == "success":
+                            _, again, resumed = await asyncio.gather(task, duplicate, restored)
+                            child = json.loads(client.recv(4096))
+                            self.assertEqual(child, again)
+                            self.assertEqual(child, resumed)
+                            self.assertEqual((self.upper(child) / "dirty").read_text(), "dirty")
+                        else:
+                            error = store.sp.CalledProcessError if outcome == "failure" else ValueError
+                            with self.assertRaises(error):
+                                await task
+                            if outcome == "retired":
+                                with self.store.db:
+                                    self.store.db.execute("DELETE FROM retired WHERE owner=?", (owner,))
+                    self.assertIsNotNone(process.returncode)
+                    self.assertEqual([k.read_text() for k in knobs], ["0", "1"])
+                    if outcome != "success":
+                        self.assertIsNone(self.store.get(owner))
+                        self.assertFalse((self.root / "run" / owner).exists())
+                        self.assertEqual(len(list((self.root / "work").iterdir())), 2)
+
+        asyncio.run(exercise())
+
     def test_only_unpublished_independent_volumes_get_catalog_commits(self):
         owner, child, successor = "a" * 32, "b" * 32, "c" * 32
         request = dict(op="prepare", owner=owner)
         spawn = asyncio.create_subprocess_exec
 
         async def exercise():
-            with patch.object(manager, "Store", return_value=self.store):
-                service = manager.Manager()
+            service = self.service()
             control = service.control
             started = asyncio.Queue()
 
@@ -167,7 +328,7 @@ class Workspaces(unittest.TestCase):
         asyncio.run(exercise())
 
     def test_child_gets_only_the_non_private_delta(self):
-        parent = self.store.prepare("a" * 32)
+        parent = self.prepare("a" * 32)
         source = self.root / "work" / parent["id"] / "upper"
         private = [*LOGINS, ".claude/session", ".codex/session", ".gemini/log", ".pi/agent/sessions/run.jsonl",
                    ".bb/pi-bridge-sessions/run.jsonl", ".t3/dev/providers/log",
@@ -180,7 +341,7 @@ class Workspaces(unittest.TestCase):
         for name in private + keep:
             write(source, name)
         (source / "link").symlink_to(".repos/project/dirty")
-        child = self.store.prepare("b" * 32, parent["owner"])
+        child = self.prepare("b" * 32, parent["owner"])
         base = self.root / "work" / child["id"]
         target = base / "upper"
         self.assertEqual({str(p.relative_to(target)): p.read_text() for p in target.rglob("*")
@@ -217,7 +378,7 @@ class Workspaces(unittest.TestCase):
         for name in (*LOGINS, ".codex/config.toml", ".claude/projects/session",
                      f"{PROFILES}/{'A' * 64}/{TOKEN}", f"{PROFILES}/short/{TOKEN}"):
             write(self.home, name).chmod(0o644)
-        parent = self.store.prepare("a" * 32)
+        parent = self.prepare("a" * 32)
         for name in LOGINS:
             login = self.upper(parent) / name
             self.assertEqual(login.read_text(), name)
@@ -225,7 +386,7 @@ class Workspaces(unittest.TestCase):
             login.write_text("parent")
             self.assertEqual((self.home / name).read_text(), name)
             (self.home / name).write_text("current")
-        child = self.store.prepare("b" * 32, parent["owner"])
+        child = self.prepare("b" * 32, parent["owner"])
         target = self.upper(child)
         self.assertEqual({str(p.relative_to(target)) for p in target.rglob("*") if p.is_file()},
                          set(LOGINS))
@@ -236,27 +397,27 @@ class Workspaces(unittest.TestCase):
             self.assertEqual((self.upper(parent) / name).read_text(), "parent")
             self.assertEqual((self.home / name).read_text(), "current")
             (self.home / name).unlink()
-        logged_out = self.store.prepare("c" * 32, parent["owner"])
+        logged_out = self.prepare("c" * 32, parent["owner"])
         for name in LOGINS:
             self.assertFalse(os.path.lexists(self.upper(logged_out) / name))
 
     def test_remount_and_transfer_keep_the_same_volume_and_login(self):
         parent, child, successor = "a" * 32, "b" * 32, "c" * 32
         login = write(self.home, LOGINS[0])
-        self.store.prepare(parent)
-        first = self.store.prepare(child, parent)
+        self.prepare(parent)
+        first = self.prepare(child, parent)
         local = self.upper(first) / LOGINS[0]
         local.write_text("private")
         login.unlink()
         login.symlink_to(self.root / "missing")
         self.restart()
-        self.store.prepare(child)
-        moved = self.store.prepare(successor, parent, predecessor=child)
+        self.prepare(child)
+        moved = self.prepare(successor, parent, predecessor=child)
         self.assertEqual(moved["id"], first["id"])
         self.assertEqual(local.read_text(), "private")
         self.assertFalse((self.root / "run" / child / "home").is_symlink())
         with self.assertRaisesRegex(ValueError, "transferred"):
-            self.store.prepare(child)
+            self.prepare(child)
         self.assertEqual(self.mounts, [f"lowerdir={self.root}/images/initial/home"] * 4)
 
     def test_trial_never_reads_owner_logins(self):
@@ -265,10 +426,10 @@ class Workspaces(unittest.TestCase):
         write(self.home, LOGINS[0])
         (self.home / ".codex").symlink_to(self.root / "missing")
         self.restart()
-        parent = self.store.prepare("a" * 32)
+        parent = self.prepare("a" * 32)
         self.assertFalse((self.upper(parent) / LOGINS[0]).exists())
         write(self.upper(parent), LOGINS[0])
-        child = self.store.prepare("b" * 32, parent["owner"])
+        child = self.prepare("b" * 32, parent["owner"])
         self.assertFalse((self.upper(child) / LOGINS[0]).exists())
 
     def test_unsafe_login_paths_fail_before_registration(self):
@@ -280,7 +441,7 @@ class Workspaces(unittest.TestCase):
 
         def rejected(kind):
             with self.subTest(kind=kind), self.assertRaisesRegex(ValueError, "provider logins"):
-                self.store.prepare(owner)
+                self.prepare(owner)
             self.assertIsNone(self.store.get(owner))
 
         profile.symlink_to(outside.parent)
@@ -301,26 +462,26 @@ class Workspaces(unittest.TestCase):
 
     def test_missing_parent_starts_clean_and_uses_current_logins(self):
         write(self.home, LOGINS[-1])
-        row = self.store.prepare("a" * 32, "b" * 32)
+        row = self.prepare("a" * 32, "b" * 32)
         self.assertEqual((self.upper(row) / LOGINS[-1]).read_text(), LOGINS[-1])
         self.assertIsNone(self.store.get("b" * 32))
 
     def test_cleanup_stops_at_registration_and_never_follows_cloned_links(self):
-        parent = self.store.prepare("a" * 32)
+        parent = self.prepare("a" * 32)
         child = "b" * 32
         outside = write(self.root, "outside/keep")
 
-        def partial_clone(owner, source, target):
+        def partial_clone(owner, source, target, **kwargs):
             (target / "link").symlink_to(outside.parent)
             raise OSError("clone failed")
 
         with patch.object(store, "clone", partial_clone), self.assertRaisesRegex(OSError, "clone"):
-            self.store.prepare(child, parent["owner"])
+            self.prepare(child, parent["owner"])
         self.assertEqual(outside.read_text(), "outside/keep")
         self.assertEqual(list((self.root / "work").iterdir()), [self.upper(parent).parent])
         self.assertIsNone(self.store.get(child))
         with patch.object(self.store, "mount", side_effect=OSError("mount")), self.assertRaises(OSError):
-            self.store.prepare(child, parent["owner"])
+            self.prepare(child, parent["owner"])
         self.restart()
         self.assertTrue(self.upper(self.store.get(child)).is_dir())
 
@@ -334,7 +495,7 @@ class Workspaces(unittest.TestCase):
             profile.symlink_to(outside)
             if root == self.home:
                 with self.assertRaisesRegex(ValueError, "provider logins"):
-                    self.store.prepare("a" * 32)
+                    self.prepare("a" * 32)
                 self.assertEqual(list((self.root / "work").iterdir()), [])
             else:
                 with self.assertRaisesRegex(ValueError, "image"):
@@ -371,8 +532,8 @@ class Workspaces(unittest.TestCase):
             stale.unlink()
 
     def test_startup_rejects_mixed_registry_without_migrating_it(self):
-        self.store.prepare("a" * 32)
-        child = self.store.prepare("b" * 32, "a" * 32)
+        self.prepare("a" * 32)
+        child = self.prepare("b" * 32, "a" * 32)
         with self.store.db:
             self.store.db.execute("UPDATE workspaces SET image='old' WHERE id=?", (child["id"],))
         with self.assertRaisesRegex(ValueError, "current image"):
@@ -382,18 +543,18 @@ class Workspaces(unittest.TestCase):
 
     def test_stale_rows_cannot_mount_clone_or_transfer(self):
         parent, child, successor = "a" * 32, "b" * 32, "c" * 32
-        self.store.prepare(parent)
-        row = self.store.prepare(child, parent)
+        self.prepare(parent)
+        row = self.prepare(child, parent)
         self.store.db.execute("UPDATE workspaces SET image='old' WHERE owner=?", (child,))
         with patch.object(os.path, "ismount", return_value=True):
             with self.assertRaisesRegex(ValueError, "current image"):
                 self.store.mount(dict(row, image="old"))
         with self.assertRaisesRegex(ValueError, "current image"):
-            self.store.prepare(child)
+            self.prepare(child)
         with self.assertRaisesRegex(ValueError, "current image"):
-            self.store.prepare(successor, child)
+            self.prepare(successor, child)
         with self.assertRaisesRegex(ValueError, "current image"):
-            self.store.prepare(successor, parent, predecessor=child)
+            self.prepare(successor, parent, predecessor=child)
         self.assertTrue((self.root / "run" / child / "home").is_symlink())
         self.assertIsNone(self.store.get(successor))
         self.assertEqual(len(list((self.root / "work").iterdir())), 2)
@@ -401,13 +562,13 @@ class Workspaces(unittest.TestCase):
 
     def test_invalid_stored_image_cannot_select_a_lower_directory(self):
         owner = "a" * 32
-        self.store.prepare(owner)
+        self.prepare(owner)
         for name in ("../other", "other:lower", "other,upperdir=x"):
             self.store.db.execute("UPDATE workspaces SET image=?", (name,))
             with self.subTest(name=name), self.assertRaises(ValueError):
-                self.store.prepare(owner)
+                self.prepare(owner)
             with self.subTest(name=name, child=True), self.assertRaises(ValueError):
-                self.store.prepare("b" * 32, owner)
+                self.prepare("b" * 32, owner)
         self.assertEqual(len(self.mounts), 1)
 
 

@@ -1,6 +1,6 @@
 """Persistent workspaces. Only IDs from our database are used to form storage paths."""
 import asyncio
-from contextlib import ExitStack, contextmanager, nullcontext
+from contextlib import ExitStack, asynccontextmanager, contextmanager
 import json
 import os
 from pathlib import Path
@@ -12,7 +12,9 @@ import sqlite3
 import stat
 import subprocess as sp
 import sys
+import threading
 import time
+from typing import NamedTuple
 
 sys.path.insert(0, str(Path(__file__).parent))
 from history import directory, regular
@@ -41,8 +43,36 @@ PRIVATE_PATHS = {Path(name) for name in (
 PRIVATE_PARENTS = {parent for path in PRIVATE_PATHS for parent in path.parents}
 
 
-def run(*args, **kwargs):
-    return sp.run(args, check=True, timeout=60, **kwargs)
+class Source(NamedTuple):
+    owner: str
+    id: str
+    revision: str
+
+
+class StagedVolume(NamedTuple):
+    owner: str
+    base: Path
+    source: Source | None
+
+
+def run(*args, cancel=None, **kwargs):
+    if cancel is None:
+        return sp.run(args, check=True, timeout=60, **kwargs)
+    if cancel():
+        return
+    with sp.Popen(args, **kwargs) as process:
+        try:
+            while not cancel():
+                try:
+                    if process.wait(timeout=0.1):
+                        raise sp.CalledProcessError(process.returncode, args)
+                    return
+                except sp.TimeoutExpired:
+                    continue
+        finally:
+            if process.returncode is None:
+                process.kill()
+                process.wait()
 
 
 def identifier(value):
@@ -75,11 +105,11 @@ def freeze(parent):
             if knob.read_text().strip() == "0":
                 knob.write_text("1")
                 changed.append(knob)
-                until = time.monotonic() + 1
-                while "frozen 1" not in (path / "cgroup.events").read_text():
-                    if time.monotonic() >= until:
-                        raise TimeoutError("Cannot obtain a consistent parent snapshot")
-                    time.sleep(0.005)
+            until = time.monotonic() + 1
+            while "frozen 1" not in (path / "cgroup.events").read_text():
+                if time.monotonic() >= until:
+                    raise TimeoutError("Cannot obtain a consistent parent snapshot")
+                time.sleep(0.005)
         yield
     finally:
         for knob in changed:
@@ -101,12 +131,46 @@ def clone_entries(source, folder):
             yield from clone_entries(source, entry)
 
 
-def clone(parent, source, target):
+def clone(parent, source, target, **kwargs):
     # Copy whole unfiltered subtrees so cp preserves overlay whiteouts and xattrs.
     with freeze(parent):
         entries = list(clone_entries(source, source))
         if entries:
-            run("cp", "-a", "--reflink=always", "--parents", "--", *entries, target, cwd=source)
+            run("cp", "-a", "--reflink=always", "--parents", "--", *entries, target, cwd=source, **kwargs)
+
+
+def initialize(base, source, trial, cancel):
+    if source and not cancel():
+        upper = ROOT / "work" / identifier(source.id) / "upper"
+        clone(source.owner, upper, base / "upper", cancel=cancel)
+    if not trial and not cancel():
+        try:
+            run(*USER, sys.executable, "-I", "-B", __file__, HOME, base / "upper",
+                stderr=sp.DEVNULL, cancel=cancel)
+        except sp.CalledProcessError:
+            raise ValueError("Cannot initialize private provider logins from the Linux home") from None
+
+
+async def background(operation, *args, stop=None):
+    worker = asyncio.get_running_loop().run_in_executor(None, operation, *args)
+    try:
+        await asyncio.shield(worker)
+    except asyncio.CancelledError:
+        # Cancelling an executor future leaves its thread running. Join even on repeated cancellation.
+        if stop is not None:
+            stop.set()
+        while not worker.done():
+            try:
+                await asyncio.shield(worker)
+            except asyncio.CancelledError:
+                continue
+        raise
+
+
+def discard(base):
+    if os.path.ismount(base / "home"):
+        run("umount", base / "home")
+    shutil.rmtree(base)
 
 
 def template_name(value):
@@ -257,16 +321,34 @@ class Store:
             raise ValueError("Workspace transferred to a successor")
         return current
 
+    def restore(self, owner):
+        current = self.resumable(owner)
+        if not current:
+            raise ValueError("Unknown workspace owner")
+        return self.mount(current)
+
+    def source(self, parent):
+        row = self.get(parent) if parent else None
+        return Source(parent, row["id"], self.revision(parent)) if row else None
+
     def prepare(self, owner, parent=None, predecessor=None, staged=None):
         current = self.resumable(owner)
+        if staged:
+            if current or predecessor or staged.owner != owner or self.source(parent) != staged.source:
+                raise ValueError("Workspace assignment changed during preparation")
+            with self.db:
+                self.db.execute("INSERT INTO workspaces VALUES(?,?,?,?,?)",
+                                (staged.base.name, self.image, owner, parent, int(time.time())))
+            return self.mount(self.get(owner))
         if current:
             if predecessor and not self.db.execute(
                     "SELECT 1 FROM retired WHERE owner=? AND successor=?",
                     (identifier(predecessor), owner)).fetchone():
                 raise ValueError("Session already has another workspace")
             return self.mount(current)
-        inherited = self.get(parent) if parent else None
         if predecessor:
+            if parent:
+                self.get(parent)
             old = self.get(predecessor)
             if (not parent or not old or old["parent"] != identifier(parent)
                     or any(active(predecessor))):
@@ -279,14 +361,10 @@ class Store:
                 self.db.execute("INSERT INTO retired VALUES(?,?)", (predecessor, owner))
                 self.db.execute("UPDATE workspaces SET owner=? WHERE id=?", (owner, old["id"]))
             return self.mount(self.get(owner))
-        with (nullcontext(staged) if staged and not inherited else self.volume(inherited)) as base:
-            with self.db:
-                self.db.execute("INSERT INTO workspaces VALUES(?,?,?,?,?)",
-                                (base.name, self.image, owner, parent, int(time.time())))
-        return self.mount(self.get(owner))
+        raise ValueError("New workspace requires a staged volume")
 
-    @contextmanager
-    def volume(self, inherited=None):
+    @asynccontextmanager
+    async def volume(self, owner, source, check_client):
         key = secrets.token_hex(16)
         base = ROOT / "work" / key
         base.mkdir(mode=0o711)
@@ -295,20 +373,24 @@ class Store:
             private(base / "upper")
             (base / "overlay").mkdir(mode=0o700)
             (base / "home").mkdir(mode=0o700)
-            if inherited:
-                clone(inherited["owner"], ROOT / "work" / identifier(inherited["id"]) / "upper", base / "upper")
-            if not self.trial:
-                try:
-                    run(*USER, sys.executable, "-I", "-B", __file__, HOME, base / "upper", stderr=sp.PIPE)
-                except sp.CalledProcessError:
-                    raise ValueError("Cannot initialize private provider logins from the Linux home") from None
-            yield base
+            stop = threading.Event()
+
+            def cancelled():
+                if stop.is_set():
+                    return True
+                check_client()
+                return False
+
+            try:
+                async with asyncio.timeout(60):
+                    await background(initialize, base, source, self.trial, cancelled, stop=stop)
+            except TimeoutError as error:
+                raise TimeoutError(str(error) or "Workspace initialization timed out") from None
+            yield StagedVolume(owner, base, source)
         finally:
             # Even an interruption immediately after commit must leave the registered volume intact.
             if not self.db.execute("SELECT 1 FROM workspaces WHERE id=?", (key,)).fetchone():
-                if os.path.ismount(base / "home"):
-                    run("umount", base / "home")
-                shutil.rmtree(base)
+                await background(discard, base)
 
     async def seed(self, base, seeds):
         self.mount_home(base)

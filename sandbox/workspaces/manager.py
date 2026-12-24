@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import secrets
+import select
 import signal
 import socket
 import struct
@@ -180,24 +181,48 @@ class Manager:
         net.idle = None
         return dict(owner=owner, workspace=row["id"], trial=self.store.trial, pid=net.pid)
 
-    async def control(self, caller, req):
+    async def control(self, caller, req, client=None):
+        def check_client():
+            if client is not None and client.poll(0):
+                raise ConnectionError("Caller disconnected")
+
         async with AsyncExitStack() as stack:
             staged = None
-            if (caller and req["op"] == "enter") or (caller is None and req["op"] == "prepare"):
+            prepare = caller is None and req["op"] == "prepare"
+            restore = caller is None and req["op"] == "restore"
+            if (caller and req["op"] == "enter") or prepare or restore:
                 owner = caller or identifier(req["owner"])
-                parent = None if caller else req.get("parent")
-                old = None if caller else req.get("predecessor")
+                parent = req.get("parent") if prepare else None
+                old = req.get("predecessor") if prepare else None
                 # Serialize only related assignments while preparing an unpublished volume.
                 for key in sorted({identifier(key) for key in (owner, parent, old) if key}):
                     await stack.enter_async_context(self.assignments.setdefault(key, asyncio.Lock()))
-                if (not self.store.trial and not old and not self.store.resumable(owner)
-                        and not (parent and self.store.get(parent))):
-                    seeds = await catalog.primary(self.store.lower)
+                if not restore and not old and not self.store.resumable(owner):
+                    check_client()
+                    source = self.store.source(parent)
+                    seeds = None if source or self.store.trial else await catalog.primary(self.store.lower)
+                    staged = await stack.enter_async_context(self.store.volume(owner, source, check_client))
                     if seeds:
-                        staged = stack.enter_context(self.store.volume())
-                        await self.store.seed(staged, seeds)
+                        await self.store.seed(staged.base, seeds)
             async with self.lock:
-                return await self.action(caller, req, staged)
+                check_client()
+                reply = await self.action(caller, req, staged)
+            if caller and req.get("repository"):
+                await catalog.bring(RUN / caller / "home", req["repository"])
+            if prepare and req.get("cwd"):
+                cwd = Path(req["cwd"])
+                if not cwd.is_relative_to(HOME) or ".." in cwd.parts:
+                    raise ValueError("Expected a project under the sandbox home")
+                folder = RUN / owner
+                repos = HOME / ".repos"
+                if cwd != repos and cwd.is_relative_to(repos):
+                    await catalog.bring(folder / "home", cwd.relative_to(repos).parts[0])
+                # Some providers start in HOME and receive cwd later, over their protocol.
+                if req.get("revision") and self.store.get(owner):
+                    name = folder / "session/project"
+                    name.write_text(str(cwd))
+                    name.chmod(0o444)
+            return reply
 
     async def action(self, caller, req, staged):
         if caller:
@@ -211,6 +236,8 @@ class Manager:
             return await self.ports(owner)
         if req["op"] == "browser":
             return await self.browser(owner)
+        if req["op"] == "restore":
+            return self.store.restore(owner)
         if req["op"] == "prepare":
             old = req.get("predecessor")
             if old and not req.get("revision") and not self.store.get(owner):
@@ -222,6 +249,7 @@ class Manager:
         raise ValueError("Invalid request")
 
     async def handle(self, reader, writer, expected=None):
+        client = None
         try:
             caller = peer(writer)
             req = json.loads(await asyncio.wait_for(reader.readline(), 3))
@@ -231,33 +259,26 @@ class Manager:
             if expected is None and caller and req["op"] == "enter" and caller not in self.networks:
                 waiting = await self.admission.admit(caller, reader)
             if expected and req.get("action") == "open":
-                reply = await catalog.bring(RUN / caller / "home", req["name"])
+                async with self.assignments.setdefault(caller, asyncio.Lock()):
+                    reply = await catalog.bring(RUN / caller / "home", req["name"])
             elif expected is not None:
                 async with self.lock:
                     reply = await self.share(caller, req)
             else:
-                reply = await self.control(caller, req)
+                if caller is None and req["op"] == "prepare":
+                    # T3 half-closes after writing the request. Only POLLHUP/ERR means it left.
+                    client = select.poll()
+                    client.register(writer.get_extra_info("socket"), 0)
+                reply = await self.control(caller, req, client)
                 if caller and req["op"] == "enter":
                     reply["waitMs"] = waiting
-                    if req.get("repository"):
-                        await catalog.bring(RUN / caller / "home", req["repository"])
-                if caller is None and req["op"] == "prepare" and req.get("cwd"):
-                    cwd = Path(req["cwd"])
-                    if not cwd.is_relative_to(HOME) or ".." in cwd.parts:
-                        raise ValueError("Expected a project under the sandbox home")
-                    folder = RUN / identifier(req["owner"])
-                    repos = HOME / ".repos"
-                    if cwd != repos and cwd.is_relative_to(repos):
-                        await catalog.bring(folder / "home", cwd.relative_to(repos).parts[0])
-                    # Some providers start in HOME and receive cwd later, over their protocol.
-                    if req.get("revision") and self.store.get(req["owner"]):
-                        name = folder / "session/project"
-                        name.write_text(str(cwd))
-                        name.chmod(0o444)
         except asyncio.CancelledError:
             writer.close()
             raise
         except ConnectionError:
+            if client is not None and client.poll(0):
+                writer.close()
+                return
             reply = {"error": "Caller disconnected"}
         except KeyError:
             reply = {"error":"Invalid or expired request"}
@@ -268,6 +289,8 @@ class Manager:
         try:
             writer.write(json.dumps(reply).encode() + b"\n")
             await writer.drain()
+        except ConnectionError:
+            pass
         finally:
             writer.close()
 
