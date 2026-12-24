@@ -1,6 +1,6 @@
 """Fixed-purpose local control plane. No host paths, shell commands or caller PIDs in its protocol."""
 import asyncio
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, asynccontextmanager
 import errno
 import json
 import os
@@ -22,7 +22,8 @@ import catalog
 from changes import inbox, publish, current
 from history import directory
 from network import Forward, Network, listeners, socks
-from store import HOME, SCOPES, SCOPE, RUN, Store, UnassignedWorkspace, active, identifier, run
+from store import (HOME, SCOPES, SCOPE, RUN, Store, TransferredWorkspace, UnassignedWorkspace,
+                   active, identifier, run)
 
 BRIDGE_UID = 0
 
@@ -57,6 +58,35 @@ class Manager:
         self.sharing = {}
         self.lock = asyncio.Lock()
         self.assignments = weakref.WeakValueDictionary()
+        self.imports = {}
+
+    @asynccontextmanager
+    async def assignment(self, owner, *, snapshot=False):
+        # A clone or transfer must not inherit half an import. Wait outside the
+        # lock so existing sessions can still enter and read unrelated repos.
+        lock = self.assignments.setdefault(owner, asyncio.Lock())
+        while True:
+            async with lock:
+                pending = self.imports.get(owner)
+                if not snapshot or not pending:
+                    yield
+                    return
+            await asyncio.wait(tuple(pending))
+
+    async def bring(self, owner, repository):
+        async with self.assignment(owner):
+            if not self.store.resumable(owner):
+                raise ValueError("Unknown workspace owner")
+            done = asyncio.get_running_loop().create_future()
+            pending = self.imports.setdefault(owner, set())
+            pending.add(done)
+        try:
+            return await catalog.bring(RUN / owner / "home", repository)
+        finally:
+            done.set_result(None)
+            pending.remove(done)
+            if not pending:
+                del self.imports[owner]
 
     def revoke(self, owner, port=None):
         for token, (origin, offered, _) in list(self.offers.items()):
@@ -219,19 +249,26 @@ class Manager:
             if cwd != repos and cwd.is_relative_to(repos):
                 repository = cwd.relative_to(repos).parts[0]
 
-        async with AsyncExitStack() as stack:
+        async with AsyncExitStack() as stack, AsyncExitStack() as sources:
             if (caller and req["op"] == "enter") or prepare or restore:
                 owner = caller or identifier(req["owner"])
                 parent = req.get("parent") if prepare else None
                 old = req.get("predecessor") if prepare else None
-                # Serialize only related assignments while preparing an unpublished volume.
+                # Only a new assignment needs its source. Existing sessions use their own volume.
+                if not old and self.store.get(owner):
+                    parent = None
                 for key in sorted({identifier(key) for key in (owner, parent, old) if key}):
-                    await stack.enter_async_context(self.assignments.setdefault(key, asyncio.Lock()))
+                    locks = stack if key == owner else sources
+                    await locks.enter_async_context(self.assignment(key, snapshot=key != owner))
                 if not restore and not old and not self.store.resumable(owner):
                     check_client()
                     source = self.store.source(parent)
+                    if not source:
+                        await sources.aclose()
                     seeds = None if source or self.store.trial else await catalog.primary(self.store.lower)
                     staged = await stack.enter_async_context(self.store.volume(owner, source, check_client))
+                    # The copy is private now. install() revalidates the source revision.
+                    await sources.aclose()
                     if seeds:
                         await catalog.seed(staged.base / "home", seeds)
                     if repository:
@@ -241,11 +278,13 @@ class Manager:
             async with self.lock:
                 check_client()
                 reply = await self.action(caller, req)
-            if repository:
-                await catalog.bring(RUN / owner / "home", repository)
-            if revision and cwd:
-                self.store.project(owner, cwd)
-            return reply
+        if repository:
+            await self.bring(owner, repository)
+        if revision and cwd:
+            if self.store.revision(owner) != revision or not self.store.resumable(owner):
+                raise ValueError("Workspace assignment changed during import")
+            self.store.project(owner, cwd)
+        return reply
 
     async def action(self, caller, req):
         if caller:
@@ -282,8 +321,7 @@ class Manager:
             if expected is None and caller and req["op"] == "enter" and caller not in self.networks:
                 waiting = await self.admission.admit(caller, reader)
             if expected and req.get("action") == "open":
-                async with self.assignments.setdefault(caller, asyncio.Lock()):
-                    reply = await catalog.bring(RUN / caller / "home", req["name"])
+                reply = await self.bring(caller, req["name"])
             elif expected is not None:
                 async with self.lock:
                     reply = await self.share(caller, req)
@@ -307,6 +345,8 @@ class Manager:
             reply = {"error":"Invalid or expired request"}
         except UnassignedWorkspace as exc:
             reply = {"error": str(exc), "reason": "unassigned"}
+        except TransferredWorkspace as exc:
+            reply = {"error": str(exc), "reason": "transferred"}
         except Exception as exc:
             if not isinstance(exc, (PermissionError, ValueError)):
                 traceback.print_exc()

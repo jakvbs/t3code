@@ -2286,6 +2286,10 @@ export const refreshGitStatus = (
 function diffFailureMessage(cause: CheckpointServiceError, fallback: string) {
   switch (cause._tag) {
     case "WorkspaceUnavailable":
+      if (cause.reason === "transferred")
+        return "This workspace was transferred to a successor. Open the successor to inspect its changes.";
+      if (cause.reason === "unassigned")
+        return "This thread has no private workspace for the selected diff.";
       return "The private workspace is unavailable. Try again when it can be mounted.";
     case "CheckpointRefUnavailableError":
       return cause.checkpoint === "from"
@@ -3575,15 +3579,24 @@ const layerWsRpc = (
               (latest.status === "preparing" ||
                 latest.status === "queued" ||
                 latest.status === "starting"));
+          const prepare = prepareWorkspace(
+            threadId,
+            thread.lineage.parentThreadId,
+            thread.workspacePredecessor,
+            undefined,
+            cwd,
+          );
           const workspace = yield* newSession
-            ? prepareWorkspace(
-                threadId,
-                thread.lineage.parentThreadId,
-                thread.workspacePredecessor,
-                undefined,
-                cwd,
-              )
-            : restoreWorkspace(threadId);
+            ? prepare
+            : restoreWorkspace(threadId).pipe(
+                Effect.catchIf(
+                  (error) =>
+                    error.reason === "unassigned" &&
+                    latest?.ordinal === 1 &&
+                    latest.status === "failed",
+                  () => prepare,
+                ),
+              );
           return workspace ? { sessionHome: workspace.home, workspaceRoot: cwd } : null;
         });
         const setSessionPaused = Effect.fn("ws.setSessionPaused")(

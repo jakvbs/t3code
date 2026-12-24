@@ -132,7 +132,8 @@ class Workspaces(unittest.TestCase):
             request = dict(op="restore", owner=owner)
             with self.assertRaises(PermissionError):
                 await control(parent, request)
-            for key, message in ((retired, "transferred"), ("e" * 32, "Unknown"), ("?", "Invalid")):
+            for key, message, reason in ((retired, "transferred", "transferred"),
+                                         ("e" * 32, "Unknown", "unassigned"), ("?", "Invalid", None)):
                 with self.assertRaisesRegex(ValueError, message):
                     await control(None, dict(request, owner=key))
                 # Only a conversation predating this registry can use its image history.
@@ -146,7 +147,7 @@ class Workspaces(unittest.TestCase):
                         await self.service().handle(*await asyncio.open_connection(sock=server))
                     reply = json.loads(await reader.readline())
                     self.assertIn(message, reply["error"])
-                    self.assertEqual(reply.get("reason"), "unassigned" if key == "e" * 32 else None)
+                    self.assertEqual(reply.get("reason"), reason)
                 finally:
                     writer.close()
                     await writer.wait_closed()
@@ -278,6 +279,82 @@ class Workspaces(unittest.TestCase):
                         self.assertIsNone(self.store.get(owner))
                         self.assertFalse((self.root / "run" / owner).exists())
                         self.assertEqual(len(list((self.root / "work").iterdir())), 2)
+
+        asyncio.run(exercise())
+
+    def test_an_import_only_blocks_readers_that_need_its_result(self):
+        parent, child, sibling = (c * 32 for c in "abc")
+        row = self.prepare(parent)
+
+        async def exercise():
+            service = self.service()
+            control = service.control
+            started, release = asyncio.Event(), asyncio.Event()
+
+            async def bring(home, name):
+                if name == "slow":
+                    started.set()
+                    await release.wait()
+                return {"name": name}
+
+            async def quick():
+                async with asyncio.timeout(1):
+                    self.assertEqual(await control(None, dict(op="restore", owner=parent)), row)
+                    self.assertEqual(await control(parent, dict(op="enter", repository="fast")), row)
+
+            with (patch.object(manager.catalog, "bring", bring),
+                  patch.object(service, "enter", side_effect=lambda owner, volume: volume)):
+                new = asyncio.create_task(control(None, dict(op="prepare", owner=child, parent=parent,
+                                                            cwd=str(manager.HOME / ".repos/slow"))))
+                try:
+                    await asyncio.wait_for(started.wait(), 3)
+                    self.assertIsNone(self.store.get(child))
+                    await quick()
+                    async with asyncio.timeout(3):
+                        await control(None, dict(op="prepare", owner=sibling, parent=parent))
+                finally:
+                    release.set()
+                    await new
+
+                started.clear()
+                release.clear()
+                pending = asyncio.create_task(service.bring(parent, "slow"))
+                try:
+                    await asyncio.wait_for(started.wait(), 1)
+                    await quick()
+                    waiting = asyncio.Event()
+                    wait = asyncio.wait
+
+                    async def blocked(tasks):
+                        waiting.set()
+                        return await wait(tasks)
+
+                    with patch.object(asyncio, "wait", blocked):
+                        snapshot = asyncio.create_task(control(None, dict(op="prepare", owner="e" * 32,
+                                                                          parent=parent)))
+                        await asyncio.wait_for(waiting.wait(), 1)
+                    await quick()
+                    self.assertFalse(snapshot.done())
+                finally:
+                    release.set()
+                    await pending
+                await snapshot
+                self.assertFalse(service.imports)
+
+                started.clear()
+                release.clear()
+                late = "f" * 32
+                stale = asyncio.create_task(control(None, dict(op="prepare", owner=late, parent=parent,
+                                                              cwd=str(manager.HOME / ".repos/slow"))))
+                try:
+                    await asyncio.wait_for(started.wait(), 3)
+                    async with asyncio.timeout(1):
+                        await control(None, dict(op="prepare", owner=parent, revision="d" * 32))
+                finally:
+                    release.set()
+                with self.assertRaisesRegex(ValueError, "assignment changed"):
+                    await stale
+                self.assertIsNone(self.store.get(late))
 
         asyncio.run(exercise())
 

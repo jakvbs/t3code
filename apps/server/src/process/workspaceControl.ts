@@ -2,7 +2,7 @@ import * as NodeNet from "node:net";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
-const unavailableReason = Schema.optionalKey(Schema.Literal("unassigned"));
+const unavailableReason = Schema.optionalKey(Schema.Literals(["unassigned", "transferred"]));
 export class WorkspaceUnavailable extends Schema.TaggedError<WorkspaceUnavailable>()(
   "WorkspaceUnavailable",
   { message: Schema.String, cause: Schema.optional(Schema.Unknown), reason: unavailableReason },

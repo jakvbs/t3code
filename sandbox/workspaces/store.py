@@ -46,6 +46,10 @@ class UnassignedWorkspace(ValueError):
     """No volume has ever been assigned to this owner in this registry."""
 
 
+class TransferredWorkspace(ValueError):
+    """The volume belongs exclusively to a successor now."""
+
+
 class Source(NamedTuple):
     owner: str
     id: str
@@ -321,7 +325,7 @@ class Store:
     def resumable(self, owner):
         current = self.get(owner)
         if not current and self.db.execute("SELECT 1 FROM retired WHERE owner=?", (owner,)).fetchone():
-            raise ValueError("Workspace transferred to a successor")
+            raise TransferredWorkspace("Workspace transferred to a successor")
         return current
 
     def restore(self, owner):
