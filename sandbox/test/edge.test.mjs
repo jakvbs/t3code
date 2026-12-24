@@ -13,7 +13,19 @@ const output = (reply) => Buffer.from(reply.out, "base64").toString().trim();
 
 async function app(t, name, host, port = 0) {
   const server = NodeHttp.createServer((req, res) => {
-    if (req.url === "/invalid") {
+    const local = "127.0.0.1:" + server.address().port;
+    if (req.headers.host !== local) return res.writeHead(403).end();
+    if (req.method === "POST" && req.headers.origin !== "http://" + local)
+      return res.writeHead(403).end();
+    if (req.url === "/items/thing" && req.method === "POST") {
+      if (req.headers.referer !== "http://" + local + "/items/thing?q=a%2Fb")
+        return res.writeHead(403).end();
+      res.writeHead(303, { location: "/items/thing#offers" });
+      req.pipe(res);
+    } else if (req.url.startsWith("/redirect?")) {
+      const location = new URLSearchParams(req.url.slice("/redirect?".length)).get("to");
+      res.writeHead(302, { location }).end();
+    } else if (req.url === "/invalid") {
       req.socket.end("HTTP/1.1 000 Invalid\r\nConnection: close\r\n\r\n");
     } else if (req.url === "/events") {
       res.writeHead(200, { "content-type": "text/event-stream" });
@@ -21,11 +33,16 @@ async function app(t, name, host, port = 0) {
     } else if (req.method === "POST") {
       req.pipe(res);
     } else {
-      res.end(name + " " + req.headers.host + req.url);
+      if (req.headers.origin !== undefined) return res.writeHead(403).end();
+      res.end(name + " " + req.url);
     }
   });
   server.on("upgrade", (req, socket) => {
     socket.on("error", () => socket.destroy());
+    const local = "127.0.0.1:" + server.address().port;
+    NodeAssert.equal(req.headers.host, local);
+    NodeAssert.equal(req.headers.origin, "http://" + local);
+    NodeAssert.equal(req.url, "/hmr?v=3");
     const accept = NodeCrypto.createHash("sha1")
       .update(req.headers["sec-websocket-key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
       .digest("base64");
@@ -104,7 +121,11 @@ async function request(url, path, method = "GET", headers = {}, body) {
   if (path === "/events") return res;
   const chunks = [];
   for await (const chunk of res) chunks.push(chunk);
-  return [res.statusCode, Buffer.concat(chunks).toString()];
+  return {
+    status: res.statusCode,
+    body: Buffer.concat(chunks).toString(),
+    location: res.headers.location,
+  };
 }
 
 const websocket = {
@@ -136,20 +157,19 @@ NodeTest.test(
     NodeAssert.equal(output(await edge.handle(a, "list")), port + "\t" + one.href);
     NodeAssert.equal(output(await edge.handle({ ...b, owner: a.owner }, "list")), "");
     NodeAssert.notEqual((await edge.handle({ ...a, owner: b.owner }, "close", port)).code, 0);
-    NodeAssert.equal((await request(one, "/invalid"))[0], 502);
-    NodeAssert.deepEqual(await request(one, "/app.js?v=3"), [200, "a " + one.host + "/app.js?v=3"]);
-    NodeAssert.deepEqual(await request(two, "/"), [200, "b " + two.host + "/"]);
-    NodeAssert.deepEqual(await request(one, "/save", "POST", { origin: one.origin }, "test body"), [
-      200,
-      "test body",
-    ]);
+    NodeAssert.equal((await request(one, "/invalid")).status, 502);
+    NodeAssert.equal((await request(one, "/app.js?v=3")).body, "a /app.js?v=3");
+    NodeAssert.equal((await request(two, "/")).body, "b /");
+    const saved = await request(one, "/save", "POST", { origin: one.origin }, "test body");
+    NodeAssert.equal(saved.status, 200);
+    NodeAssert.equal(saved.body, "test body");
 
     const sse = await request(two, "/events");
     NodeAssert.equal((await NodeEvents.once(sse, "data"))[0].toString(), "data: live\n\n");
     const req = NodeHttp.request({
       host: "127.0.0.1",
       port: one.port,
-      path: "/hmr",
+      path: "/hmr?v=3",
       headers: { ...websocket, host: one.host, origin: one.origin },
     });
     req.end();
@@ -164,7 +184,7 @@ NodeTest.test(
     NodeAssert.equal(sse.destroyed, false);
     const next = new URL(output(await edge.handle(a, "open", port)));
     NodeAssert.notEqual(next.hostname, one.hostname);
-    NodeAssert.equal((await request(next, "/", "GET", { host: one.host }))[0], 403);
+    NodeAssert.equal((await request(next, "/", "GET", { host: one.host })).status, 403);
     edge.watches.get(a.owner).kill();
     NodeAssert.equal(output(await edge.handle(a, "list")), "");
     const disconnected = new Promise((resolve) => sse.once("close", resolve));
@@ -173,6 +193,48 @@ NodeTest.test(
     NodeAssert.equal(output(await edge.handle(b, "list")), "");
   },
 );
+
+NodeTest.test("strict loopback forms and redirects stay in the preview", async (t) => {
+  const target = await app(t, "a", "127.0.0.1");
+  const edge = fixture(t, new Map([[a.owner, target]]));
+  const url = new URL(output(await edge.handle(a, "open", target.port)));
+  const page = await request(url, "/items/thing", "GET", { "sec-fetch-site": "none" });
+  NodeAssert.equal(page.status, 200);
+  const form = await request(
+    url,
+    "/items/thing",
+    "POST",
+    {
+      origin: url.origin,
+      referer: url.origin + "/items/thing?q=a%2Fb",
+      "sec-fetch-site": "same-origin",
+      "content-type": "application/x-www-form-urlencoded",
+    },
+    "listings=price%3Aasc",
+  );
+  NodeAssert.deepEqual(form, {
+    status: 303,
+    body: "listings=price%3Aasc",
+    location: "/items/thing#offers",
+  });
+
+  const local = "http://127.0.0.1:" + target.port;
+  const path = "/items/a%2Fb?q=price%3Aasc#offers";
+  async function redirect(location) {
+    const reply = await request(url, "/redirect?to=" + encodeURIComponent(location));
+    NodeAssert.equal(reply.status, 302);
+    return reply.location;
+  }
+  NodeAssert.equal(await redirect(local + path), url.origin + path);
+  for (const other of [
+    "https://example.org" + path,
+    local + "@example.org/",
+    "http://127.0.0.1:1234/",
+    "https://127.0.0.1:" + target.port + path,
+  ]) {
+    NodeAssert.equal(await redirect(other), other);
+  }
+});
 
 NodeTest.test(
   "wrong Host, cross-origin writes and WebSockets never start a guest connection",
@@ -184,13 +246,18 @@ NodeTest.test(
     const url = new URL(output(await edge.handle(a, "open", 5173)));
     for (const [method, headers] of [
       ["GET", { host: "localhost:" + url.port }],
+      ["GET", { host: "127.0.0.1:5173" }],
+      ["GET", { origin: "http://127.0.0.1:5173" }],
+      ["GET", { "sec-fetch-site": "cross-site" }],
       ["POST", {}],
+      ["POST", { origin: "http://127.0.0.1:5173" }],
       ["POST", { origin: "http://other.localhost:" + url.port }],
       ["POST", { origin: url.origin, "sec-fetch-site": "cross-site" }],
       ["GET", websocket],
       ["GET", { ...websocket, origin: "null" }],
+      ["GET", { ...websocket, origin: url.origin, "sec-fetch-site": "same-site" }],
     ])
-      NodeAssert.equal((await request(url, "/", method, headers))[0], 403);
+      NodeAssert.equal((await request(url, "/", method, headers)).status, 403);
     const duplicate = NodeNet.connect(Number(url.port), "127.0.0.1");
     duplicate.end("GET / HTTP/1.1\r\nHost: " + url.host + "\r\nHost: localhost\r\n\r\n");
     const [denied] = await NodeEvents.once(duplicate, "data");

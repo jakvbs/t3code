@@ -121,9 +121,11 @@ class Edge(unittest.IsolatedAsyncioTestCase):
             watch.stdin.write(b"watch\n")
             pin = await watch.stdout.readline()
             self.assertRegex(pin, rb"^\d+:\d+:\d+\n$")
-            self.assertTrue(received.pop().startswith(b"HEAD / HTTP/1.1\r\n"))
+            probe = received.pop().splitlines()
+            self.assertEqual(probe[0], b"HEAD / HTTP/1.1")
+            self.assertIn(f"Host: 127.0.0.1:{port}".encode(), probe)
 
-            request = b"GET /asset HTTP/1.1\r\nHost: app.localhost:40000\r\n\r\n"
+            request = f"GET /asset HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n".encode()
             child = await self.start(OWNER, str(port))
             child.stdin.write(pin + request)
             self.assertTrue((await child.stdout.read()).endswith(b"\r\n\r\nok"))

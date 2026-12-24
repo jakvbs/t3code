@@ -56,7 +56,7 @@ def listener(pid, port):
 
 
 def probe(sock, port):
-    sock.sendall(f"HEAD / HTTP/1.1\r\nHost: localhost:{port}\r\nConnection: close\r\n\r\n".encode())
+    sock.sendall(f"HEAD / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n".encode())
     with sock.makefile("rb") as stream:
         if not re.fullmatch(rb"HTTP/1\.[01] [1-5][0-9]{2}(?: .*)?\r\n", stream.readline(4096)):
             raise ValueError()

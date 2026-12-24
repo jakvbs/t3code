@@ -9,11 +9,14 @@ const unavailable = () => failure("No running HTTP app on that port in this sess
 
 function allowed(req, route, upgrade) {
   const h = req.headers;
+  const read = !upgrade && (req.method === "GET" || req.method === "HEAD");
+  const site = h["sec-fetch-site"];
   if (
     req.headersDistinct.host?.length !== 1 ||
     h.host !== route.host ||
     !/^\/(?!\/)[!-~]*$/.test(req.url) ||
-    (h.origin !== undefined && h.origin !== route.origin)
+    (h.origin !== undefined && h.origin !== route.origin) ||
+    (site !== undefined && site !== "same-origin" && !(read && site === "none"))
   )
     return false;
   if (
@@ -24,10 +27,9 @@ function allowed(req, route, upgrade) {
       !/^[a-zA-Z0-9+/]{22}==$/.test(h["sec-websocket-key"]))
   )
     return false;
-  if (!upgrade && (req.method === "GET" || req.method === "HEAD")) return true;
+  if (read) return true;
   return (
     h.origin === route.origin &&
-    (h["sec-fetch-site"] === undefined || h["sec-fetch-site"] === "same-origin") &&
     ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"].includes(req.method)
   );
 }
@@ -53,6 +55,13 @@ function headersFor(headers) {
   return Object.fromEntries(
     Object.entries(headers).filter(([key]) => !skip.has(key) && !key.startsWith("x-forwarded-")),
   );
+}
+
+// Match the entire authority and keep the original path, query and fragment bytes.
+function replaceOrigin(value, from, to) {
+  if (!value.startsWith(from)) return value;
+  const suffix = value.slice(from.length);
+  return suffix === "" || /^[/?#]/.test(suffix) ? to + suffix : value;
 }
 
 function stop(child) {
@@ -100,7 +109,10 @@ function proxy(route, spawn, req, res, head) {
   pipe.on("error", fail);
   child.stdin.write(route.pin + "\n");
   const headers = headersFor(req.headers);
-  headers.host = route.host;
+  headers.host = "127.0.0.1:" + route.port;
+  const localOrigin = "http://" + headers.host;
+  if (headers.origin !== undefined) headers.origin = localOrigin;
+  if (headers.referer) headers.referer = replaceOrigin(headers.referer, route.origin, localOrigin);
   headers.connection = upgrade ? "Upgrade" : "close";
   if (upgrade) headers.upgrade = "websocket";
   const outgoing = NodeHttp.request({
@@ -114,10 +126,12 @@ function proxy(route, spawn, req, res, head) {
     clearTimeout(timer);
     if (upgrade || reply.statusCode < 200 || reply.statusCode > 599) return fail();
     reply.on("error", fail);
-    res.writeHead(reply.statusCode, {
-      ...headersFor(reply.headers),
-      "referrer-policy": "same-origin",
-    });
+    const responseHeaders = headersFor(reply.headers);
+    if (reply.statusCode >= 300 && reply.statusCode < 400 && responseHeaders.location) {
+      responseHeaders.location = replaceOrigin(responseHeaders.location, localOrigin, route.origin);
+    }
+    responseHeaders["referrer-policy"] = "same-origin";
+    res.writeHead(reply.statusCode, responseHeaders);
     reply.pipe(res);
   });
   outgoing.on("upgrade", (reply, upstream, first) => {
