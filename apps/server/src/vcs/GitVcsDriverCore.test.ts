@@ -411,6 +411,21 @@ const makeTmpDir = (
     return yield* fileSystem.realPath(yield* fileSystem.makeTempDirectoryScoped({ prefix }));
   });
 
+const makeGitWrapper = Effect.fn("makeGitWrapper")(function* (bin: string, beforeGit: string) {
+  const env = yield* HostProcess.Environment;
+  // The user's git may itself search PATH for the next git. Keep this wrapper out of that search.
+  NodeFS.writeFileSync(
+    NodePath.join(bin, "git"),
+    `#!/bin/sh\nexport PATH="$T3_TEST_GIT_PATH"\n${beforeGit}\nexec git "$@"\n`,
+    { mode: 0o755 },
+  );
+  return Effect.provideService(HostProcess.Environment, {
+    ...env,
+    T3_TEST_GIT_PATH: env.PATH,
+    PATH: `${bin}${NodePath.delimiter}${env.PATH}`,
+  });
+});
+
 const writeTextFile = (
   cwd: string,
   relativePath: string,
@@ -7948,18 +7963,11 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
           yield* git(cwd, ["update-ref", `refs/remotes/origin/${initialBranch}`, "HEAD"]);
 
           // Records the score the repack's Git runs at; exec keeps it.
-          const env = yield* HostProcess.Environment;
-          const realGit = (env.PATH ?? "")
-            .split(NodePath.delimiter)
-            .map((directory) => NodePath.join(directory, "git"))
-            .find((candidate) => NodeFS.existsSync(candidate));
-          assert.isDefined(realGit);
           const bin = yield* makeTmpDir("git-oom-score-");
           const scoreFile = NodePath.join(bin, "repack-score");
-          NodeFS.writeFileSync(
-            NodePath.join(bin, "git"),
-            `#!/bin/sh\ncase " $* " in *" repack "*) cat /proc/$$/oom_score_adj > '${scoreFile}';; esac\nexec '${realGit}' "$@"\n`,
-            { mode: 0o755 },
+          const shimmedGit = yield* makeGitWrapper(
+            bin,
+            `case " $* " in *" repack "*) cat /proc/$$/oom_score_adj > '${scoreFile}';; esac`,
           );
           const delegate = yield* ChildProcessSpawner.ChildProcessSpawner;
           const repackExits = yield* Queue.unbounded<number>();
@@ -7982,10 +7990,6 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
               });
             }),
           );
-          const shimmedGit = Effect.provideService(HostProcess.Environment, {
-            ...env,
-            PATH: `${bin}${NodePath.delimiter}${env.PATH}`,
-          });
           const driver = yield* makeGitVcsDriverCore().pipe(
             Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
             shimmedGit,
@@ -11729,22 +11733,8 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
         NodeFS.mkdirSync(NodePath.dirname(hook), { recursive: true });
         NodeFS.writeFileSync(hook, `#!/bin/sh\necho pre-push >> '${repo.ran}'\n`, { mode: 0o755 });
         // Git before 2.31 does not know GIT_CONFIG_COUNT: this one is started without it.
-        const env = yield* HostProcess.Environment;
-        const realGit = (env.PATH ?? "")
-          .split(NodePath.delimiter)
-          .map((directory) => NodePath.join(directory, "git"))
-          .find((candidate) => NodeFS.existsSync(candidate));
-        assert.isDefined(realGit);
         const bin = yield* makeTmpDir("git-without-config-env-");
-        NodeFS.writeFileSync(
-          NodePath.join(bin, "git"),
-          `#!/bin/sh\nunset GIT_CONFIG_COUNT\nexec '${realGit}' "$@"\n`,
-          { mode: 0o755 },
-        );
-        const olderGit = Effect.provideService(HostProcess.Environment, {
-          ...env,
-          PATH: `${bin}${NodePath.delimiter}${env.PATH}`,
-        });
+        const olderGit = yield* makeGitWrapper(bin, "unset GIT_CONFIG_COUNT");
 
         const pushed = yield* repo.driver
           .pushCurrentBranch(repo.cwd, null)
@@ -11803,22 +11793,8 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
           `#!/bin/sh\necho 'error: script "test" exited with code 1' >&2\nexit 1\n`,
           { mode: 0o755 },
         );
-        const env = yield* HostProcess.Environment;
-        const realGit = (env.PATH ?? "")
-          .split(NodePath.delimiter)
-          .map((directory) => NodePath.join(directory, "git"))
-          .find((candidate) => NodeFS.existsSync(candidate));
-        assert.isDefined(realGit);
         const bin = yield* makeTmpDir("git-wrapper-");
-        NodeFS.writeFileSync(
-          NodePath.join(bin, "git"),
-          `#!/bin/sh\n'${realGit}' --version >/dev/null\nexec '${realGit}' "$@"\n`,
-          { mode: 0o755 },
-        );
-        const wrappedGit = Effect.provideService(HostProcess.Environment, {
-          ...env,
-          PATH: `${bin}${NodePath.delimiter}${env.PATH}`,
-        });
+        const wrappedGit = yield* makeGitWrapper(bin, "git --version >/dev/null");
 
         const error = yield* repo.driver
           .pushCurrentBranch(repo.cwd, null)
