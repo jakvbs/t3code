@@ -1,13 +1,15 @@
 """Persistent workspaces. Only IDs from our database are used to form storage paths."""
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import json
 import os
 from pathlib import Path
 import re
 import secrets
+import shutil
 import sqlite3
 import stat
 import subprocess as sp
+import sys
 import time
 
 ROOT = Path("/var/lib/t3-workspaces")
@@ -19,6 +21,7 @@ SCOPE = re.compile(r"app-t3code-agents-[a-f0-9]{12}\.slice/"
                    r"t3code-([a-zA-Z0-9_-]+)-owner([a-f0-9]{32})-[a-f0-9]{8}\.scope")
 USER = ["setpriv", "--no-new-privs", "--reuid=1000", "--regid=1000", "--clear-groups"]
 
+LOGINS = (Path(".claude/.credentials.json"), Path(".codex/auth.json"))
 PRIVATE_PATHS = {Path(name) for name in (
     ".codex", ".claude", ".claude.json", ".gemini", ".ssh", ".gnupg", ".test-claude", ".test-codex",
     ".pi", ".bb/pi-bridge-sessions", ".t3/dev/providers", ".t3/userdata/providers",
@@ -101,33 +104,53 @@ def template_name(value):
     return value
 
 
-def history_layer(image):
-    history = ROOT / "history"
-    home = history / template_name(image) / "home"
-    for path in (history, home.parent, home):
-        try:
-            info = path.lstat()
-        except FileNotFoundError:
-            return home, None
-        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o022:
-            raise PermissionError("Unsafe workspace history layer")
-    return home, f"{info.st_ino}:{info.st_ctime_ns}"
+def seed_logins(home, upper):
+    # Reuse the descriptor-relative, no-follow checks used for transcript imports.
+    sys.path.insert(0, str(Path(__file__).parent))
+    from history import directory, regular
+
+    with ExitStack() as stack:
+        sources = {}
+        for path in LOGINS:
+            try:
+                profile = stack.enter_context(directory(home, path.parent))
+                sources[path] = stack.enter_context(regular(profile, path.name))
+            except FileNotFoundError:
+                continue
+        for path, source in sources.items():
+            with directory(upper, path.parent, create=True) as target:
+                fd = os.open(path.name, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=target)
+                with os.fdopen(fd, "wb") as login:
+                    shutil.copyfileobj(source, login)
 
 
 class Store:
     def __init__(self):
         self.image = template_name((ROOT / "current").read_text().strip())
         self.trial = self.image == "check"
+        self.lower = ROOT / "images" / self.image / "home"
+        for path in LOGINS:
+            if (self.lower / path.parent).is_symlink() or os.path.lexists(self.lower / path):
+                raise ValueError("Rebuild the workspace image without provider logins")
         self.db = sqlite3.connect(ROOT / "workspaces.db")
         self.db.row_factory = sqlite3.Row
         self.db.executescript("""
         CREATE TABLE IF NOT EXISTS workspaces(
             id TEXT PRIMARY KEY, image TEXT NOT NULL, owner TEXT UNIQUE NOT NULL,
             parent TEXT, created INTEGER NOT NULL);
-        CREATE TABLE IF NOT EXISTS history_layers(workspace TEXT PRIMARY KEY, version TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS retired(owner TEXT PRIMARY KEY, successor TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS revisions(owner TEXT PRIMARY KEY, revision TEXT NOT NULL);
         """)
+
+        stale = self.db.execute("SELECT image FROM workspaces WHERE image != ? LIMIT 1",
+                                (self.image,)).fetchone()
+        if stale:
+            self.db.close()
+            self.require_current(stale)
+
+    def require_current(self, row):
+        if row["image"] != self.image:
+            raise ValueError("Workspace does not match the current image. Start with a fresh registry.")
 
     def revision(self, owner):
         row = self.db.execute("SELECT revision FROM revisions WHERE owner=?", (owner,)).fetchone()
@@ -152,8 +175,10 @@ class Store:
         temporary.replace(path / "context.json")
 
     def get(self, owner):
-        return self.db.execute("SELECT * FROM workspaces WHERE owner=?",
-                               (identifier(owner),)).fetchone()
+        row = self.db.execute("SELECT * FROM workspaces WHERE owner=?", (identifier(owner),)).fetchone()
+        if row:
+            self.require_current(row)
+        return row
 
     def prepare(self, owner, parent=None, predecessor=None):
         current = self.get(owner)
@@ -165,6 +190,7 @@ class Store:
             return self.mount(current)
         if self.db.execute("SELECT 1 FROM retired WHERE owner=?", (owner,)).fetchone():
             raise ValueError("Workspace transferred to a successor")
+        inherited = self.get(parent) if parent else None
         if predecessor:
             old = self.get(predecessor)
             if (not parent or not old or old["parent"] != identifier(parent)
@@ -178,9 +204,6 @@ class Store:
                 self.db.execute("INSERT INTO retired VALUES(?,?)", (predecessor, owner))
                 self.db.execute("UPDATE workspaces SET owner=? WHERE id=?", (owner, old["id"]))
             return self.mount(self.get(owner))
-        inherited = self.get(parent) if parent else None
-        image = inherited["image"] if inherited else self.image
-        _, version = history_layer(image)
         key = secrets.token_hex(16)
         base = ROOT / "work" / key
         base.mkdir(mode=0o711)
@@ -190,30 +213,22 @@ class Store:
         (base / "home").mkdir(mode=0o700)
         if inherited:
             clone(parent, ROOT / "work" / identifier(inherited["id"]) / "upper", base / "upper")
+        if not self.trial:
+            try:
+                run(*USER, sys.executable, "-I", "-B", __file__, HOME, base / "upper", stderr=sp.PIPE)
+            except sp.CalledProcessError:
+                raise ValueError("Cannot initialize private provider logins from the Linux home") from None
         with self.db:
             self.db.execute("INSERT INTO workspaces VALUES(?,?,?,?,?)",
-                            (key, image, owner, parent, int(time.time())))
-            if version is not None:
-                self.db.execute("INSERT INTO history_layers VALUES(?, ?)", (key, version))
+                            (key, self.image, owner, parent, int(time.time())))
         return self.mount(self.get(owner))
 
     def mount(self, row):
-        if (row["image"] == "check") != self.trial:
-            raise PermissionError("Template profile mismatch")
+        self.require_current(row)
         base = ROOT / "work" / identifier(row["id"])
         if not os.path.ismount(base / "home"):
-            image = template_name(row["image"])
-            lower = ROOT / "images" / image / "home"
-            # The lower stack belongs to the volume, including after an owner transfer.
-            pinned = self.db.execute("SELECT version FROM history_layers WHERE workspace=?",
-                                     (row["id"],)).fetchone()
-            if pinned:
-                history, version = history_layer(image)
-                if version != pinned[0]:
-                    raise ValueError("Missing or changed workspace history layer")
-                lower = f"{history}:{lower}"
             run("mount", "-t", "overlay", "overlay", "-o",
-                f"lowerdir={lower},upperdir={base}/upper,workdir={base}/overlay,"
+                f"lowerdir={self.lower},upperdir={base}/upper,workdir={base}/overlay,"
                 "userxattr,nodev,nosuid", base / "home")
         # Server file watchers may resolve the alias to this volume. Give
         # operations on that path a trusted way back to its sole owner.
@@ -236,3 +251,7 @@ class Store:
                 raise ValueError("Stale workspace alias")
         private(ROOT / "output" / row["owner"])
         return dict(row)
+
+
+if __name__ == "__main__":
+    seed_logins(Path(sys.argv[1]), Path(sys.argv[2]))

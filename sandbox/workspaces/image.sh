@@ -12,9 +12,9 @@ dest=$stage/home
 [[ $(stat -c '%u:%a:%F' "$dest") == '1000:700:directory' ]]
 shopt -s nullglob
 # Only the workstation's primary checkouts need preinstalled dependencies.
-# Other projects arrive on demand. Old overlays retain their original image.
+# Other projects arrive on demand.
 projects=(.repos/{dotfiles,legible,t3code} skinbase-monorepo)
-accounts=(.codex .claude .claude.json .gemini .t3-fork/userdata/providers)
+accounts=(.claude.json .gemini .t3-fork/userdata/providers)
 tools=(.bashrc .profile .zshenv .agents .legible .gitconfig .config/{git,opencode,zsh,starship.toml}
        .local/bin .bun .cargo .rustup .local/{share,state}/{pnpm,opencode}
        .cache/{ms-playwright,pnpm,opencode} .local/share/legible/session-search)
@@ -33,16 +33,31 @@ copy() {
     fi
   fi
 }
+copy_accounts() {
+  local login profile
+  for login in .codex/auth.json .claude/.credentials.json; do
+    profile=${login%/*}
+    [[ ! -L $profile && ! -L $dest/$profile ]]
+    if [[ -d $profile ]]; then
+      rsync -a --delete --delete-excluded --exclude="/${login##*/}" -- "$profile/" "$dest/$profile/"
+    else
+      # An absent source profile cannot trigger rsync's deletion of a staged login.
+      rm -f -- "$dest/$login"
+    fi
+  done
+  copy "${accounts[@]}"
+}
 action=${1:?create, projects, accounts or summaries}
 case "$action" in
   create)
     [[ -z $(ls -A "$dest") ]]
-    copy "${projects[@]}" "${tools[@]}" "${accounts[@]}"
+    copy "${projects[@]}" "${tools[@]}"
+    copy_accounts
     mkdir -p "$dest"/{.repos,.t3-fork/userdata,.local/share/legible}
     ln -s /run/t3-attachments "$dest/.t3-fork/userdata/attachments"
     ;;
   projects) copy "${projects[@]}";;
-  accounts) copy "${accounts[@]}";;
+  accounts) copy_accounts;;
   summaries) ;;
   *) exit 2;;
 esac

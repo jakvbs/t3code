@@ -9,6 +9,8 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "workspaces"))
 import store
 
+LOGINS = (".claude/.credentials.json", ".codex/auth.json")
+
 
 def write(home, name):
     path = home / name
@@ -25,7 +27,8 @@ class Workspaces(unittest.TestCase):
         for name in ("work", "output", "run", "images/initial/home"):
             (self.root / name).mkdir(parents=True)
         (self.root / "current").write_text("initial")
-        self.history = self.root / "history/initial/home"
+        self.home = self.root / "linux"
+        self.home.mkdir()
         self.mounts = []
         run = store.run
 
@@ -33,11 +36,18 @@ class Workspaces(unittest.TestCase):
             if program == "mount":
                 self.mounts.append(args[args.index("-o") + 1].split(",")[0])
                 return
+            if program != "cp":
+                # Run as the test user without changing UID or groups.
+                argv = [program, *args]
+                self.assertEqual(argv[:len(store.USER)], store.USER)
+                self.assertEqual(argv[-2], self.home)
+                return run(*argv[len(store.USER):], **kwargs)
             # tmpfs and some CI filesystems cannot reflink.
             args = ["--reflink=auto" if arg == "--reflink=always" else arg for arg in args]
             return run(program, *args, **kwargs)
 
-        patches = (patch.multiple(store, ROOT=self.root, RUN=self.root / "run",
+        patches = (patch.dict(os.environ, HOME=str(self.home)),
+                   patch.multiple(store, HOME=self.home, ROOT=self.root, RUN=self.root / "run",
                                   SCOPES=self.root / "scopes", run=command),
                    patch.object(store.os, "chown"))
         for setting in patches:
@@ -53,7 +63,7 @@ class Workspaces(unittest.TestCase):
     def test_child_gets_only_the_non_private_delta(self):
         parent = self.store.prepare("a" * 32)
         source = self.root / "work" / parent["id"] / "upper"
-        private = [".codex/session", ".gemini/log", ".pi/agent/sessions/run.jsonl",
+        private = [*LOGINS, ".claude/session", ".codex/session", ".gemini/log", ".pi/agent/sessions/run.jsonl",
                    ".bb/pi-bridge-sessions/run.jsonl", ".t3/dev/providers/log",
                    ".t3/userdata/providers/log", ".t3-fork/userdata/account",
                    ".local/share/legible/session-search/index.db",
@@ -93,58 +103,130 @@ class Workspaces(unittest.TestCase):
             self.assertEqual((outside / "providers/log").read_text(), "providers/log")
         self.assertEqual((target / ".t3/userdata/keep").read_text(), ".t3/userdata/keep")
 
-    def test_new_volumes_keep_their_layer_across_restart_and_transfer(self):
+    def upper(self, row):
+        return self.root / "work" / row["id"] / "upper"
+
+    def test_new_volumes_get_private_current_linux_logins(self):
+        for name in (*LOGINS, ".codex/config.toml", ".claude/projects/session"):
+            write(self.home, name).chmod(0o644)
+        parent = self.store.prepare("a" * 32)
+        for name in LOGINS:
+            login = self.upper(parent) / name
+            self.assertEqual(login.read_text(), name)
+            self.assertEqual(login.stat().st_mode & 0o777, 0o600)
+            login.write_text("parent")
+            self.assertEqual((self.home / name).read_text(), name)
+            (self.home / name).write_text("current")
+        child = self.store.prepare("b" * 32, parent["owner"])
+        target = self.upper(child)
+        self.assertEqual({str(p.relative_to(target)) for p in target.rglob("*") if p.is_file()},
+                         set(LOGINS))
+        for name in LOGINS:
+            self.assertEqual((target / name).read_text(), "current")
+            self.assertEqual((target / name).stat().st_mode & 0o777, 0o600)
+            (target / name).write_text("child")
+            self.assertEqual((self.upper(parent) / name).read_text(), "parent")
+            self.assertEqual((self.home / name).read_text(), "current")
+            (self.home / name).unlink()
+        logged_out = self.store.prepare("c" * 32, parent["owner"])
+        for name in LOGINS:
+            self.assertFalse(os.path.lexists(self.upper(logged_out) / name))
+
+    def test_remount_and_transfer_keep_the_same_volume_and_login(self):
         parent, child, successor = "a" * 32, "b" * 32, "c" * 32
-        initial = self.root / "images/initial/home"
-        self.store.prepare(parent)
-        self.history.mkdir(parents=True)
-        (self.root / "current").write_text("new")
-        self.restart()
+        login = write(self.home, LOGINS[0])
         self.store.prepare(parent)
         first = self.store.prepare(child, parent)
+        local = self.upper(first) / LOGINS[0]
+        local.write_text("private")
+        login.unlink()
+        login.symlink_to(self.root / "missing")
         self.restart()
         self.store.prepare(child)
         moved = self.store.prepare(successor, parent, predecessor=child)
         self.assertEqual(moved["id"], first["id"])
-        self.store.prepare("d" * 32)
-        plain = f"lowerdir={initial}"
-        extra = f"lowerdir={self.history}:{initial}"
-        self.assertEqual(self.mounts, [plain, plain, extra, extra, extra,
-                                       f"lowerdir={self.root}/images/new/home"])
+        self.assertEqual(local.read_text(), "private")
+        self.assertFalse((self.root / "run" / child / "home").is_symlink())
+        with self.assertRaisesRegex(ValueError, "transferred"):
+            self.store.prepare(child)
+        self.assertEqual(self.mounts, [f"lowerdir={self.root}/images/initial/home"] * 4)
 
-    def test_missing_or_replaced_history_never_changes_a_volume(self):
-        self.history.mkdir(parents=True)
-        owner = "a" * 32
-        self.store.prepare(owner)
+    def test_trial_never_reads_owner_logins(self):
+        (self.root / "current").write_text("check")
+        (self.root / "images/check/home").mkdir(parents=True)
+        write(self.home, LOGINS[0])
+        (self.home / ".codex").symlink_to(self.root / "missing")
         self.restart()
-        self.history.rename(self.history.with_name("old"))
-        with patch.object(os.path, "ismount", return_value=True):
-            self.store.prepare(owner)
-        with self.assertRaises(ValueError):
-            self.store.prepare(owner)
-        self.history.mkdir()
-        with self.assertRaises(ValueError):
-            self.store.prepare(owner)
-        self.assertEqual(len(self.mounts), 1)
+        parent = self.store.prepare("a" * 32)
+        self.assertFalse((self.upper(parent) / LOGINS[0]).exists())
+        write(self.upper(parent), LOGINS[0])
+        child = self.store.prepare("b" * 32, parent["owner"])
+        self.assertFalse((self.upper(child) / LOGINS[0]).exists())
 
-    def test_unsafe_layer_paths_are_rejected_before_registration(self):
-        self.history.mkdir(parents=True)
+    def test_unsafe_login_paths_fail_before_registration(self):
         owner = "a" * 32
-        for path in (self.root / "history", self.history.parent, self.history):
-            original = path.rename(path.with_name("original"))
-            path.symlink_to(original)
-            with self.subTest(path=path), self.assertRaises(PermissionError):
+        write(self.home, LOGINS[0])
+        outside = write(self.root, "outside/auth.json")
+        profile = self.home / ".codex"
+        login = profile / "auth.json"
+
+        def rejected(kind):
+            with self.subTest(kind=kind), self.assertRaisesRegex(ValueError, "provider logins"):
                 self.store.prepare(owner)
             self.assertIsNone(self.store.get(owner))
-            path.unlink()
-            original.rename(path)
-        with patch.object(os, "geteuid", return_value=os.geteuid() + 1), self.assertRaises(PermissionError):
-            self.store.prepare(owner)
-        self.history.parent.chmod(0o777)
-        with self.assertRaises(PermissionError):
-            self.store.prepare(owner)
-        self.assertIsNone(self.store.get(owner))
+
+        profile.symlink_to(outside.parent)
+        rejected("profile link")
+        profile.unlink()
+        profile.mkdir()
+        login.symlink_to(outside)
+        rejected("file link")
+        login.unlink()
+        os.link(outside, login)
+        rejected("hard link")
+        login.unlink()
+        os.mkfifo(login)
+        rejected("fifo")
+        self.assertFalse(any((self.root / "work").rglob(".credentials.json")))
         self.assertEqual(self.mounts, [])
+        self.assertEqual(outside.read_text(), "outside/auth.json")
+
+    def test_stale_image_login_cannot_reappear_after_logout(self):
+        lower = self.root / "images/initial/home"
+        for name in LOGINS:
+            stale = write(lower, name)
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "image"):
+                self.restart()
+            stale.unlink()
+
+    def test_startup_rejects_mixed_registry_without_migrating_it(self):
+        self.store.prepare("a" * 32)
+        child = self.store.prepare("b" * 32, "a" * 32)
+        with self.store.db:
+            self.store.db.execute("UPDATE workspaces SET image='old' WHERE id=?", (child["id"],))
+        with self.assertRaisesRegex(ValueError, "current image"):
+            self.restart()
+        self.assertTrue(self.upper(child).is_dir())
+        self.assertEqual(len(self.mounts), 2)
+
+    def test_stale_rows_cannot_mount_clone_or_transfer(self):
+        parent, child, successor = "a" * 32, "b" * 32, "c" * 32
+        self.store.prepare(parent)
+        row = self.store.prepare(child, parent)
+        self.store.db.execute("UPDATE workspaces SET image='old' WHERE owner=?", (child,))
+        with patch.object(os.path, "ismount", return_value=True):
+            with self.assertRaisesRegex(ValueError, "current image"):
+                self.store.mount(dict(row, image="old"))
+        with self.assertRaisesRegex(ValueError, "current image"):
+            self.store.prepare(child)
+        with self.assertRaisesRegex(ValueError, "current image"):
+            self.store.prepare(successor, child)
+        with self.assertRaisesRegex(ValueError, "current image"):
+            self.store.prepare(successor, parent, predecessor=child)
+        self.assertTrue((self.root / "run" / child / "home").is_symlink())
+        self.assertIsNone(self.store.get(successor))
+        self.assertEqual(len(list((self.root / "work").iterdir())), 2)
+        self.assertEqual(len(self.mounts), 2)
 
     def test_invalid_stored_image_cannot_select_a_lower_directory(self):
         owner = "a" * 32
