@@ -1,5 +1,6 @@
 import * as NodeAssert from "node:assert/strict";
 import * as NodeEvents from "node:events";
+import * as NodeOS from "node:os";
 import * as NodeStream from "node:stream";
 import * as NodeTest from "node:test";
 import { createBridge, inspectMachine } from "../connection.mjs";
@@ -51,8 +52,9 @@ function setup(t) {
       return relay;
     },
     sample: host.sample,
-    startCommand() {
+    startCommand(args) {
       const child = processWithPipes();
+      child.args = args;
       host.jobs.push(child);
       return { child, stop: child.kill };
     },
@@ -79,6 +81,103 @@ const command = {
   args: ["test"],
   input: "",
 };
+
+const browse = {
+  type: "request",
+  op: "browse",
+  id: "2",
+  threadId: "thread",
+  args: ["snapshot", "--tab", "work-mail"],
+};
+
+NodeTest.test(
+  "Agent Edge needs an authenticated session and never grants host execution",
+  async (t) => {
+    const bridge = setup(t);
+    const { host, access } = bridge;
+    await bridge.refresh();
+    const { receive, sent } = host.relays[0];
+    receive(browse);
+    NodeAssert.equal(sent.at(-1).code, 126);
+    receive({ type: "ready" });
+    for (const threadId of [undefined, null, "", " ", 7]) {
+      receive({ ...browse, threadId });
+      NodeAssert.equal(sent.at(-1).code, 126);
+    }
+    receive({ ...browse, input: "c3RkaW4=" });
+    NodeAssert.equal(sent.at(-1).code, 2);
+    receive({ ...browse, args: ["tools"] });
+    NodeAssert.match(Buffer.from(sent.at(-1).out, "base64").toString(), /snapshot/);
+    NodeAssert.equal(host.jobs.length, 0);
+
+    await grant(bridge, "parent");
+    receive({ ...command, threadId: "parent", op: "other" });
+    NodeAssert.equal(sent.at(-1).code, 126);
+    receive({ ...browse, threadId: "parent", args: ["install"] });
+    NodeAssert.equal(sent.at(-1).code, 2);
+    receive(browse);
+    const [job] = host.jobs;
+    NodeAssert.deepEqual(job.args, [
+      NodeOS.homedir() + "/.local/bin/browse",
+      "snapshot",
+      "--json",
+      '{"tab":"work-mail"}',
+    ]);
+    NodeAssert.equal(job.stdin.writableEnded, true);
+    NodeAssert.equal(job.stdin.readableLength, 0);
+    job.stdout.write("page");
+    job.stderr.write("warning");
+    job.emit("close", 4);
+    NodeAssert.deepEqual(sent.slice(-3), [
+      { type: "reply", id: browse.id, out: Buffer.from("page").toString("base64"), stderr: false },
+      {
+        type: "reply",
+        id: browse.id,
+        out: Buffer.from("warning").toString("base64"),
+        stderr: true,
+      },
+      { type: "reply", id: browse.id, code: 4 },
+    ]);
+    receive(command);
+    NodeAssert.equal(sent.at(-1).code, 126);
+    NodeAssert.equal(host.jobs.length, 1);
+    NodeAssert.equal((await access("thread")).value.enabled, false);
+    NodeAssert.equal((await access("parent")).value.enabled, true);
+  },
+);
+
+NodeTest.test(
+  "turning off exec leaves Edge running until the session or client ends",
+  async (t) => {
+    const bridge = setup(t);
+    const { host, access } = bridge;
+    await bridge.refresh();
+    const { receive, sent } = host.relays[0];
+    receive({ type: "ready" });
+    await grant(bridge);
+    receive(command);
+    receive(browse);
+    const [exec, edge] = host.jobs;
+    const pending = access("thread", false);
+    receive({ type: "state", id: sent.at(-1).id, accepted: true });
+    NodeAssert.equal((await pending).value.enabled, false);
+    NodeAssert.equal(exec.kill.mock.callCount(), 1);
+    NodeAssert.equal(edge.kill.mock.callCount(), 0);
+    receive({ ...browse, id: "3", threadId: "child" });
+    const child = host.jobs[2];
+    receive({ type: "revoke", threadId: "thread" });
+    NodeAssert.equal(edge.kill.mock.callCount(), 1);
+    NodeAssert.equal(child.kill.mock.callCount(), 0);
+    receive({ type: "cancel", id: "3" });
+    NodeAssert.equal(child.kill.mock.callCount(), 1);
+    receive({ ...browse, id: "4", threadId: "child" });
+    receive({ type: "offline" });
+    NodeAssert.equal(host.jobs[3].kill.mock.callCount(), 1);
+    receive(browse);
+    NodeAssert.equal(sent.at(-1).code, 126);
+    NodeAssert.equal(host.jobs.length, 4);
+  },
+);
 
 NodeTest.test(
   "a failed sample leaves the grant and running command intact until control is lost",
@@ -240,9 +339,11 @@ NodeTest.test(
       NodeAssert.equal((await access("thread")).value.enabled, false);
       await grant(bridge);
       receive(command);
+      receive(browse);
       object[key] = invalid;
       await refresh();
       NodeAssert.equal(relay.kill.mock.callCount(), 1, key);
+      NodeAssert.equal(host.jobs.at(-2).kill.mock.callCount(), 1, key);
       NodeAssert.equal(host.jobs.at(-1).kill.mock.callCount(), 1, key);
       NodeAssert.equal((await access("thread")).code, 503);
       object[key] = original;

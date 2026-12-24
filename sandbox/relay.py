@@ -129,14 +129,17 @@ class Relay(asyncio.Protocol):
             if self.control is None or not match or len(self.pending) >= 64:
                 return
             data = json.loads(await asyncio.wait_for(reader.readline(), 15))
-            if data.get("op") not in ("status", "exec"):
+            if data.get("op") not in ("status", "exec", "browse"):
+                return
+            if data["op"] == "browse" and data.keys() != {"op", "args"}:
                 return
             auth = asyncio.get_running_loop().create_future()
             self.pending[key] = (writer, auth)
             self.control.write(encode({"type": "check", "unit": match[1], "id": key}))
-            session = await asyncio.wait_for(auth, 3)
-            if not session or caller(writer) != group:
+            owner = await asyncio.wait_for(auth, 3)
+            if not isinstance(owner, str) or not owner.strip() or caller(writer) != group:
                 return
+            session = owner
             self.emit({
                 "type": "request", "id": key, "threadId": session, "op": data["op"],
                 "args": data.get("args"), "input": data.get("input"),

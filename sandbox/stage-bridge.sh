@@ -9,7 +9,7 @@ orb info -f json "$id" | jq -e --arg id "$id" --slurpfile p profile.json '
  .record | .id==$id and .name==$p[0].name and .config.isolated==true and .config.isolate_network==true and .config.forward_ssh_agent==false' >/dev/null
 mounts=$(orb config get "machine.$(jq -er .name profile.json).mounts")
 test -z "$mounts"
-files=(bridge.mjs connection.mjs command.mjs grants.mjs profile.json)
+files=(bridge.mjs connection.mjs browse.mjs command.mjs grants.mjs profile.json)
 git diff --exit-code HEAD -- "${files[@]}" >/dev/null
 git ls-files --error-unmatch "${files[@]}" >/dev/null
 base="$HOME/.t3-fork/releases"

@@ -1,6 +1,7 @@
 import * as NodeAssert from "node:assert/strict";
 import * as NodeCrypto from "node:crypto";
 import * as NodeReadline from "node:readline";
+import { browseRequest } from "./browse.mjs";
 import { SessionGrants } from "./grants.mjs";
 
 class ProbeError extends Error {}
@@ -67,11 +68,16 @@ export function createBridge({ inspect, openRelay, sample, startCommand, report 
     if (!call) return;
     calls.delete(id);
     call.stop();
-    reply(id, { code: 126, error: "Host access revoked or client disconnected." });
+    const error =
+      call.op === "browse"
+        ? "Agent Edge call cancelled."
+        : "Host access revoked or client disconnected.";
+    reply(id, { code: 126, error });
   }
-  function revoke(threadId) {
+  function revoke(threadId, sessionEnded = false) {
     const changed = grants.revoke(threadId);
-    for (const [id, job] of calls) if (job.threadId === threadId) cancel(id);
+    for (const [id, job] of calls)
+      if (job.threadId === threadId && (sessionEnded || job.op === "exec")) cancel(id);
     return changed;
   }
   function reset() {
@@ -82,22 +88,42 @@ export function createBridge({ inspect, openRelay, sample, startCommand, report 
     for (const item of pending.values()) item.done(false);
   }
   function launch({ id, threadId, op, args, input }) {
-    const allowed = online && grants.status(threadId).enabled;
+    if (
+      !online ||
+      typeof threadId !== "string" ||
+      !threadId.trim() ||
+      typeof id !== "string" ||
+      !id
+    )
+      return reply(id, { code: 126, error: "No authenticated T3 session." });
     if (op === "status")
       return reply(id, {
         code: 0,
-        out: Buffer.from(allowed ? "ON\n" : "OFF\n").toString("base64"),
+        out: Buffer.from(grants.status(threadId).enabled ? "ON\n" : "OFF\n").toString("base64"),
       });
-    if (!allowed || op !== "exec")
+    if (op !== "exec" && op !== "browse")
+      return reply(id, { code: 126, error: "Unknown bridge operation." });
+    if (op === "exec" && !grants.status(threadId).enabled)
       return reply(id, { code: 126, error: "Host access OFF. Continue in Linux." });
-    if (
+    if (calls.has(id) || calls.size >= 32)
+      return reply(id, { code: 125, error: "Invalid arguments or too many commands." });
+    if (op === "browse") {
+      const request = input == null && browseRequest(args);
+      if (!request)
+        return reply(id, {
+          code: 2,
+          error: "browse: Unsupported command or arguments. Run browse --help.",
+        });
+      if (request.help)
+        return reply(id, { code: 0, out: Buffer.from(request.help).toString("base64") });
+      args = request.args;
+      input = "";
+    } else if (
       !Array.isArray(args) ||
       !args[0] ||
       !args.every((a) => typeof a === "string" && !a.includes("\0")) ||
       typeof input !== "string" ||
-      input.length > 11200000 ||
-      calls.has(id) ||
-      calls.size >= 32
+      input.length > 11200000
     )
       return reply(id, { code: 125, error: "Invalid arguments or too many commands." });
     let operation;
@@ -107,7 +133,7 @@ export function createBridge({ inspect, openRelay, sample, startCommand, report 
       return reply(id, { code: 127, error: "Host command failed to start." });
     }
     const { child, stop } = operation;
-    const call = { threadId, stop };
+    const call = { threadId, op, stop };
     calls.set(id, call);
     reply(id, {});
     child.stdin.on("error", () => {});
@@ -183,7 +209,8 @@ export function createBridge({ inspect, openRelay, sample, startCommand, report 
         pending.get(msg.id)?.done(msg.accepted === true);
         break;
       case "revoke":
-        revoke(msg.threadId);
+        // The server stopped this session. The Host Access switch only revokes exec.
+        revoke(msg.threadId, true);
         break;
       case "request":
         launch(msg);

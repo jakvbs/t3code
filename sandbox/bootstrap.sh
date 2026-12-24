@@ -26,7 +26,7 @@ seed=$(runuser -u jakub -- mktemp -d /Users/jakub/seed.XXXXXXXX)
 runuser -u jakub -- /bin/bash /opt/t3/workspaces/postgres-template.sh "$seed"
 mv "$seed/pgdata" /opt/t3/templates/postgres/16-v1
 rm -rf -- "$seed"
-install -m 755 /opt/t3/host /usr/local/bin/host
+install -m 755 /opt/t3/host /opt/t3/browse /usr/local/bin/
 # Resolve Bash functions at load time so the provisioning check covers the full ABI.
 cc -shared -fPIC -O2 -Wl,-z,now /opt/t3/jobs/supervise.c -o /opt/t3/jobs/supervise.so
 /bin/bash --noprofile --norc -ec 'enable -f /opt/t3/jobs/supervise.so t3_supervise; enable -d t3_supervise'

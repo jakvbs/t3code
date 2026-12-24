@@ -9,7 +9,9 @@ import sys
 
 def main():
     args = sys.argv[1:]
-    if args == ["status"]:
+    if args[:1] == ["browse"]:
+        data = {"op": "browse", "args": args[1:]}
+    elif args == ["status"]:
         data = {"op": "status"}
     elif args[:2] == ["exec", "--"] and len(args) > 2:
         content = b""
@@ -42,5 +44,6 @@ def main():
 try:
     sys.exit(main())
 except (OSError, ValueError):
-    print("Host access unavailable. No authenticated T3 session or bridge.", file=sys.stderr)
+    service = "Agent Edge" if sys.argv[1:2] == ["browse"] else "Host access"
+    print(f"{service} unavailable. No authenticated T3 session or bridge.", file=sys.stderr)
     sys.exit(126)

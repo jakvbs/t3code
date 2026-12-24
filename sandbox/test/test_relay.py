@@ -1,12 +1,19 @@
 """Exercise the real relay pipes, listener, peer PID and flock in a private directory."""
 import asyncio
+import base64
 import json
 import os
 from pathlib import Path
+import shutil
 import signal
 import sys
 import tempfile
 import unittest
+
+UNIT = "t3code-terminal-owner" + "0" * 32 + "-00000000.scope"
+GROUP = ("0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-t3code.slice/"
+         "app-t3code-agents.slice/app-t3code-agents-000000000000.slice/"
+         + UNIT + "/runtime/job")
 
 
 def run_relay():
@@ -29,10 +36,10 @@ def run_relay():
         if first:
             first = False
             return "0::/app.slice/t3-work.service"
+        fixture = relay.BASE / "group"
+        group = fixture.read_text() if fixture.exists() else GROUP
         print('{"type":"client"}', flush=True)
-        return ("0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-t3code.slice/"
-                "app-t3code-agents.slice/app-t3code-agents-000000000000.slice/"
-                "t3code-test-owner" + "0" * 32 + "-00000000.scope")
+        return group
 
     asyncio.start_unix_server = listen
     asyncio.create_subprocess_exec = lambda *args, **kwargs: spawn(
@@ -62,9 +69,9 @@ class Relay(unittest.IsolatedAsyncioTestCase):
         if stdout != asyncio.subprocess.PIPE:
             return proc
         self.assertEqual(json.loads(await proc.stdout.readline())["type"], "listening")
-        control, self.control = await self.connect()
+        control, writer = await self.connect()
         self.assertEqual(json.loads(await proc.stdout.readline())["type"], "ready")
-        return proc, control
+        return proc, control, writer
 
     async def connect(self):
         reader, writer = await asyncio.open_unix_connection(self.path)
@@ -72,10 +79,77 @@ class Relay(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(writer.close)
         return reader, writer
 
+    async def test_browse_cli_uses_authenticated_scope_without_a_grant_or_stdin(self):
+        source = Path(__file__).resolve().parents[1]
+        shutil.copy(source / "browse", self.base)
+        host = self.base / "host"
+        script = (source / "host").read_text()
+        socket_path = '"/run/t3-bridge/bridge.sock"'
+        self.assertEqual(script.count(socket_path), 1)
+        host.write_text(script.replace(socket_path, json.dumps(str(self.path))))
+        host.chmod(0o700)
+        async with asyncio.timeout(5):
+            proc, control, server = await self.start()
+            args = ["fill", "e5", "Zażółć\nsecond line", "--tab", "work-mail"]
+            cli = await asyncio.create_subprocess_exec(
+                self.base / "browse", *args, stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+            try:
+                # Leave stdin open. The dedicated client has no stdin payload.
+                self.assertEqual(json.loads(await proc.stdout.readline())["type"], "client")
+                check = json.loads(await control.readline())
+                self.assertEqual(check["type"], "check")
+                self.assertEqual(check["unit"], UNIT)
+                key = check["id"]
+                server.write(json.dumps({"type": "authorized", "id": key,
+                                         "threadId": "child"}).encode() + b"\n")
+                self.assertEqual(json.loads(await proc.stdout.readline())["type"], "client")
+                self.assertEqual(json.loads(await proc.stdout.readline()), {
+                    "type": "request", "id": key, "op": "browse", "args": args,
+                    "threadId": "child", "input": None,
+                })
+                for data in ({"out": base64.b64encode(b"page\n").decode()},
+                             {"out": base64.b64encode(b"warning\n").decode(), "stderr": True},
+                             {"code": 4}):
+                    proc.stdin.write(json.dumps({"type": "reply", "id": key, **data}).encode() + b"\n")
+                self.assertEqual(await cli.communicate(), (b"page\n", b"warning\n"))
+                self.assertEqual(cli.returncode, 4)
+                server.close()
+                self.assertEqual(json.loads(await proc.stdout.readline()), {"type": "offline"})
+            finally:
+                if cli.returncode is None:
+                    cli.kill()
+                await cli.wait()
+
+    async def test_browse_requires_the_same_registered_peer_after_authorization(self):
+        async with asyncio.timeout(5):
+            proc, control, server = await self.start()
+            group = self.base / "group"
+            for case in ("unscoped", "unknown", "spoof", "denied", "moved"):
+                group.write_text("0::/other.scope" if case == "unscoped" else GROUP)
+                client, writer = await self.connect()
+                data = {"op": "other" if case == "unknown" else "browse", "args": ["tabs"]}
+                if case == "spoof":
+                    data["threadId"] = "parent"
+                if case != "unscoped":
+                    writer.write(json.dumps(data).encode() + b"\n")
+                self.assertEqual(json.loads(await proc.stdout.readline())["type"], "client")
+                if case in ("denied", "moved"):
+                    check = json.loads(await control.readline())
+                    if case == "moved":
+                        group.write_text(GROUP + "/other")
+                    server.write(json.dumps({"type": "authorized", "id": check["id"],
+                                             "threadId": "child" if case == "moved" else None}).encode() + b"\n")
+                    if case == "moved":
+                        self.assertEqual(json.loads(await proc.stdout.readline())["type"], "client")
+                self.assertEqual(await client.read(), b"", case)
+            server.close()
+            self.assertEqual(json.loads(await proc.stdout.readline()), {"type": "offline"})
+
     async def test_shutdown_releases_listener_with_control_and_unauthorized_client(self):
         for action in ("eof", "term", "invalid"):
             async with asyncio.timeout(3):
-                proc, control = await self.start()
+                proc, control, _ = await self.start()
                 client, _ = await self.connect()
                 self.assertEqual(json.loads(await proc.stdout.readline())["type"], "client")
                 if action == "term":
@@ -106,7 +180,7 @@ class Relay(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(self.path.exists())
 
     async def streaming(self):
-        proc, control = await self.start()
+        proc, control, self.control = await self.start()
         client, writer = await self.connect()
         writer.write(b'{"op":"exec"}\n')
         key = json.loads(await control.readline())["id"]
@@ -151,7 +225,7 @@ class Relay(unittest.IsolatedAsyncioTestCase):
 
     async def test_metrics_write_failure_keeps_control(self):
         async with asyncio.timeout(3):
-            proc, control = await self.start()
+            proc, control, _ = await self.start()
             (self.base / "metrics").mkdir()
             proc.stdin.write(b'{"type":"metrics","value":{}}\n{"type":"set","id":"still-live"}\n')
             self.assertEqual(json.loads(await control.readline())["id"], "still-live")
