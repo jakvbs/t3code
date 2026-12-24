@@ -44,7 +44,14 @@ export async function inspectMachine(orb, machine, machineId) {
   return state === "running" ? obj : null;
 }
 
-export function createBridge({ inspect, openRelay, sample, startCommand, edge, report = () => {} }) {
+export function createBridge({
+  inspect,
+  openRelay,
+  sample,
+  startCommand,
+  edge,
+  report = () => {},
+}) {
   const grants = new SessionGrants();
   const calls = new Map();
   const pending = new Map();
