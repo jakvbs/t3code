@@ -21,7 +21,7 @@ export function revokeHost(threadId: string) {
   enabled.delete(threadId);
   channel?.write(JSON.stringify({ type: "revoke", threadId }) + "\n");
 }
-export function accessNote(on: boolean) {
+function accessNote(on: boolean) {
   return on
     ? "[T3 environment] Host access ON for this session. Commands still run in Linux. Use host exec -- PROGRAM [ARG ...] only for requested macOS work. Check host status before use."
     : "[T3 environment] Host access OFF. Continue in Linux. host status reports current access.";

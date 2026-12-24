@@ -108,6 +108,8 @@ const RPC_AGGREGATES = {
   [WS_METHODS.serverCheckSecretSource]: "server",
   [WS_METHODS.serverGetTraceDiagnostics]: "server",
   [WS_METHODS.serverGetProcessDiagnostics]: "server",
+  [WS_METHODS.serverGetSessionHome]: "server",
+  [WS_METHODS.serverSetSessionPaused]: "server",
   [WS_METHODS.serverGetSessionJobOutput]: "server",
   [WS_METHODS.serverStopSessionJob]: "server",
   [WS_METHODS.serverStopSessionProcesses]: "server",

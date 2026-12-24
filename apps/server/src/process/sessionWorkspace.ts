@@ -16,7 +16,7 @@ const directory = "/run/t3-workspaces";
 const Reply = Schema.Struct({ error: Schema.optional(Schema.String) });
 const decode = Schema.decodeUnknownSync(Schema.fromJsonString(Reply));
 
-export const workspaceCommand = (input: Record<string, string>) =>
+const workspaceCommand = (input: Record<string, string>) =>
   Effect.tryPromise({
     try: (signal) =>
       new Promise<string>((resolve, reject) => {
