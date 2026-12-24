@@ -53,7 +53,6 @@ class TransferredWorkspace(ValueError):
 class Source(NamedTuple):
     owner: str
     id: str
-    revision: str
 
 
 class StagedVolume(NamedTuple):
@@ -335,8 +334,8 @@ class Store:
         return self.mount(current)
 
     def source(self, parent):
-        row = self.get(parent) if parent else None
-        return Source(parent, row["id"], self.revision(parent)) if row else None
+        row = self.resumable(parent) if parent else None
+        return Source(parent, row["id"]) if row else None
 
     def project(self, owner, cwd):
         # Some providers start in HOME and receive cwd later, over their protocol.
@@ -406,6 +405,7 @@ class Store:
 
     @asynccontextmanager
     async def volume(self, owner, source, check_client):
+        source_revision = self.revision(source.owner) if source else None
         key = secrets.token_hex(16)
         base = ROOT / "work" / key
         base.mkdir(mode=0o711)
@@ -429,6 +429,10 @@ class Store:
                 raise TimeoutError(str(error) or "Workspace initialization timed out") from None
             check_client()
             await background(self.mount_home, base)
+            # Only the copy depends on the parent's task revision. Publication
+            # still requires the same owner and volume, even after a slow import.
+            if source and self.revision(source.owner) != source_revision:
+                raise ValueError("Workspace assignment changed during copy")
             yield StagedVolume(owner, base, source)
         finally:
             # Even an interruption immediately after commit must leave the registered volume intact.

@@ -57,6 +57,7 @@ class Manager:
         self.browsers = {}
         self.sharing = {}
         self.lock = asyncio.Lock()
+        self.creating = weakref.WeakValueDictionary()
         self.assignments = weakref.WeakValueDictionary()
         self.imports = {}
 
@@ -254,9 +255,14 @@ class Manager:
                 owner = caller or identifier(req["owner"])
                 parent = req.get("parent") if prepare else None
                 old = req.get("predecessor") if prepare else None
+                # Queue duplicate creators before taking any source locks. The
+                # first may have released its parent and still be importing.
+                if not restore and not self.store.get(owner):
+                    await stack.enter_async_context(self.creating.setdefault(owner, asyncio.Lock()))
                 # Only a new assignment needs its source. Existing sessions use their own volume.
-                if not old and self.store.get(owner):
+                if (parent or old) and self.store.get(owner):
                     parent = None
+                    old = None
                 for key in sorted({identifier(key) for key in (owner, parent, old) if key}):
                     locks = stack if key == owner else sources
                     await locks.enter_async_context(self.assignment(key, snapshot=key != owner))
@@ -267,7 +273,7 @@ class Manager:
                         await sources.aclose()
                     seeds = None if source or self.store.trial else await catalog.primary(self.store.lower)
                     staged = await stack.enter_async_context(self.store.volume(owner, source, check_client))
-                    # The copy is private now. install() revalidates the source revision.
+                    # The copy is private now. Later parent turns cannot change it.
                     await sources.aclose()
                     if seeds:
                         await catalog.seed(staged.base / "home", seeds)

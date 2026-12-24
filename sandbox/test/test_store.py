@@ -344,17 +344,75 @@ class Workspaces(unittest.TestCase):
                 started.clear()
                 release.clear()
                 late = "f" * 32
-                stale = asyncio.create_task(control(None, dict(op="prepare", owner=late, parent=parent,
-                                                              cwd=str(manager.HOME / ".repos/slow"))))
+                marker = write(self.upper(row), "before-next-turn")
+                staged = asyncio.create_task(control(None, dict(op="prepare", owner=late, parent=parent,
+                                                               cwd=str(manager.HOME / ".repos/slow"))))
                 try:
                     await asyncio.wait_for(started.wait(), 3)
                     async with asyncio.timeout(1):
                         await control(None, dict(op="prepare", owner=parent, revision="d" * 32))
+                        marker.write_text("next turn")
                 finally:
                     release.set()
-                with self.assertRaisesRegex(ValueError, "assignment changed"):
-                    await stale
-                self.assertIsNone(self.store.get(late))
+                snapshot = await staged
+                self.assertEqual((self.upper(snapshot) / marker.name).read_text(), marker.name)
+                self.assertEqual(self.store.revision(parent), "d" * 32)
+                self.assertEqual(self.store.revision(late), late)
+
+        asyncio.run(exercise())
+
+    def test_duplicate_prepare_never_holds_the_parent_while_waiting_for_a_child(self):
+        parent = "c" * 32
+        row = self.prepare(parent)
+
+        async def exercise():
+            service = self.service()
+            for child in ("a" * 32, "e" * 32):
+                started, release, queued = asyncio.Event(), asyncio.Event(), asyncio.Event()
+                request = dict(op="prepare", owner=child, parent=parent, cwd=str(manager.HOME / ".repos/slow"))
+
+                async def bring(home, name):
+                    started.set()
+                    await release.wait()
+
+                async def again():
+                    queued.set()
+                    return await service.control(None, request)
+
+                with self.subTest(child=child), patch.object(manager.catalog, "bring", bring):
+                    tasks = [asyncio.create_task(service.control(None, request))]
+                    try:
+                        await asyncio.wait_for(started.wait(), 3)
+                        tasks.append(asyncio.create_task(again()))
+                        await asyncio.wait_for(queued.wait(), 1)
+                        async with asyncio.timeout(1):
+                            self.assertEqual(await service.control(None, dict(op="restore", owner=parent)), row)
+                        self.assertTrue(all(not task.done() for task in tasks))
+                    finally:
+                        release.set()
+                        results = await asyncio.gather(*tasks)
+                    self.assertEqual(results[0], results[1])
+
+        asyncio.run(exercise())
+
+    def test_transfer_during_import_invalidates_the_source_volume(self):
+        root, parent, successor, child = (c * 32 for c in "abcd")
+        self.prepare(root)
+        self.prepare(parent, root)
+
+        async def exercise():
+            service = self.service()
+
+            async def transfer(home, name):
+                await service.control(None, dict(op="prepare", owner=successor, parent=root,
+                                                 predecessor=parent, revision=successor))
+
+            with patch.object(manager.catalog, "bring", transfer), self.assertRaises(store.TransferredWorkspace):
+                await service.control(None, dict(op="prepare", owner=child, parent=parent,
+                                                 cwd=str(manager.HOME / ".repos/project")))
+            self.assertIsNone(self.store.get(child))
+            self.assertFalse((self.root / "run" / child).exists())
+            self.assertEqual(len(list((self.root / "work").iterdir())), 2)
 
         asyncio.run(exercise())
 
