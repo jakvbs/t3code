@@ -28,6 +28,7 @@ mv "$seed/pgdata" /opt/t3/templates/postgres/16-v1
 rm -rf -- "$seed"
 install -m 755 /opt/t3/host /usr/local/bin/host
 cc -shared -fPIC -O2 /opt/t3/jobs/supervise.c -o /opt/t3/jobs/supervise.so
+/bin/bash --noprofile --norc -ec 'enable -f /opt/t3/jobs/supervise.so t3_supervise; enable -d t3_supervise'
 chmod 755 /opt/t3/jobs/bash /opt/t3/jobs/scope.sh
 install -m 644 /opt/t3/t3-work.nft /etc/nftables.conf
 install -Dm644 /opt/t3/user-service.conf /etc/systemd/system/user@1000.service.d/t3.conf
