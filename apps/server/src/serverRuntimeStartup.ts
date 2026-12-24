@@ -22,6 +22,7 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
@@ -36,6 +37,7 @@ import * as ServiceLauncherClient from "./cloud/serviceLauncherClient.ts";
 import * as DeviceService from "./device/DeviceService.ts";
 import { flushCompileCache } from "./compileCache.ts";
 import * as Keybindings from "./keybindings.ts";
+import { sessionProjectRoot } from "./process/sessionWorkspace.ts";
 import * as ExternalLauncher from "./process/externalLauncher.ts";
 import * as EffectWorker from "./orchestration-v2/EffectWorker.ts";
 import * as LegacyV1ThreadImporter from "./orchestration-v2/legacy/LegacyV1ThreadImporter.ts";
@@ -340,6 +342,28 @@ const resolveWelcomeBase = Effect.gen(function* () {
     projectName,
   } as const;
 });
+
+const bootstrapSessionProject = Effect.fn("serverRuntimeStartup.bootstrapSessionProject")(
+  function* (workspaceRoot: string) {
+    const projects = yield* ProjectService.ProjectService;
+    const randomUUID = (yield* SecureRandom.SecureRandom).uuidV4();
+    const fs = yield* FileSystem.FileSystem;
+    yield* fs.makeDirectory(workspaceRoot, { recursive: true });
+    const { project } = yield* projects.bootstrap({
+      commandId: CommandId.make(yield* randomUUID),
+      projectId: ProjectId.make(yield* randomUUID),
+      title: "Sessions",
+      workspaceRoot,
+    });
+    if (project.archivedAt != null) {
+      yield* projects.update({
+        commandId: CommandId.make(yield* randomUUID),
+        projectId: project.id,
+        archived: false,
+      });
+    }
+  },
+);
 
 const resolveAutoBootstrapWelcomeTargets = Effect.gen(function* () {
   const random = yield* SecureRandom.SecureRandom;
@@ -660,15 +684,22 @@ const make = Effect.fn("serverRuntimeStartup.make")(function* (options?: Startup
           workerFiberRef: effectWorkerFiber,
         }),
       ),
-      autoBootstrap: (serverConfig.autoBootstrapProjectFromCwd
-        ? runStartupPhase(
-            "welcome.autobootstrap",
-            resolveAutoBootstrapWelcomeTargets.pipe(
-              Effect.provideService(SecureRandom.SecureRandom, random),
+      autoBootstrap: Effect.gen(function* () {
+        const sessionRoot = yield* sessionProjectRoot;
+        if (sessionRoot !== undefined) {
+          yield* bootstrapSessionProject(sessionRoot).pipe(
+            Effect.catch((cause) =>
+              Effect.logWarning("Failed to bootstrap the session project", { cause }),
             ),
-          )
-        : Effect.succeed({})
-      ).pipe(Effect.map((targets): AutoBootstrapWelcomeTargets => targets)),
+          );
+          return {};
+        }
+        if (!serverConfig.autoBootstrapProjectFromCwd) return {};
+        return yield* runStartupPhase("welcome.autobootstrap", resolveAutoBootstrapWelcomeTargets);
+      }).pipe(
+        Effect.provideService(SecureRandom.SecureRandom, random),
+        Effect.map((targets): AutoBootstrapWelcomeTargets => targets),
+      ),
     });
     yield* Effect.logInfo("V2 orchestration recovery completed", recovery);
     // Runs after activation: the status check fetches every enabled project's

@@ -81,6 +81,7 @@ import { DispatchModeLimit } from "./DispatchModeLimit.ts";
 import * as ThreadManagement from "./ThreadManagementService.ts";
 import { isWithinRoot } from "../workspace/KnownWorkspaces.ts";
 import * as TaskFolders from "../workspace/TaskFolders.ts";
+import { sessionProjectRoot } from "../process/sessionWorkspace.ts";
 import { withWorkspaceLease } from "../workspace/workspaceLease.ts";
 
 // The agent waits for its branch name; a rate-limited provider would hold it for minutes.
@@ -375,11 +376,14 @@ const make = Effect.gen(function* () {
   const projections = yield* ProjectionStore.ProjectionStoreV2;
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
+  const sessionRoot = yield* sessionProjectRoot;
   // A project-folder launch that names no branch records the folder's checkout, as the composer does.
   const launchBranch = (strategy: ThreadLaunchWorkspaceStrategy, workspaceRoot: string) =>
-    strategy.type === "root" && strategy.branch === undefined
-      ? git.currentBranch(workspaceRoot).pipe(Effect.orElseSucceed(() => null))
-      : Effect.succeed(strategy.branch ?? null);
+    workspaceRoot === sessionRoot
+      ? Effect.succeed(null)
+      : strategy.type === "root" && strategy.branch === undefined
+        ? git.currentBranch(workspaceRoot).pipe(Effect.orElseSucceed(() => null))
+        : Effect.succeed(strategy.branch ?? null);
   const preparationScope = yield* Scope.make("sequential");
   const scheduledLaunches = yield* Ref.make<ReadonlySet<CommandId>>(new Set());
   yield* Effect.addFinalizer(() => Scope.close(preparationScope, Exit.void));
@@ -524,7 +528,7 @@ const make = Effect.gen(function* () {
     if (isScratch) return;
     if (Option.isSome(receipt) && receipt.value.status === "accepted") return;
     const project = Option.getOrUndefined(projectOption);
-    if (project === undefined) return;
+    if (project === undefined || project.workspaceRoot === sessionRoot) return;
     const cwd = project.workspaceRoot;
     const taskPlan = yield* taskFolders.plan({
       projectId: project.id,
@@ -1674,21 +1678,23 @@ const make = Effect.gen(function* () {
       }
 
       const workspaceStrategy: ThreadLaunchWorkspaceStrategy =
-        input.workspaceStrategy.type === "root" && Option.isNone(launchReceipt)
-          ? Option.match(
-              yield* managedFolders
-                .folderForThread({
-                  projectId: input.projectId,
-                  threadId: candidateThreadId,
-                  text: input.initialMessage?.text ?? input.title,
-                })
-                .pipe(Effect.mapError(mapError(input, "provision-worktree", candidateThreadId))),
-              {
-                onNone: () => input.workspaceStrategy,
-                onSome: (worktreePath) => ({ type: "existing_worktree", worktreePath }),
-              },
-            )
-          : input.workspaceStrategy;
+        project.workspaceRoot === sessionRoot
+          ? { type: "root" }
+          : input.workspaceStrategy.type === "root" && Option.isNone(launchReceipt)
+            ? Option.match(
+                yield* managedFolders
+                  .folderForThread({
+                    projectId: input.projectId,
+                    threadId: candidateThreadId,
+                    text: input.initialMessage?.text ?? input.title,
+                  })
+                  .pipe(Effect.mapError(mapError(input, "provision-worktree", candidateThreadId))),
+                {
+                  onNone: () => input.workspaceStrategy,
+                  onSome: (worktreePath) => ({ type: "existing_worktree", worktreePath }),
+                },
+              )
+            : input.workspaceStrategy;
       const initialBranch = yield* Effect.interruptible(
         launchBranch(workspaceStrategy, project.workspaceRoot),
       );
@@ -2064,6 +2070,15 @@ const make = Effect.gen(function* () {
   const resolveClientWorkspaceStrategy: ThreadLaunchService["Service"]["resolveClientWorkspaceStrategy"] =
     Effect.fn("ThreadLaunchService.resolveClientWorkspaceStrategy")(function* (input) {
       const strategy = input.workspaceStrategy;
+      if (
+        sessionRoot !== undefined &&
+        (strategy.type !== "root" || strategy.branch !== undefined)
+      ) {
+        const project = yield* projects
+          .getById(input.projectId)
+          .pipe(Effect.orElseSucceed(() => Option.none()));
+        if (Option.getOrUndefined(project)?.workspaceRoot === sessionRoot) return { type: "root" };
+      }
       if (strategy.type !== "worktree") return strategy;
       const { baseRef, plainProjectBaseRef, ...worktree } = strategy;
       const hasSelectedRepositories = (worktree.repositories?.length ?? 0) > 0;

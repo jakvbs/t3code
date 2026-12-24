@@ -1,3 +1,7 @@
+import * as FileSystem from "effect/FileSystem";
+import { vi } from "vite-plus/test";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as OuterSandbox from "./process/outerSandbox.ts";
 import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
 import { WebSocket } from "@effect/platform-node/NodeWS";
 // oxlint-disable-next-line effecttsgo/node-builtin-import -- Bind an isolated WebSocket negotiation fixture.
@@ -14,11 +18,13 @@ import { assert, it } from "@effect/vitest";
 import {
   AuthAccessReadScope,
   AuthEnvironmentScope,
+  AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
   AuthSettingsWriteScope,
   type AuthAccessStreamEvent,
 } from "@t3tools/contracts/auth";
 import {
+  CommandId,
   AuthSessionId,
   CheckpointId,
   CheckpointRef,
@@ -2194,6 +2200,53 @@ it.effect("access changes made while the snapshot loads reach the client after i
       payload: { pairingLinks: [], clientSessions: [], connectDevices: [] },
     });
     yield* server.write(0, { _tag: "Interrupt", requestId, interruptors: [] });
+  }).pipe(Effect.provide(Layer.fresh(layerConfigSources))),
+);
+
+it.effect("sandbox config exposes the session project only to operators on reconnect", () =>
+  Effect.gen(function* () {
+    using _sandbox = vi.spyOn(OuterSandbox, "sandboxActive").mockReturnValue(true);
+    const fs = yield* FileSystem.FileSystem;
+    const home = yield* fs.makeTempDirectoryScoped({ prefix: "session-config-" });
+    const workspaceRoot = home + "/.repos";
+    yield* fs.makeDirectory(workspaceRoot);
+    const projects = yield* ProjectService.ProjectService;
+    const connect = (scopes: AuthEnvironmentScope[]) =>
+      RpcTest.makeClient(
+        pickWsRpcs([WS_METHODS.serverGetConfig, WS_METHODS.subscribeServerConfig]),
+      ).pipe(
+        Effect.provide(
+          makeServerConfigRpcLayer("session-config", scopes).pipe(
+            Layer.provide(layerServerConfigRpcServices("session-config")),
+            Layer.merge(RpcAuthorization.layer(scopes)),
+          ),
+        ),
+        Effect.provideService(HostProcess.HomeDirectory, home),
+      );
+    const operator = [AuthOrchestrationReadScope, AuthOrchestrationOperateScope];
+    const client = yield* connect(operator);
+    assert.isUndefined((yield* client[WS_METHODS.serverGetConfig]({})).sessionProjectId);
+    const { project, created } = yield* projects.bootstrap({
+      workspaceRoot,
+      projectId: ProjectId.make("session"),
+      commandId: CommandId.make("session"),
+      title: "Sessions",
+    });
+    assert.isTrue(created);
+    const reader = yield* connect([AuthOrchestrationReadScope]);
+    assert.isUndefined((yield* reader[WS_METHODS.serverGetConfig]({})).sessionProjectId);
+    const reconnected = yield* connect(operator);
+    const config = yield* reconnected[WS_METHODS.serverGetConfig]({});
+    assert.isTrue(config.sessionWorkspaces);
+    assert.equal(config.sessionProjectId, project.id);
+    const first = yield* reconnected[WS_METHODS.subscribeServerConfig]({
+      sparseSettings: true,
+      settingsDefaultsDigest: SERVER_SETTINGS_DEFAULTS_DIGEST,
+    }).pipe(Stream.runHead);
+    const snapshot = Option.getOrThrow(first);
+    assert.equal(snapshot.type, "compactSnapshot");
+    if (snapshot.type === "compactSnapshot")
+      assert.equal(snapshot.config.sessionProjectId, project.id);
   }).pipe(Effect.provide(Layer.fresh(layerConfigSources))),
 );
 

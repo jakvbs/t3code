@@ -1,4 +1,9 @@
-import { jobOutputDirectory, prepareWorkspace, workspaceHome } from "./process/sessionWorkspace.ts";
+import {
+  jobOutputDirectory,
+  prepareWorkspace,
+  sessionProjectRoot,
+  workspaceHome,
+} from "./process/sessionWorkspace.ts";
 import { sandboxActive } from "./process/outerSandbox.ts";
 import { revokeHost } from "./process/hostBridge.ts";
 import {
@@ -2356,6 +2361,19 @@ export const layerServerConfigWsRpc = (options: {
       const deviceHostContext =
         yield* Effect.context<Effect.Services<ReturnType<typeof remoteSshDeviceHosts>>>();
       const canManageProviders = currentSession.scopes.includes(AuthProvidersManageScope);
+      const projectStore = yield* ProjectStore.ProjectStoreV2;
+      const sessionRoot = yield* sessionProjectRoot;
+      const sessionProject =
+        sessionRoot !== undefined && currentSession.scopes.includes(AuthOrchestrationOperateScope)
+          ? projectStore.findActiveByWorkspaceRoot(sessionRoot).pipe(
+              Effect.map(Option.getOrUndefined),
+              Effect.catch((cause) =>
+                Effect.logWarning("Failed to load the session project", { cause }).pipe(
+                  Effect.as(undefined),
+                ),
+              ),
+            )
+          : Effect.undefined;
       const withMcpFailures = (
         providers: ReadonlyArray<ServerProvider>,
         failures: Effect.Success<typeof mcpSessions.startupFailures>,
@@ -2388,6 +2406,7 @@ export const layerServerConfigWsRpc = (options: {
           auth,
           scratchWorkspaceRoot,
           lastEventLoopStall,
+          project,
         } = yield* Effect.all(
           {
             keybindingsConfig: loadOptions.omitKeybindings
@@ -2405,6 +2424,7 @@ export const layerServerConfigWsRpc = (options: {
             auth: serverAuth.getDescriptor(),
             scratchWorkspaceRoot: managedFolders.scratchRoot,
             lastEventLoopStall: eventLoopMonitor.latestNoticeableStall,
+            project: sessionProject,
           },
           { concurrency: "unbounded" },
         );
@@ -2452,7 +2472,8 @@ export const layerServerConfigWsRpc = (options: {
           cwd: config.cwd,
           hostname: yield* HostProcess.Hostname,
           homeDirectory: yield* HostProcess.HomeDirectory,
-          ...(sandboxActive() ? { sessionWorkspaces: true } : {}),
+          ...(sessionRoot === undefined ? {} : { sessionWorkspaces: true }),
+          ...(project?.archivedAt === null ? { sessionProjectId: project.projectId } : {}),
           keybindingsConfigPath: config.keybindingsConfigPath,
           keybindings: keybindingsConfig.keybindings,
           issues: keybindingsConfig.issues,

@@ -1,3 +1,6 @@
+import { vi } from "vite-plus/test";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as OuterSandbox from "../process/outerSandbox.ts";
 import { assert, it } from "@effect/vitest";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import { CommandId, MessageId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
@@ -234,6 +237,65 @@ const preparationSettled = (threadId: ThreadId) =>
     );
     return yield* threads.getThreadProjection(threadId);
   });
+
+it.effect("sandbox launches ignore checkout choices in the session project", () =>
+  Effect.gen(function* () {
+    using _sandbox = vi.spyOn(OuterSandbox, "sandboxActive").mockReturnValue(true);
+    const fs = yield* FileSystem.FileSystem;
+    const home = yield* fs.makeTempDirectoryScoped({ prefix: "session-launch-" });
+    const workspaceRoot = home + "/.repos";
+    yield* fs.makeDirectory(workspaceRoot);
+    const fixture = makeLaunchFixture({ workspaceRoot });
+    yield* Effect.gen(function* () {
+      const projects = yield* ProjectService.ProjectService;
+      yield* projects.create({
+        projectId,
+        workspaceRoot,
+        title: "Sessions",
+        commandId: CommandId.make("project:create"),
+      });
+      const launches = yield* ThreadLaunch.ThreadLaunchService;
+      assert.deepEqual(
+        yield* launches.resolveClientWorkspaceStrategy({
+          projectId,
+          workspaceStrategy: { type: "worktree", baseRef: "main", repositories: [{ path: home }] },
+        }),
+        { type: "root" },
+      );
+      const result = yield* launches.launch(
+        launchInput({
+          command: "command:session",
+          message: "Start",
+          workspace: { type: "existing_worktree", branch: "main", worktreePath: home },
+        }),
+      );
+      const { thread, runs } = yield* preparationSettled(result.threadId);
+      assert.equal(runs[0]?.status, "starting");
+      assert.isNull(thread.branch);
+      assert.isNull(thread.worktreePath);
+      assert.isEmpty(fixture.setupCalls);
+      const threads = yield* ThreadManagement.ThreadManagementService;
+      const threadId = ThreadId.make("thread:direct");
+      yield* threads.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("command:direct"),
+        threadId,
+        projectId,
+        title: "Session",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: "main",
+        worktreePath: home,
+        createdBy: "user",
+        creationSource: "web",
+      });
+      const direct = yield* threads.getThreadProjection(threadId);
+      assert.isNull(direct.thread.worktreePath);
+      assert.isNull(direct.thread.branch);
+    }).pipe(Effect.provide(fixture.layer), Effect.provideService(HostProcess.HomeDirectory, home));
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
 
 it.live("bounds concurrent first launches to one thread per command and replays idempotently", () =>
   withGitRepo("launch-concurrent-", ({ repo }) =>

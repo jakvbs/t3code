@@ -169,6 +169,7 @@ import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
 import * as ProjectStore from "./ProjectStore.ts";
+import { sessionProjectRoot } from "../process/sessionWorkspace.ts";
 import * as TaskFolderStore from "../workspace/TaskFolderStore.ts";
 import { remoteQuestionMessagePrefix } from "../peer/remoteQuestion.ts";
 import {
@@ -5024,6 +5025,20 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       nativeThreadId: ref.nativeId,
     });
 
+  const sessionRoot = yield* sessionProjectRoot;
+  // Direct creates, forks and children can inherit a legacy checkout without going through launch.
+  const newThreadWorkspace = Effect.fn("Orchestrator.newThreadWorkspace")(function* (
+    command: OrchestrationV2ServerCommand,
+    thread: OrchestrationV2AppThread,
+  ) {
+    if (sessionRoot === undefined || (thread.branch === null && thread.worktreePath === null))
+      return thread;
+    const project = yield* projects.get(thread.projectId).pipe(mapDispatchError(command));
+    return Option.getOrUndefined(project)?.workspaceRoot === sessionRoot
+      ? { ...thread, branch: null, worktreePath: null, branchPullRequest: null }
+      : thread;
+  });
+
   const dispatchThreadCreate = Effect.fn("orchestrationV2.dispatch.threadCreate")(function* (
     command: Extract<OrchestrationV2Command, { readonly type: "thread.create" }>,
     events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
@@ -5112,7 +5127,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       threadId: command.threadId,
       providerInstanceId: command.modelSelection.instanceId,
       occurredAt: now,
-      payload: thread,
+      payload: yield* newThreadWorkspace(command, thread),
     });
     if (command.importedNativeThread !== undefined) {
       const providerThreadId = nativeImportProviderThreadId(
@@ -7562,7 +7577,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       threadId: command.targetThreadId,
       providerInstanceId: targetThread.providerInstanceId,
       occurredAt: now,
-      payload: targetThread,
+      payload: yield* newThreadWorkspace(command, targetThread),
     });
     if (madeGroup !== undefined) {
       yield* emitEvent({
@@ -12065,7 +12080,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         driver: targetAdapter.driver,
         providerInstanceId: command.modelSelection.instanceId,
         occurredAt: now,
-        payload: childThread,
+        payload: yield* newThreadWorkspace(command, childThread),
       });
       yield* emitEvent({
         type: "node.updated",

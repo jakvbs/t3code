@@ -1212,6 +1212,7 @@ export const ServerConfig = Schema.Struct({
   /** The server user's home folder, which `~/` file links name. Older servers omit it. */
   homeDirectory: Schema.optionalKey(Schema.String),
   sessionWorkspaces: Schema.optionalKey(Schema.Boolean),
+  sessionProjectId: Schema.optionalKey(ProjectId),
   keybindingsConfigPath: TrimmedNonEmptyString,
   keybindings: ResolvedKeybindingsConfig,
   issues: ServerConfigIssues,

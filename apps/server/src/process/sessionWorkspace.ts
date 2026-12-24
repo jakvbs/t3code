@@ -3,9 +3,15 @@ import * as NodeCrypto from "node:crypto";
 // oxlint-disable-next-line effecttsgo/node-builtin-import -- Trusted short volume owner record for fully resolved paths.
 import * as NodeFS from "node:fs";
 import * as NodeNet from "node:net";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { scopeOwner, sandboxActive } from "./outerSandbox.ts";
+
+export const sessionProjectRoot = Effect.gen(function* () {
+  if (!sandboxActive()) return undefined;
+  return (yield* HostProcess.HomeDirectory) + "/.repos";
+});
 
 class WorkspaceUnavailable extends Schema.TaggedError<WorkspaceUnavailable>()(
   "WorkspaceUnavailable",

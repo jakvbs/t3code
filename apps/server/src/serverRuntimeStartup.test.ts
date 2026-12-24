@@ -1,3 +1,6 @@
+import { vi } from "vite-plus/test";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as OuterSandbox from "./process/outerSandbox.ts";
 import { assert, it } from "@effect/vitest";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -437,6 +440,48 @@ const layerStartupDependencies = (options: {
     ),
   );
 };
+
+it.effect("sandbox startup reuses the session project without launching a welcome thread", () =>
+  Effect.gen(function* () {
+    using _sandbox = vi.spyOn(OuterSandbox, "sandboxActive").mockReturnValue(true);
+    const fs = yield* FileSystem.FileSystem;
+    const home = yield* fs.makeTempDirectoryScoped({ prefix: "session-home-" });
+    const workspaceRoot = home + "/.repos";
+    const dependencies = layerStartupDependencies({
+      cwd: home,
+      config: { autoBootstrapProjectFromCwd: true },
+      launchThread: () => Effect.die("Unexpected welcome thread"),
+    });
+    yield* Effect.gen(function* () {
+      const projects = yield* ProjectService.ProjectService;
+      const start = Effect.gen(function* () {
+        const startup = yield* ServerRuntimeStartup.ServerRuntimeStartup;
+        yield* startup.markHttpListening;
+        yield* startup.awaitCommandReady;
+      }).pipe(Effect.provide(ServerRuntimeStartup.layerWithOptions(), { local: true }));
+      yield* start;
+      assert.isTrue(yield* fs.exists(workspaceRoot));
+      const [project] = (yield* projects.snapshot).projects;
+      assert.isDefined(project);
+      assert.equal(project.workspaceRoot, workspaceRoot);
+      yield* projects.update({
+        commandId: CommandId.make("archive-session"),
+        projectId: project.id,
+        archived: true,
+      });
+      yield* start;
+      const restored = (yield* projects.snapshot).projects;
+      assert.deepEqual(
+        restored.map((p) => [p.id, p.archivedAt]),
+        [[project.id, null]],
+      );
+    }).pipe(
+      Effect.provide(dependencies),
+      Effect.provideService(HostProcess.HomeDirectory, home),
+      Effect.provideService(ServerActivation, Effect.never),
+    );
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
 
 it.effect.each([
   "disabled-codex",
