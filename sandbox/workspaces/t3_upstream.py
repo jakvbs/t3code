@@ -65,13 +65,14 @@ def resolve(repo, url, branch):
     old = git(repo, "show-ref", "--verify", "--hash", tracking, optional=True)
     if old and git(repo, "cat-file", "-t", old, optional=True) != "commit":
         return unavailable
+    offline = ("offline-cache", old) if old else unavailable
     try:
         if git(repo, "ls-remote", "--get-url", url, network=True) != url:
             return unavailable
         try:
             tip = advertised(repo, url, "refs/heads/" + branch)
         except sp.SubprocessError:
-            return ("offline-cache", old) if old else unavailable
+            return offline
         if not tip:
             return "missing-branch", None
         if tip == old:
@@ -79,9 +80,12 @@ def resolve(repo, url, branch):
         kind = git(repo, "cat-file", "-t", tip, optional=True)
         if not kind:
             # Download objects only. Never let a refmap or a symref choose the destination.
-            git(repo, *HTTPS, "fetch", "--refmap=", "--no-prune", "--no-prune-tags", "--no-tags",
-                "--no-recurse-submodules", "--no-auto-maintenance", "--no-write-fetch-head",
-                url, tip, network=True)
+            try:
+                git(repo, *HTTPS, "fetch", "--refmap=", "--no-prune", "--no-prune-tags", "--no-tags",
+                    "--no-recurse-submodules", "--no-auto-maintenance", "--no-write-fetch-head",
+                    url, tip, network=True)
+            except sp.SubprocessError:
+                return offline
             kind = git(repo, "cat-file", "-t", tip)
         if kind != "commit":
             return unavailable

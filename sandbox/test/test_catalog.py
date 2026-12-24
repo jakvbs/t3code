@@ -6,6 +6,7 @@ import json
 import runpy
 import os
 import shutil
+import signal
 import subprocess as sp
 from pathlib import Path
 import sys
@@ -186,6 +187,39 @@ class LinuxCatalog(unittest.TestCase):
         self.assertEqual(git(fresh, "rev-parse", "HEAD"), new)
         self.assertEqual(git(image, "rev-parse", "HEAD"), self.base)
         self.assertEqual(catalog.inspect("sample")["status"], "verified")
+
+    def test_transport_loss_after_advertisement_uses_only_the_cached_commit(self):
+        bare = self.upstream()
+        cached = catalog.inspect("sample")["commit"]
+        local = commit(self.project, "local")
+        writer = self.root / "writer"
+        git(self.root, "clone", "-q", bare.as_uri(), writer)
+        new = commit(writer, "remote")
+        git(bare, "fetch", "-q", writer.as_uri(), "main:main")
+        transport = t3_upstream.git
+
+        def timeout(repo, *args, **kwargs):
+            if "fetch" in args:
+                self.assertEqual(args[-1], new)
+                raise sp.TimeoutExpired("fetch", 8)
+            return transport(repo, *args, **kwargs)
+
+        with patch.object(t3_upstream, "git", timeout):
+            info = catalog.inspect("sample")
+            self.assertEqual((info["status"], info["commit"]), ("offline-cache", cached))
+            self.assertEqual(git(self.project, "rev-parse", "origin/main"), cached)
+            self.check_push(self.project, "offline-cache")
+            git(self.project, "update-ref", "-d", "refs/remotes/origin/main")
+            info = catalog.inspect("sample")
+            self.assertEqual((info["status"], info["commit"]), ("unavailable", local))
+
+        # Local refusal after a successful download must not be reported as a transport loss.
+        git(self.project, "update-ref", "refs/remotes/origin/main", cached)
+        git(self.project, "config", "core.filesRefLockTimeout", "0")
+        (self.project / ".git/refs/remotes/origin/main.lock").touch()
+        info = catalog.inspect("sample")
+        self.assertEqual((info["status"], info["commit"]), ("unavailable", local))
+        self.assertEqual(git(self.project, "rev-parse", "origin/main"), cached)
 
     def test_missing_branch_is_not_an_offline_cache_hit(self):
         bare = self.upstream()
@@ -410,6 +444,57 @@ class LinuxCatalog(unittest.TestCase):
                 proc.communicate.return_value = (b'{"status":"verified","commit":"next"}', None)
                 self.assertEqual((await catalog.refresh("sample"))["commit"], "next")
         asyncio.run(exercise())
+
+    def test_cancelled_import_reaps_each_helper_before_removing_private_files(self):
+        async def exercise(command):
+            launch = asyncio.create_subprocess_exec
+            remove = shutil.rmtree
+            started = asyncio.Event()
+            running = None
+            observed = []
+
+            async def spawn(*args, **kwargs):
+                nonlocal running
+                if command not in args:
+                    return await launch("/usr/bin/true", **kwargs)
+                running = await launch(sys.executable, "-I", "-B", "-c",
+                                       "import signal; signal.pause()", **kwargs)
+                if command == "/usr/bin/python3":
+                    started.set()  # Cancel while the caller still awaits the handle.
+                else:
+                    wait = running.wait
+
+                    async def waiting():
+                        started.set()
+                        return await wait()
+
+                    running.wait = waiting
+                return running
+
+            def cleanup(path):
+                observed.append(running.returncode)
+                remove(path)
+
+            with patch.object(catalog, "refresh", return_value={"commit": self.base}), patch.object(
+                    os, "chown"), patch.object(asyncio, "create_subprocess_exec", spawn), patch.object(
+                    shutil, "rmtree", cleanup):
+                task = asyncio.create_task(catalog.bring(self.session, "sample"))
+                try:
+                    await started.wait()
+                    self.assertEqual(os.getpgid(running.pid), running.pid)
+                    task.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await task
+                    self.assertEqual(observed, [-signal.SIGKILL])
+                    self.assertEqual(list(self.archive.iterdir()), [])
+                finally:
+                    if running is not None and running.returncode is None:
+                        running.kill()
+                        await running.wait()
+
+        for command in ("/usr/bin/python3", "/usr/bin/cp"):
+            with self.subTest(command=command):
+                asyncio.run(exercise(command))
 
     def test_reopening_preserves_edits(self):
         local = self.session / ".repos/sample"

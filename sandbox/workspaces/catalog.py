@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import secrets
 import shutil
+import signal
 import stat
 import subprocess as sp
 import sys
@@ -248,6 +249,35 @@ async def import_once(home, name):
         os.close(fd)
 
 
+async def _drain(task):
+    # A second cancellation must not release staging while a helper is still writing.
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            continue
+    return task.result()
+
+
+async def _run_helper(*args, **kwargs):
+    # Keep the handle even if cancellation arrives during subprocess creation.
+    started = asyncio.create_task(asyncio.create_subprocess_exec(
+        *AS_USER, *args, start_new_session=True, **kwargs))
+    try:
+        process = await asyncio.shield(started)
+        return await process.wait()
+    except asyncio.CancelledError:
+        process = await _drain(started)
+        if process.returncode is None:
+            try:
+                if os.getpgid(process.pid) == process.pid:
+                    os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            await _drain(asyncio.create_task(process.wait()))
+        raise
+
+
 async def transfer(fd, name):
     if name not in repositories():
         raise ValueError("Unknown Linux repository")
@@ -260,15 +290,11 @@ async def transfer(fd, name):
     private.mkdir(mode=0o700)
     try:
         os.chown(private, 1000, 1000)
-        process = await asyncio.create_subprocess_exec(
-            *AS_USER, "/usr/bin/python3", "-I", "-B", __file__, key, name, json.dumps(info))
-        if await process.wait():
+        if await _run_helper("/usr/bin/python3", "-I", "-B", __file__, key, name, json.dumps(info)):
             raise RuntimeError("Cannot read Linux checkout")
         stage = ".t3-import-" + key
-        process = await asyncio.create_subprocess_exec(
-            *AS_USER, "/usr/bin/cp", "-aT", "--reflink=auto", "--", private / name, stage,
-            cwd=f"/proc/self/fd/{fd}", pass_fds=(fd,))
-        if await process.wait():
+        if await _run_helper("/usr/bin/cp", "-aT", "--reflink=auto", "--", private / name, stage,
+                             cwd=f"/proc/self/fd/{fd}", pass_fds=(fd,)):
             raise RuntimeError("Cannot create private copy")
         # RENAME_NOREPLACE also preserves an empty directory created by
         # the agent while a snapshot was in transit.
